@@ -1655,6 +1655,7 @@ def train(config: VisionAlignmentExperimentConfig) -> Trainer:
     """Build the model, train module, data loader and trainer, train, and return the trainer."""
     # Before the data sources import ``datasets``; the launch environment normally has it.
     export_hf_datasets_cache(config.recipe.hf_datasets_cache_dir)
+    keep_resumed_tokenizer_split(config)
     seed_all(config.init_seed)
     model = config.model.build(init_device="meta")
     train_module = config.train_module.build(model)
