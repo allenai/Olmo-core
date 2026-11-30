@@ -367,6 +367,7 @@ def test_export_accepts_explicit_default_attention_scale(builder):
     assert get_hf_config(model).to_dict() == expected
 
 
+@pytest.mark.gpu
 @requires_fla
 def test_bfloat16_export_preserves_kda_decay_parameters(tmp_path):
     model = build_hybrid()
