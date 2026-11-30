@@ -1,6 +1,9 @@
 """Arm E pool: three-task LENGTH MIX of native rows. Per task n16 rows from kl16k_x3p2_n3440 + n2/n4/n8 rows (first in row
 order) from kl2k/kl4k/kl8k, shuffled within each task part.
     $PY build_lenmix_pool.py 172 1138 1200 930   # -> shards/kl16k_lenmixE_172_1138_1200_930 (0.521 PF/step measured)
+    $PY build_lenmix_pool.py 0 1200 1200 1200    # arm E0 (no 16k rows) -> shards/kl16k_lenmixE_0_1200_1200_1200
+A length with 0 rows is skipped (its source pool need not exist on the node); metadata conventions come from the first
+used source.
 """
 # three-task length-mix pool for arm E: per task n16 rows from kl16k_x3p2_n3440 + n2/n4/n8 rows from kl2k/kl4k/kl8k
 import json, os, sys, random, collections, numpy as np
@@ -8,8 +11,9 @@ n16, n2, n4, n8 = map(int, sys.argv[1:5])
 S = "/data/prasann/early_loss_proxy/shards"
 src = {"16k": f"{S}/kl16k_x3p2_n3440", "2k": f"{S}/kl2k", "4k": f"{S}/kl4k", "8k": f"{S}/kl8k"}
 want = {"16k": n16, "2k": n2, "4k": n4, "8k": n8}
+src = {L: p for L, p in src.items() if want[L] > 0}
 out = f"{S}/kl16k_lenmixE_{n16}_{n2}_{n4}_{n8}"; tmp = out + "_tmp"; os.makedirs(tmp, exist_ok=True)
-meta0 = json.load(open(f"{src['16k']}/metadata.json"))
+meta0 = json.load(open(f"{next(iter(src.values()))}/metadata.json"))
 data = {}
 for L, p in src.items():
     m = json.load(open(f"{p}/metadata.json")); info = [json.loads(x) for x in open(f"{p}/row_info.jsonl")]
