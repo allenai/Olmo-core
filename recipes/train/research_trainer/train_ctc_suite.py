@@ -717,7 +717,7 @@ def build_train_module_config(
     # Context parallelism (long-context arms): CP shards the SEQUENCE/activations across cp_degree
     # ranks; params/optimizer are sharded by the FSDP dp dimension, which is world_size//cp_degree.
     # Ulysses only (ring flash-attn isn't guaranteed in the image, and GDN blocks reject ring), so
-    # cp_degree is bounded by n_kv_heads (dense=8, hybrid=4). Off by default (--cp-degree 0/1).
+    # cp_degree must divide n_heads (KV heads are replicated when it exceeds n_kv_heads: qwen3_5 4B up to 16, 0.8B up to 8). Off by default (--cp-degree 0/1).
     cp_degree = opts.cp_degree if opts.cp_degree and opts.cp_degree > 1 else 1
     if world_size % cp_degree != 0:
         raise SystemExit(f"world_size {world_size} not divisible by --cp-degree {cp_degree}")
@@ -918,6 +918,11 @@ def resolve_plan(opts: argparse.Namespace, world_size: int) -> Dict[str, Any]:
         global_batch_size=opts.global_batch * opts.seq_len,
         seed=34521 + opts.seed,
         num_workers=opts.num_workers,
+        shuffle=not opts.no_data_shuffle,
+        # --pack: emit per-instance document lengths so the model masks attention (and resets the GDN state) at
+        # example boundaries and the FLOP meter charges each packed example at its own length. Without it the
+        # packed examples attended to each other and the meter charged one example per window (2026-11-19).
+        generate_doc_lengths=bool(opts.pack),
     )
     return dict(
         meta=meta,
@@ -1221,6 +1226,11 @@ def build_and_fit(opts: argparse.Namespace) -> None:
         from olmo_core.nn.attention.fla_autotune import freeze_fla_length_autotune
 
         print(f"[ctc-suite] FLA length autotune frozen on {freeze_fla_length_autotune()} kernel(s)")
+    if opts.gdn_int32_safe:
+        # Long rows: fla 0.4.1's chunked delta rule is wrong past token 2^30/(H_v*D_v) (4B: 262,144). Exact; default off.
+        from olmo_core.nn.ffn_chunk import enable_int32_safe_long_seq
+
+        print(f"[ctc-suite] GDN int32-safe long-sequence guard on {enable_int32_safe_long_seq(model)} layers")
     ids = RESERVED_IDS[opts.model_family]
     # Forwards per rank over the whole run = steps x grad-accum: the horizon the ffnmoe schedules
     # (target / exploration / layer curriculum) and the softtoken mixing curriculum anneal over.
@@ -1632,6 +1642,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--lora-freeze-head", action="store_true",
                     help="--lora-rank: also freeze the LM head (final norm + vocab projection): no weight gradient / "
                     "Adam state; charged at 2/3")
+    ap.add_argument("--gdn-int32-safe", action="store_true",
+                    help="GatedDeltaNet long-row guard (exact): run fla's chunked delta rule over state-carrying segments "
+                    "below its offset bound; without it outputs past token 262,144 (4B) / 524,288 (0.8B) are wrong")
     ap.add_argument("--gdn-segment-tokens", type=int, default=0,
                     help="GatedDeltaNet training forward over segments of this many tokens (multiple of 64) carrying "
                     "the recurrent state: backward rebuilds one segment's chunk states at a time (exact). 0 = off")
@@ -2423,8 +2436,8 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=0,
         help="context-parallel (Ulysses) degree for long-context arms. 0/1 = no CP (default). "
-        "Shards the sequence over cp_degree GPUs; bounded by n_kv_heads (dense qwen3=8, hybrid "
-        "qwen3_5=4). world_size must be divisible by it; the dp/FSDP dim becomes world_size/cp.",
+        "Shards the sequence over cp_degree GPUs; must divide n_heads (KV heads replicated past n_kv_heads; "
+        "qwen3_5 4B <= 16, 0.8B <= 8). world_size must be divisible by it; the dp/FSDP dim becomes world_size/cp.",
     )
     ap.add_argument(
         "--rope-yarn-factor",
@@ -2508,6 +2521,13 @@ def parse_args() -> argparse.Namespace:
         "full save costs ~82G of user quota and ~25 min of NFS writes that nothing reads. "
         "Incompatible with resuming the run later.",
     )
+    ap.add_argument("--pack-unpack-long", type=int, default=0,
+                    help="--pack: windows holding a document longer than N tokens run unpacked (no doc lengths); pair with "
+                    "a pool whose long rows are padded to the window by a label-free filler document (assemble_mix "
+                    "--pad-long-to). 0 = off")
+    ap.add_argument("--no-data-shuffle", action="store_true",
+                    help="train on the pool's rows in file order (parts in glob order, rows in part order) instead of the "
+                    "seeded shuffle; for pools whose order is planned (e.g. longctx_contra assemble_mix.py --ordered)")
     ap.add_argument("--no-compile", dest="compile", action="store_false")
     ap.add_argument(
         "--dry-run",
@@ -2539,6 +2559,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--prefix-chunk-offload", action="store_true",
                     help="--prefix-chunk: keep the prefix blocks' activation-checkpoint inputs in pinned host memory")
     opts = ap.parse_args()
+    if opts.pack_unpack_long:
+        os.environ["OLMO_UNPACK_LONG_DOCS"] = str(opts.pack_unpack_long)
+        os.environ.setdefault("OLMO_GDN_PACKED_GROUP", str(opts.pack_unpack_long))
     if opts.prefix_chunk_offload:
         os.environ["OLMO_OTR_PREFIX_OFFLOAD"] = "1"
     if opts.otr_keep_cap:

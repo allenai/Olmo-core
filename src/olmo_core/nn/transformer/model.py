@@ -1,3 +1,4 @@
+import os
 import logging
 from collections import defaultdict
 from functools import cached_property
@@ -2686,6 +2687,33 @@ class Transformer(nn.Module):
                 "would misalign the hidden states."
             )
 
+        # Packed windows holding a document longer than OLMO_UNPACK_LONG_DOCS tokens (trainer --pack-unpack-long) run
+        # down the UNPACKED path: no doc lengths, exactly a single-row step (longctx_contra 2026-11-19: a packed 1M
+        # window OOMed where the same row unpacked peaks at 67 GiB). The pool pads such rows to the full window with a
+        # label-free filler document, so nothing else shares the window; the FLOP meter then charges the row up to its
+        # first EOS.
+        _ul = int(os.environ.get("OLMO_UNPACK_LONG_DOCS", "0") or 0)
+        if _ul and kwargs.get("doc_lens") is not None:
+            _dl = kwargs["doc_lens"]
+            if os.environ.get("OLMO_UNPACK_DEBUG") and self.training:
+                _nz = _dl[_dl > 0]
+                print(f"[unpack-long] window docs {int(_nz.numel())} max {int(_dl.max())} first {_nz[:4].tolist()} "
+                      f"unpack {int(_nz[0]) > _ul if _nz.numel() else False}", flush=True)
+            # the FIRST document decides: a long row starts its own window, while the packer's trailing fill can
+            # also show up as one long "document" in a window of short rows (lcsmQ5: 151 docs, max 661,055)
+            _first = _dl[0][_dl[0] > 0][:1] if _dl.dim() == 2 else _dl[_dl > 0][:1]
+            if _first.numel() and int(_first[0]) > _ul:
+                kwargs.pop("doc_lens", None)
+                kwargs.pop("max_doc_lens", None)
+                # documents packed after the long one would now see it: take them out of the loss
+                _eos = getattr(self, "_flop_pad_id", None)
+                if labels is not None and _eos is not None:
+                    for _b in range(input_ids.shape[0]):
+                        _pos = torch.nonzero(input_ids[_b] == _eos)
+                        if _pos.numel():
+                            labels = labels.clone() if _b == 0 else labels
+                            labels[_b, int(_pos[0]):] = ignore_index
+
         # Soft-token document pooling ("B1"): during training, compact the sequence (pooled docs ->
         # one placeholder each) BEFORE anything else sees it. Eval/generation forwards untouched.
         soft_inject: Optional[Tuple] = None
@@ -3240,6 +3268,9 @@ class Transformer(nn.Module):
             self._cp_load_balancer = ring.load_balancer.build(cp_mesh)
         elif uly is not None:
             self._cp_load_balancer = uly.load_balancer.build(cp_mesh)
+        # CP group size: every rank of a CP group sees (and logs) the same examples, so per-example accounting
+        # (FlopMeterCallback) divides its all-reduced sums by this
+        self._cp_world_size = int(cp_mesh.size())
 
         for block in self.blocks.values():
             cast(TransformerBlockBase, block).apply_cp(cp_mesh, ring=ring, uly=uly)

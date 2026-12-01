@@ -80,6 +80,11 @@ def build_callback(cfg: Dict[str, str]):
     out_path = cfg["out"]
     stop_ce = float(cfg.get("stop_ce", 0) or 0)  # stop once the mean held-out CE at a probe is <= this
     max_train_s = float(cfg.get("max_train_s", 0) or 0)  # stop (after a final probe) once training took this long
+    # FLOP-matched budget (Prasann, 2026-11-17: cheaper arms get proportionally more steps; reference = 50 dense
+    # steps): stop (after a final probe) once the flop meter's cumulative actual PF reaches max_pf, and also probe
+    # the first time it crosses each of pf_points. The meter's total is all-reduced, so every rank decides alike.
+    max_pf = float(cfg.get("max_pf", 0) or 0)
+    pf_points = sorted(float(x) for x in str(cfg.get("pf_points", "") or "").split(",") if x)
     # step-0 cache: the dense loss of the untrained base is the same for every arm (LoRA B = 0), so it is scored once
     # per (held-out file, sets, base) and reused; each rank still scores ONE row and the run falls back to a full
     # step-0 probe if that row disagrees with the cache (an arm that changes the model at init).
@@ -142,6 +147,10 @@ def build_callback(cfg: Dict[str, str]):
             model.eval()
             rank, ws = self._rank(), self._ws()
             n = len(rows)
+            cp = int(getattr(model, "_cp_world_size", 1) or 1) if getattr(model, "_cp_load_balancer", None) is not None else 1
+            if cp > 1 or os.environ.get("DENSE_PROBE_LABELS_PATH"):
+                # (env DENSE_PROBE_LABELS_PATH: the CP path's labels / fused-CE forward without CP, to compare paths)
+                return self._probe_cp(step, model, was, t0, max(cp, 1))
             per = -(-n // ws)
             cached = self._cached0() if step == 0 else None
             if cached is not None:
@@ -160,6 +169,27 @@ def build_callback(cfg: Dict[str, str]):
                 lg = model(x, logits_to_keep=(ans - 1)[None])
                 lg = lg[0] if not isinstance(lg, torch.Tensor) or lg.dim() == 3 else lg
                 l = F.cross_entropy(lg.float(), x[0, ans], reduction="none")
+                if os.environ.get("DENSE_PROBE_DUMP") and real and i < int(os.environ["DENSE_PROBE_DUMP"]):
+                    # CE-path diagnosis: per-token CE of the logits path vs the labels / fused-CE path on this row
+                    lab = torch.full_like(x, -100)
+                    lab[0, ans - 1] = x[0, ans]
+                    out = model(x, labels=lab, ignore_index=-100, loss_reduction="none", return_logits=False)
+                    tok = (out.ce_loss if hasattr(out, "ce_loss") else out[2]).float().reshape(-1)
+                    nz = torch.nonzero(lab.reshape(-1) != -100).reshape(-1)
+                    lf = model(x, logits_to_keep=(ans - 1)[None])
+                    lf = lf[0] if lf.dim() == 3 else lf
+                    l64 = F.cross_entropy(lf.double(), x[0, ans], reduction="none")
+                    lh = model.lm_head
+                    print(f"[ce-dump] row {i} len {x.shape[1]} n_ans {len(ans)} | logits dtype {lg.dtype} | "
+                          f"lm_head loss_impl {getattr(lh, 'loss_implementation', None)} z_loss_mult "
+                          f"{getattr(model, 'z_loss_multiplier', None)} | labels-path tokens scored "
+                          f"{int((tok != 0).sum())} at {nz[:3].tolist()}..{nz[-3:].tolist()} | ans-1 {(ans - 1)[:3].tolist()}"
+                          f"..{(ans - 1)[-3:].tolist()}\n[ce-dump] logits-path f32 {[round(v, 4) for v in l.tolist()]}\n"
+                          f"[ce-dump] logits-path f64 {[round(v, 4) for v in l64.tolist()]}\n"
+                          f"[ce-dump] labels-path     {[round(v, 4) for v in tok[nz].tolist()]}\n"
+                          f"[ce-dump] labels-path nonzero outside scored positions: "
+                          f"{int((tok != 0).sum()) - int((tok[nz] != 0).sum())}; total sum {float(tok.sum()):.4f} "
+                          f"vs logits-path sum {float(l.sum()):.4f}; tokens {x[0, ans][:6].tolist()}", flush=True)
                 if real:
                     ce[i] = l.mean().double()
                     ce_sum[i] = l.sum().double()
@@ -206,6 +236,49 @@ def build_callback(cfg: Dict[str, str]):
                       f"{self._train_s:.1f}s wall {rec['wall_s']:.0f}s | {msg}", flush=True)
                 self._write()
 
+        @torch.no_grad()
+        def _probe_cp(self, step: int, model, was: bool, t0: float, cp: int):
+            """Context-parallel probe: every rank feeds every held-out row in full (the model shards the sequence over
+            its CP group itself); per-token CE comes back sharded, so the world sum of the answer-token CE counts each
+            row once per data-parallel replica (world / cp of them). No step-0 cache (scored in full)."""
+            n = len(rows)
+            ws = self._ws()
+            ce = torch.zeros(n, device="cuda", dtype=torch.float64)
+            ce_sum = torch.zeros(n, device="cuda", dtype=torch.float64)
+            for i, (_, _, r, m) in enumerate(rows):
+                x = torch.as_tensor(r[None], device="cuda")
+                lab = torch.full_like(x, -100)
+                ans = torch.as_tensor(np.nonzero(m)[0], device="cuda")
+                lab[0, ans - 1] = x[0, ans]
+                red = os.environ.get("DENSE_PROBE_REDUCTION", "sum")  # "none" = the first version (+0.05 CE offset)
+                # z_loss_multiplier: the fused-linear CE (liger) ALWAYS adds lse_square_scale * lse^2 to the loss (the
+                # LM head passes `z_loss_multiplier or 1e-4`); asking for the z-loss makes the head return it separately
+                # and subtract it, so ce_loss is the plain CE (= the logits path; 2026-11-19 ce-dump: +0.045..0.09/token)
+                out = model(x, labels=lab, ignore_index=-100, loss_reduction=red, return_logits=False,
+                            z_loss_multiplier=1e-4)
+                tok = out.ce_loss if hasattr(out, "ce_loss") else out[2]
+                ce_sum[i] = tok.float().sum().double()
+            dist.all_reduce(ce_sum)
+            ce_sum = ce_sum / float(max(1, ws // cp))
+            n_ans = torch.as_tensor([int(m.sum()) for _, _, _, m in rows], device="cuda", dtype=torch.float64)
+            ce = ce_sum / n_ans
+            model.train(was)
+            torch.cuda.reset_peak_memory_stats()
+            torch.cuda.synchronize()
+            dt = time.time() - t0
+            rec = {"step": step, "ce": ce.cpu().tolist(), "ce_sum": ce_sum.cpu().tolist(), "lr": self._lrs(),
+                   "flops": self._flops(), "probe_s": dt, "train_s_cum": self._train_s, "src": f"scored-cp{cp}",
+                   "wall_s": time.time() - T_START}
+            self.res["probes"].append(rec)
+            if self._rank() == 0:
+                by: Dict[str, List[float]] = {}
+                for (s_, t, _, _), c in zip(rows, rec["ce"]):
+                    by.setdefault(f"{s_}/{t}", []).append(c)
+                msg = " ".join(f"{k}={np.mean(v):.4f}" for k, v in by.items())
+                print(f"[dense-probe] step {step} (cp{cp}) lr {rec['lr'][0]:.3g} probe {dt:.1f}s train_cum "
+                      f"{self._train_s:.1f}s wall {rec['wall_s']:.0f}s | {msg}", flush=True)
+                self._write()
+
         def _write(self):
             tmp = out_path + ".tmp"
             with open(tmp, "w") as f:
@@ -245,6 +318,34 @@ def build_callback(cfg: Dict[str, str]):
             if trace_steps:
                 self._install_memtrace()
             self._probe(0)
+            if os.environ.get("DENSE_PROBE_SCORE_ONLY"):
+                # checkpoint-then-score: the step-0 probe IS the score of the loaded checkpoint; stop before training
+                if self._rank() == 0:
+                    self.res["finished"] = "score only"
+                    self._write()
+                if dist.is_initialized():
+                    dist.barrier()
+                os._exit(0)
+
+        def _dump_grads(self):
+            # --probe-grads PATH: dump the step-1 gradients of every trainable parameter (full tensors, rank 0) for the
+            # CP training-path check (longctx_contra, 2026-11-20)
+            gpath = cfg.get("grads", "")
+            if not gpath or getattr(self, "_grads_done", False):
+                return
+            self._grads_done = True
+            out = {}
+            for n, p in self.trainer.train_module.model.named_parameters():
+                if p.grad is None:
+                    continue
+                g = p.grad
+                g = g.full_tensor() if hasattr(g, "full_tensor") else g
+                if self._rank() == 0:
+                    out[n] = g.detach().float().cpu()
+            if self._rank() == 0:
+                os.makedirs(os.path.dirname(gpath) or ".", exist_ok=True)
+                torch.save(out, gpath)
+                print(f"[dense-probe] dumped {len(out)} grads to {gpath}", flush=True)
 
         def pre_step(self, batch: Dict[str, Any]):
             torch.cuda.synchronize()
@@ -297,6 +398,7 @@ def build_callback(cfg: Dict[str, str]):
                   ["all", "pre", "post"] + [f"b{i}" for i in range(40) if f"b{i}" in cos]), flush=True)
 
         def pre_optim_step(self):
+            self._dump_grads()
             if grad_ref and int(self.step) == 1:
                 self._grad_ref()
             # forward + backward peak, read BEFORE post_step: GPUMemoryMonitorCallback.post_step (and the online
@@ -326,9 +428,18 @@ def build_callback(cfg: Dict[str, str]):
                     print(f"[memtrace] step {int(self.step)} base {self._base_mem / 2**30:.2f} GiB | " + " ".join(
                         f"{t}{i}:{n}:{a}/{m}" for t, i, n, a, m in self._trace), flush=True)
             probed = self.step in steps
+            pf_now = float((self._flops() or {}).get("actual_pf", 0.0))
+            while pf_points and pf_now >= pf_points[0]:  # crossed a FLOP probe point at this step
+                pf_points.pop(0)
+                probed = True
             if probed:
                 self._probe(int(self.step))
             stop = ""
+            if max_pf > 0 and pf_now >= max_pf:
+                if not probed:
+                    self._probe(int(self.step))
+                    probed = True
+                stop = f"FLOP budget {pf_now:.1f} PF >= {max_pf:.1f} PF"
             if max_train_s > 0:
                 ts = torch.tensor([self._train_s], device="cuda", dtype=torch.float64)
                 if dist.is_initialized():
