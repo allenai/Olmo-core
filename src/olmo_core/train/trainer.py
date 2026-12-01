@@ -1596,7 +1596,11 @@ class Trainer:
                 log.warning(f"Run canceled from rank {canceling_rank}. Reason: {cancel_reason}")
 
     def _log_metrics(self):
-        if not self._metrics:
+        # NOTE: in a distributed run every rank has to join the reduction, even with no metrics of
+        # its own. Metrics recorded from background threads (like async checkpoint callbacks) can
+        # land on some ranks but not others by the time this is called, and skipping here on only
+        # some ranks would leave the others waiting on the reduction forever.
+        if not self._metrics and not is_distributed():
             return
 
         # Prep metrics to reduce by moving to bookkeeping device all at once.

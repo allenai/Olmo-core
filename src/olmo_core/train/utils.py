@@ -2,9 +2,10 @@ import logging
 import math
 import random
 import sys
+import zlib
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import numpy as np
 import torch
@@ -154,14 +155,14 @@ def move_metrics(
 
 
 def get_metrics_reduce_type_by_step(
-    metrics: Dict[int, Dict[str, torch.Tensor]],
+    steps: Iterable[int],
     metrics_reduce_type: Dict[str, Optional[ReduceType]],
     process_group: Optional[dist.ProcessGroup] = None,
 ) -> Dict[int, Dict[str, Optional[ReduceType]]]:
     all_ranks_metrics_reduce_type = all_gather_object(metrics_reduce_type, group=process_group)
 
     out: Dict[int, Dict[str, Optional[ReduceType]]] = defaultdict(dict)
-    for step in metrics.keys():
+    for step in steps:
         for rank_metrics_reduce_type in all_ranks_metrics_reduce_type:
             for metric_name, reduce_type in rank_metrics_reduce_type.items():
                 out[step][metric_name] = reduce_type
@@ -170,7 +171,7 @@ def get_metrics_reduce_type_by_step(
 
 
 def get_metric_world_sizes_by_step(
-    metrics: Dict[int, Dict[str, torch.Tensor]],
+    steps: Iterable[int],
     metrics_reduce_type: Dict[str, Optional[ReduceType]],
     process_group: Optional[dist.ProcessGroup] = None,
 ) -> Dict[int, Dict[str, int]]:
@@ -179,7 +180,7 @@ def get_metric_world_sizes_by_step(
     )
 
     all_steps_world_sizes: Dict[int, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    for step in metrics.keys():
+    for step in steps:
         for rank_metrics_reduce_type in all_ranks_metrics_reduce_type:
             for metric_name in rank_metrics_reduce_type.keys():
                 all_steps_world_sizes[step][metric_name] += 1
@@ -197,6 +198,14 @@ def check_metrics_consistent(
         if metrics_to_reduce != all_ranks_metrics_to_reduce[rank]:
             return False
     return True
+
+
+def _metrics_signature(metrics: Dict[int, Dict[str, torch.Tensor]]) -> int:
+    # A deterministic (across processes) fingerprint of the (step, name) pairs a rank holds.
+    keys = sorted(
+        f"{step}:{name}" for step, step_metrics in metrics.items() for name in step_metrics
+    )
+    return zlib.crc32("\n".join(keys).encode())
 
 
 @torch.no_grad()
@@ -218,16 +227,40 @@ def reduce_metrics(
 
     world_size = get_world_size(process_group)
     divide_factor = get_reduce_divide_factor(world_size)
+
+    # Which (step, name) pairs a rank holds can depend on thread timing, for example when a metric
+    # is recorded from an async checkpoint's done-callback. The flattened all-reduces below are only
+    # correct when every rank holds the same pairs, so check that first with one small all-reduce.
+    # Every rank must take part, even one with no metrics, or the ranks that do have metrics
+    # would wait on it forever.
+    signature = _metrics_signature(metrics)
+    agreement = torch.tensor(
+        [int(bool(metrics)), signature, -signature], dtype=torch.int64, device=device
+    )
+    dist.all_reduce(agreement, op=dist.ReduceOp.MAX, group=process_group)
+    any_metrics, max_signature, neg_min_signature = agreement.tolist()
+    if not any_metrics:
+        return out
+    if max_signature != -neg_min_signature:
+        metrics_consistent = False
+
+    steps: List[int]
     all_steps_metric_world_sizes: Dict[int, Dict[str, int]] = {}
     all_steps_metrics_reduce_type: Dict[int, Dict[str, Optional[ReduceType]]] = {}
-    if not metrics_consistent:
+    if metrics_consistent:
+        steps = sorted(metrics.keys())
+    else:
+        all_ranks_steps: List[Set[int]] = all_gather_object(
+            set(metrics.keys()), group=process_group
+        )
+        steps = sorted(set().union(*all_ranks_steps))
         all_steps_metric_world_sizes = get_metric_world_sizes_by_step(
-            metrics,
+            steps,
             metrics_reduce_type,
             process_group=process_group,
         )
         all_steps_metrics_reduce_type = get_metrics_reduce_type_by_step(
-            metrics,
+            steps,
             metrics_reduce_type,
             process_group=process_group,
         )
@@ -238,7 +271,7 @@ def reduce_metrics(
     max_metric_names: List[List[str]] = []
     max_metric_values: List[torch.Tensor] = []
 
-    for step in sorted(metrics.keys()):
+    for step in steps:
         step_metrics_reduce_type: Dict[
             str, Optional[ReduceType]
         ] = all_steps_metrics_reduce_type.get(step, metrics_reduce_type)
@@ -247,7 +280,7 @@ def reduce_metrics(
         step_max_metric_names: List[str] = []
         step_max_metric_values: List[torch.Tensor] = []
 
-        step_metrics = metrics[step]
+        step_metrics = metrics.get(step, {})
 
         sorted_metric_names: List[str]
         if not metrics_consistent:
@@ -328,7 +361,7 @@ def reduce_metrics(
     all_sum_metrics = all_sum_metrics.cpu()
     all_max_metrics = all_max_metrics.cpu()
 
-    for i, step in enumerate(sorted(metrics.keys())):
+    for i, step in enumerate(steps):
         step_metrics_reduce_type = all_steps_metrics_reduce_type.get(step, metrics_reduce_type)
         step_sum_metric_names = sum_metric_names[i]
         step_sum_metric_items = all_sum_metrics[i].tolist()
