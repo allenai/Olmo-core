@@ -4,6 +4,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from weakref import ref
 
 import torch
 import torch.distributed as dist
@@ -136,14 +137,6 @@ class MultiGroupDistributedDataParallel(Module):
         self.require_forward_param_sync = True
         self.overlap_grad_reduce = True
 
-        # Multi-process-group support.
-        if param_process_group_fn is None:
-            # default to single process group
-            def param_process_group_fn(_name, _param):
-                return self.process_group
-
-        self._param_process_group_fn = param_process_group_fn
-
         self._accumulate_grads_in_fp32 = accumulate_grads_in_fp32
         self._reduce_grads_in_fp32 = reduce_grads_in_fp32
         self.use_reduce_scatter = use_reduce_scatter
@@ -209,7 +202,7 @@ class MultiGroupDistributedDataParallel(Module):
         for name, param in self.module.named_parameters():
             if name in self.parameters_to_ignore:
                 continue
-            pg = self._param_process_group_fn(name, param)
+            pg = param_process_group_fn(name, param) if param_process_group_fn is not None else None
 
             if pg is None:
                 pg = self.process_group
@@ -240,28 +233,24 @@ class MultiGroupDistributedDataParallel(Module):
         self._build_grad_buckets()
         self._bind_bucket_views(zero_buffers=True, reason="initialization")
 
-        self._fp32_acc_hooks = []
-        if self._accumulate_grads_in_fp32:
-            # Only the non-ignored params have bucket views; installing the fp32 hook on an ignored
-            # param would make it index a missing _param_to_bucket_view entry during backward.
-            for p in self._module_parameters:
-                if not p.requires_grad:
-                    continue
-                self._fp32_acc_hooks.append(
-                    p.register_post_accumulate_grad_hook(self._fp32_post_grad_acc_hook)
-                )
-
-        # Register the AccumulateGrad post hooks that drive this wrapper's
-        # own bucket readiness/gradient-reduction path.
+        self._fp32_acc_hooks: list[RemovableHandle] = []
         self._accum_grad_hooks: list[RemovableHandle] = []
 
         self._param_grad_ready: OrderedDict[torch.nn.Parameter, bool] = OrderedDict()
         self._next_reduce_bucket_idx = 0
 
         # Hooks that control bucketed gradient reduction.
-        self._register_accum_grad_hook()
+        self._register_accum_grad_hooks()
         # Experimental, explicitly exclusive expert-leaf accumulation. Bind after
         # materialization so meta->CUDA parameter replacement cannot lose ownership.
+        wrapper = ref(self)
+
+        def begin_external_grad(param):
+            ddp = wrapper()
+            if ddp is None:
+                raise RuntimeError("External gradient requires a live DDP wrapper")
+            return ddp._profile_begin_external_grad(param)
+
         for child in module.modules():
             if getattr(child, "_profile_rounded_wgrad", False):
                 if not self._accumulate_grads_in_fp32 or not self._reduce_grads_in_fp32:
@@ -270,7 +259,7 @@ class MultiGroupDistributedDataParallel(Module):
                     if param not in self._param_to_bucket_view:
                         raise RuntimeError("Rounded wgrad parameter is not managed by this DDP")
                     self._profile_external_written[param] = -1
-                    param._olmo_profile_begin_external_grad = self._profile_begin_external_grad
+                    param._olmo_profile_begin_external_grad = begin_external_grad
 
     def __getattr__(self, name: str) -> Any:
         """Forward missing attributes to the wrapped module."""
@@ -725,19 +714,34 @@ class MultiGroupDistributedDataParallel(Module):
         self._profile_external_written[param] = self._profile_forward_epoch
         return destination, lambda: self._notify_grad_ready(param)
 
-    def _register_accum_grad_hook(self):
-        for index, param in enumerate(self._module_parameters):
+    def _register_accum_grad_hooks(self):
+        # Parameters can outlive the wrapper. Their hooks must let the wrapper release
+        # process groups before the interpreter shuts down.
+        wrapper = ref(self)
+
+        def accumulate_grad(param):
+            ddp = wrapper()
+            if ddp is not None:
+                ddp._fp32_post_grad_acc_hook(param)
+
+        def notify_grad_ready(param):
+            ddp = wrapper()
+            if ddp is not None:
+                ddp._notify_grad_ready(param)
+
+        for param in self._module_parameters:
             if not param.requires_grad:
                 continue
 
-            # set up param order
             self._param_grad_ready[param] = False
+            if self._accumulate_grads_in_fp32:
+                self._fp32_acc_hooks.append(
+                    param.register_post_accumulate_grad_hook(accumulate_grad)
+                )
 
-            # To ensure parameter gradients are reduced in the same order, the
-            # hook only reports readiness. The AR or RS collective is launched
-            # later in bucket order.
+            # Report readiness after accumulation so collectives launch in bucket order.
             self._accum_grad_hooks.append(
-                param.register_post_accumulate_grad_hook(self._notify_grad_ready)
+                param.register_post_accumulate_grad_hook(notify_grad_ready)
             )
 
     def finalize_grad_reduce(self):

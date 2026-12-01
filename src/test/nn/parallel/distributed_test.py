@@ -1,5 +1,6 @@
 import copy
 from types import SimpleNamespace
+from weakref import ref
 
 import pytest
 import torch
@@ -255,6 +256,36 @@ def _run_buffered_module_grad_parity(d: int):
     for (name, p), g_ref in zip(ddp.module.named_parameters(), expected):
         assert p.grad is not None, f"missing grad for {name}"
         torch.testing.assert_close(p.grad, g_ref, rtol=1e-5, atol=1e-6)
+
+
+def _run_wrapper_lifetime(accumulate_grads_in_fp32: bool):
+    model = SimpleModel(16, 32, 8)
+    ddp = MultiGroupDistributedDataParallel(
+        model,
+        init_sync=False,
+        accumulate_grads_in_fp32=accumulate_grads_in_fp32,
+        reduce_grads_in_fp32=accumulate_grads_in_fp32,
+    )
+    ddp(torch.randn(4, 16)).sum().backward()
+    ddp.finalize_grad_reduce()
+
+    wrapper = ref(ddp)
+    del ddp
+    assert wrapper() is None, "parameter hooks kept the DDP wrapper alive"
+
+    # Keep the underlying parameters alive and exercise hooks after wrapper release.
+    model.zero_grad()
+    model(torch.randn(4, 16)).sum().backward()
+
+
+@pytest.mark.parametrize("accumulate_grads_in_fp32", [False, True])
+def test_parameter_hooks_release_ddp_wrapper(accumulate_grads_in_fp32):
+    run_distributed_test(
+        _run_wrapper_lifetime,
+        backend="gloo",
+        start_method="spawn",
+        func_args=(accumulate_grads_in_fp32,),
+    )
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
