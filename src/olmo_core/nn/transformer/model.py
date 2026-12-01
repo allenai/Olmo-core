@@ -1764,8 +1764,20 @@ class Transformer(nn.Module):
         grad_was = torch.is_grad_enabled()
         if otr_nograd:
             torch.set_grad_enabled(False)
+        prefix_done = 0
+        if otr_layer > 0 and not otr_nograd and token_exit is None and capture_layers is None and not ld_skip:
+            from ..prefix_chunk import prefix_chunk_size, run_prefix_chunked
+
+            pc = prefix_chunk_size()
+            if pc > 0:  # every rank (the chunk count is agreed across ranks inside)
+                # memscale: blocks [0, otr_layer) chunk by chunk, so the checkpointed backward recomputes one
+                # (block, chunk) at a time; same FLOPs as the unchunked path (olmo_core.nn.prefix_chunk)
+                h = run_prefix_chunked(self, h, all_block_kwargs, per_block_kwargs, otr_layer, pc)
+                prefix_done = otr_layer
         for block_key, block in self.blocks.items():
             block_idx = int(block_key)
+            if block_idx < prefix_done:
+                continue
             if otr_nograd and block_idx == otr_nograd_end:
                 torch.set_grad_enabled(grad_was)
                 # a fresh leaf: the router's target hook at the split reads dL/dh at or above here
@@ -2792,6 +2804,11 @@ class Transformer(nn.Module):
                 from ..pooled_soft_token import example_lengths
 
                 dense_lens = example_lengths(input_ids, None, pst0["eos_id"])
+            gdd = getattr(self, "_gold_doc_drop", None)
+            if gdd is not None and self.training and not packed:
+                # whole-document drop before block 0 (olmo_core.nn.gold_doc_drop): dense_lens above stay the
+                # original rows, the actual lengths below are the shortened ones
+                input_ids, labels = gdd.apply(input_ids, labels, ignore_index)
             compacted = self._compact_pooled_soft_tokens(input_ids, labels, ignore_index)
             if compacted is None and packed:
                 input_ids, labels = packed_orig[0], packed_orig[1]

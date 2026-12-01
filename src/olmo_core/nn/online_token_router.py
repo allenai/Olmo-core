@@ -40,6 +40,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -206,6 +207,11 @@ class OnlineRouterConfig:
     use_hidden: bool = True
     use_query: bool = True
     use_gold: bool = False
+    gold_prior: str = ""
+    """``"G,N"`` (root stage, per-document share only): gold documents keep ``G x`` and the others ``N x`` the
+    per-document share, scaled per row by a strength ``s ~ U(gold_prior_smin, 1)`` (mult ``1 + s (G - 1)``);
+    rows in ``noprior_fps`` (gold doc drop ``whole_frac``) get ``s = 0``; no score refill of the freed budget."""
+    gold_prior_smin: float = 0.0
     target: str = "gnorm"
     ridge: float = 0.1
     """Ridge strength, relative to the mean diagonal of the (decayed) Gram matrix."""
@@ -888,6 +894,34 @@ class OnlineTokenRouter:
                 self._flop(model, per_tok * input_ids.numel())
         return h
 
+    def _gold_prior_frac(self, input_ids: torch.Tensor, chunk_ids: torch.Tensor, kd: float) -> torch.Tensor:
+        """(B, n_docs) per-document keep fraction under ``gold_prior`` (see the config field)."""
+        from .attention.gold_grad_mask import content_fingerprint_from_row
+
+        G, N = (float(x) for x in self.cfg.gold_prior.split(","))
+        B = input_ids.shape[0]
+        cid = chunk_ids.to(torch.long)
+        n_docs = max(1, int(cid.max().item()) + 1)
+        g = torch.zeros(B, n_docs, dtype=torch.float32)
+        s = torch.zeros(B, 1, dtype=torch.float32)
+        gen = torch.Generator().manual_seed((self.cfg.seed * 31 + self.step * 7919 + self.rank * 104_729
+                                             + self._calls) % (2**62))
+        noprior = getattr(self, "noprior_fps", set())
+        rows = input_ids.detach().to("cpu").tolist()
+        for b in range(B):
+            fp = content_fingerprint_from_row(rows[b], self.eos_id)
+            gold = self.gold.get(fp) if self.gold is not None else None
+            u = float(torch.rand(1, generator=gen))
+            if gold is None or fp in noprior:
+                continue
+            s[b, 0] = self.cfg.gold_prior_smin + (1.0 - self.cfg.gold_prior_smin) * u
+            for d in gold:
+                if 0 <= d < n_docs:
+                    g[b, d] = 1.0
+        mult = torch.where(g > 0, 1.0 + s * (G - 1.0), 1.0 + s * (N - 1.0))
+        self._stat("gold_prior_s", float(s.mean()))
+        return (kd * mult).clamp(min=0.0, max=1.0).to(input_ids.device)
+
     def _row_gold(self, input_ids: torch.Tensor, chunk_ids: torch.Tensor) -> torch.Tensor:
         """(B, T) float gold-document flag per token (0 where unknown)."""
         from .attention.gold_grad_mask import content_fingerprint_from_row
@@ -1105,6 +1139,12 @@ class OnlineTokenRouter:
             m_ = self.keep_mult()
             kf = min(1.0, kf * m_) if self.stage_idx == 0 else min(1.0, kf / m_)
             self._stat("keep_mult", m_)
+        keep_cap = int(os.environ.get("OLMO_OTR_KEEP_CAP", "0") or 0) if self.stage_idx == 0 else 0
+        if keep_cap > 0 and int(n_body.max()) > 0:
+            # memscale: a kept-token BUDGET fixed in tokens (first cut only; the later stages keep a share of these),
+            # so the blocks after the cut see a width that does not grow with the row (--st-otr-keep-cap)
+            kf = min(kf, keep_cap / float(n_body.max()))
+            self._stat("keep_cap_frac", kf)
         if dense and c.dense_keep_frac < 1.0 and self.w is not None and self.step > c.warmup_steps:
             # the periodic "dense" step routes at dense_keep_frac instead of the full context (bounded peak memory)
             dense, kf = False, c.dense_keep_frac
@@ -1164,13 +1204,19 @@ class OnlineTokenRouter:
                 # (exploration tokens rank first, so they count against their document's share)
                 from .attention.chunked_mask import FREE_CHUNK_ID, mark_doc_topk_tokens_free
 
-                if kd >= 1.0:
+                kdf = self._gold_prior_frac(ids, cid, kd) if (c.gold_prior and self.stage_idx == 0
+                                                               and self.gold is not None) else None
+                if kd >= 1.0 and kdf is None:
                     keep = body.clone()
                 else:
                     sc_d = torch.where(explore | forced, torch.full_like(score, 1e30), score)
                     ds, de = self._doc_ids()
-                    out = mark_doc_topk_tokens_free(cid, ids, sc_d, doc_start_id=ds, doc_end_id=de, k=kd)
+                    out = mark_doc_topk_tokens_free(cid, ids, sc_d, doc_start_id=ds, doc_end_id=de, k=kd,
+                                                    n_docs=(kdf.shape[1] if kdf is not None else None),
+                                                    k_doc_frac=kdf)
                     keep = keep | (body & (out == FREE_CHUNK_ID))
+                    if kdf is not None:
+                        k = keep.sum(dim=1)  # no refill: the prior moves budget off the non-gold documents
             if c.min_per_doc > 0:
                 # per-document FLOOR: every document keeps at least its top min_per_doc body tokens by score (all of
                 # a shorter one), counted against the budget -- tiny documents (strmatch: ~25 tokens) are otherwise
@@ -1419,6 +1465,33 @@ class OnlineTokenRouter:
         self._stat("wts_p_mean", float(pb.mean()) if pb.numel() else float("nan"))
         self._stat("wts_exp_keep_frac", float(pb.sum() / max(1.0, float(pb.numel()))))
         return keep
+
+    def _oracle_pick(self, fp, body, ids, cid, score) -> Tuple[torch.Tensor, bool]:
+        """score == "oracle": the keep set is chosen OUTSIDE the router (``olmo_core.nn.oracle_token_select``) from the
+        step's own dense gradient. ``_oracle_keep`` = (B, T) bool over ORIGINAL columns for this stage (None or
+        ``_force_dense`` = keep every body token: the dense passes). The router itself is still fit online (a shadow
+        router); when it has weights, the overlap of its same-size top-k with the oracle set is logged."""
+        m = getattr(self, "_oracle_keep", None)
+        if getattr(self, "_force_dense", False) or m is None:
+            if self.stage_idx == 0:
+                # the oracle trainer reads the router's own body / chunk ids / gold flags of the dense pass
+                gold = self._row_gold(ids, cid) if self.gold is not None else None
+                self._oracle_seen = {"body": body.detach().clone(), "cid": cid.detach().clone(),
+                                     "gold": None if gold is None else gold.detach().clone()}
+            return body.clone(), True
+        col = fp["_col"].clamp(min=0)
+        m = m.to(body.device)
+        if m.shape[1] <= int(col.max().item()):
+            m = torch.nn.functional.pad(m, (0, int(col.max().item()) + 1 - m.shape[1]))
+        keep = body & torch.gather(m, 1, col)
+        if score is not None:
+            # shadow-router agreement: its own top-|keep_r| body tokens per row vs the oracle's
+            sc = torch.where(body, score.float(), torch.full_like(score.float(), -float("inf")))
+            rank = (-sc).argsort(dim=1).argsort(dim=1)
+            top = body & (rank < keep.sum(dim=1, keepdim=True))
+            self._stat("oracle_router_overlap", float((top & keep).sum()) / max(1.0, float(keep.sum())))
+            self._stat("oracle_router_overlap_chance", float(keep.sum()) / max(1.0, float(body.sum())))
+        return keep, False
 
     def mid_compact(self, model, h: torch.Tensor, block_kwargs: Dict[str, Any]) -> Tuple[torch.Tensor, Dict[str, Any]]:
         """Mid-stack drop at block ``drop_layer``: score the forward's own hidden state, gather the kept

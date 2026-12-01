@@ -1,0 +1,138 @@
+[
+ {
+  "id": "ref",
+  "family": "reference",
+  "title": "Dense full fine-tune and dense LoRA at 4k-16k",
+  "what": "Reference loss-vs-FLOPs curves (probes every 10 steps to step 100). Every speedup on this page is read against these.",
+  "status": "done",
+  "result": "Held-out CE at step 50 / 100: dense full FT 0.176 / 0.135, dense LoRA LR 1e-5 0.170 / 0.131, dense LoRA LR 2e-5 0.126 at step 100 (dense LoRA costs 0.74x dense per step). The reference is the cheaper of the three at each loss level."
+ },
+ {
+  "id": "recipe",
+  "family": "baseline",
+  "title": "Current recipe (router, keep 20% after block 7, 7% after block 16)",
+  "what": "The 8k recipe unchanged at 4k-16k on the new tasks, plus random keep at the same budget.",
+  "status": "done",
+  "result": "Recipe: 0.22x dense per step, 1.7x fewer FLOPs than the tuned dense-LoRA reference to the 100-step level, 1.4x on the worst task. Random keep at the same budget: 0.54x of the recipe's efficiency; random keep 9%: 0.42x; keep 10%/3.5%: 0.71x; 5%/2%: 0.55x; 2%/1%: 0.27x."
+ },
+ {
+  "id": "prefix",
+  "family": "early layers",
+  "title": "Frozen no-grad prefix + earlier cuts",
+  "what": "Blocks 0-k run forward-only (no backward, no stored activations), tokens dropped from block 2-4 onward in more stages. Attacks the 0.2x/step floor of blocks 0-6 and the memory peak.",
+  "status": "dropped",
+  "result": "Negative. Freezing blocks 0-6 (forward-only) with the recipe's cuts: 0.149x dense per step, 0.282 held-out CE at step 60 vs about 0.19 for the recipe; deeper freezing is worse (0.399 / 0.491 / 0.647 with the boundary at block 7 / 16 / 20 plus earlier cuts). Earlier cuts alone (first cut at block 2) also trail the recipe per FLOP. Transient memory is unchanged under activation checkpointing. The gradient into the early blocks carries most of the learning. Branch loop/prefix."
+ },
+ {
+  "id": "goldrand",
+  "family": "gold + randomness",
+  "title": "Gold-aware stochastic keep",
+  "what": "Per-document keep probability raised for gold documents but never 1 and never 0 for distractors, so the kept set does not reveal the answer; drop before block 0 as well as mid-stack.",
+  "status": "done",
+  "result": "Mixed. Best arm grJ (0.133x dense per step): 1.26x the recipe at matched loss on the main pool at step 108, but on the 50/50 pool gold-aware arms are level with or behind the plain recipe on that pool, so the two gains do not stack. The cheapest arms (0.07-0.08x) stay shallow (0.27-0.34 held-out CE)."
+ },
+ {
+  "id": "earlyloss",
+  "family": "early-layer signal",
+  "title": "Loss and backward through the first few blocks only",
+  "what": "An early-exit answer loss after block k gives true per-token gradients at full length for the cost of k blocks; use them to pick tokens and to train the early blocks.",
+  "status": "dropped",
+  "result": "Negative. Selecting tokens by the gradient of an early-exit answer loss is worse than the ridge router at the recipe's keep (0.213 vs 0.175 held-out CE at step 75) and at 10%/3% (0.237 vs 0.224); it only wins at a very aggressive cut after block 2 (0.584 vs 0.763 at step 40), far from any reference level. The auxiliary early loss slows training; training the early blocks by the early loss alone fails (0.503). The frozen head at block 7 gives an early-exit CE near uniform, so its gradient is weak. Branch loop/earlyloss."
+ },
+ {
+  "id": "detach",
+  "family": "KV reuse",
+  "title": "Detached context / reused context states",
+  "what": "Context tokens run forward-only (or reuse cached states), gradient only through query and answer tokens; then drop context tokens aggressively in that no-grad pass.",
+  "status": "dropped",
+  "result": "Negative for FLOPs. Context forward-only from block 0, no drops: 0.15x of the recipe's efficiency; from block 7: 0.354 at step 97; from block 16: 0.207 at 131 PF vs the recipe's 0.145; with a 1,024-token gradient tail: 0.375 at step 173; every 4th step dense: 0.44x of the recipe. The memory arms with activation checkpointing off produced no result. Branch loop/detach."
+ },
+ {
+  "id": "rows",
+  "family": "cross-row",
+  "title": "FLOP-aware row sampling and row skipping",
+  "what": "Sample rows by expected loss decrease per FLOP (short rows more often, a tail of 16k rows), skip rows a cheap early-exit loss marks as solved.",
+  "status": "running",
+  "result": "Recipe on rows <= 5k: 3.2-3.4x vs dense LoRA down to held-out CE 0.125, then it plateaus at 0.119 (no 8k / 16k rows). Length curriculum on the 50/50 pool: 2.7-3.4x, no better than the static mix. Token-budget batches help dense LoRA (1.4-1.5x) more than the recipe."
+ },
+ {
+  "id": "subproblem",
+  "family": "gold + randomness",
+  "title": "Label-consistent sub-problems",
+  "what": "Train on a random subset of a row's documents with the answer rewritten for the subset (reorder, qdmatch), mixed with a few full rows.",
+  "status": "running",
+  "result": "Works. Recipe on the 80/20 short/long pool: 3.1-3.4x fewer FLOPs than dense LoRA at held-out CE 0.125 (two seeds); 50/50 pool: 2.9-3.0x; plain recipe 1.9-2.2x. Short rows alone fall behind. Dense LoRA on the same pools gains less (1.4-1.5x with token-budget batches). Next: 90% and 95% short, long tail only at 16k, short part only at 1k, full-epoch runs. On the 16k rows alone the mixed pools are only about 1.1-1.2x ahead of the plain recipe (56 rows, noisy)."
+ },
+ {
+  "id": "ffnskip",
+  "family": "early layers",
+  "title": "Skip the FFN for context tokens",
+  "what": "Context tokens stay in attention / GDN mixing but skip most FFNs, instead of leaving the sequence.",
+  "status": "dropped",
+  "result": "Negative. Body tokens skipping the FFN in blocks 0-6 with probability 0.5: 0.193x dense per step (the recipe is 0.220x) but 0.274 held-out CE at step 50 vs the recipe's 0.201. Skipping every body-token FFN in blocks 0-3 stops learning (0.779 at step 50): training adapts to FFN-free tokens and the dense eval forward runs every FFN. Ceiling of the idea: the FFN is 41-62% of a block's per-token FLOPs. Branch loop/ffnskip."
+ },
+ {
+  "id": "cptbase",
+  "family": "base model",
+  "title": "Start from a base with token-drop continued pre-training",
+  "what": "Look for existing drop-CPT checkpoints and test whether aggressive dropping loses less from such a base. No CPT runs inside the loop.",
+  "status": "done",
+  "result": "Router recipe from the token-exit CPT base and the dense-CPT control: 0.65-0.77x of the recipe's efficiency at matched loss, no better than the standard base at the same keep (0.71x at keep 10%/3.5%). No benefit from the drop-CPT base in this proxy."
+ },
+ {
+  "id": "hparams",
+  "family": "optimisation",
+  "title": "LR, batch size and schedule per FLOP",
+  "what": "Cheap arms can afford more, smaller steps: rows per step, LR and warmup tuned per FLOP rather than per step.",
+  "status": "done",
+  "result": "Recipe at LR 2e-5: 0.85x; LR 4e-5: 0.61x; 8 rows/step: 0.74x; 8 rows/step at LR 2e-5: 0.62x of the recipe's efficiency at matched loss. Dense LoRA: LR 2e-5 slightly better than 1e-5 (0.126 vs 0.131 at step 100), LR 4e-5 worse (0.170)."
+ },
+ {
+  "id": "cptnative",
+  "family": "base model",
+  "title": "Drop-CPT bases fine-tuned in their own token-exit format",
+  "what": "Token exit at block 8 and at the input (first+last rule), from the matching CPT base and from the standard base, at fixed compression 0.2 / 0.1 / 0.05.",
+  "status": "dropped",
+  "result": "Negative. Input-level token exit (first+last rule, keep 5-10%) improves for 25-50 steps and then degrades on the dense probe from both the standard and the drop-CPT base (never below 0.69). Exit at block 8, keep 10%: 0.233 (CPT base) vs 0.238 (standard base) at step 93, a tie, both behind the recipe. The CPT bases start 0.25-0.32 held-out CE worse than the standard base on these tasks."
+ },
+ {
+  "id": "multiq",
+  "family": "more supervision per context",
+  "title": "Multi-question rows",
+  "what": "Each row keeps its original question and answer, then appends 8-32 short sub-questions derived from its gold (which passage follows X, which document matches query j, which claim contradicts claim i, is document i an outlier). The context is paid for once; the extra answers cost only their own tokens.",
+  "status": "dropped",
+  "result": "Negative. Recipe on multi-question rows: 0.124 held-out CE at 220 PF vs the plain recipe's 0.124 at 180-210 PF; on the 50/50 pool 0.124 at 161 PF vs 0.125 at 135 PF. The sub-answers add 2-3x the supervised tokens but dilute the main answer's loss; a weighted variant was not tried."
+ },
+ {
+  "id": "alloc",
+  "family": "cross-row",
+  "title": "Loss-proportional task and length sampling",
+  "what": "Sample the next rows by each task-and-length cell's running training loss per FLOP instead of uniformly (reorder holds 5x the loss of the other tasks); row-level backward skipping; per-row vs per-token loss averaging.",
+  "status": "done",
+  "result": "No gain at 16k. Loss-per-cost sampling of task and length cells is level with the plain recipe on the same pool on the 16k held-out rows (1.0x on the 80/20 pool with two seeds, 0.9-1.0x on the 50/50 pool); its all-lengths gain is 1.0-1.3x and does not stack on the 80/20 pool. A stronger cost term (0.22 PF per step) stops the 16k loss tracking (0.90x). A 16k-targeted rule is level with the recipe at matched FLOPs. Loss-only sampling and a static reorder-heavy mix are level; per-row loss averaging starves reorder. No task is starved by the loss-per-cost rules. Branch loop/alloc."
+ },
+ {
+  "id": "lenscale",
+  "family": "scales with length",
+  "title": "Length-scaling breakdown and document-local attention in the early blocks",
+  "what": "Tabulate where the recipe's FLOPs go at 4k-128k rows (the full-length attention of the early blocks is quadratic in length), then make that attention document-local during training so the early blocks' cost grows linearly with length.",
+  "status": "dropped",
+  "result": "Negative as a method; the FLOP breakdown stands. Recipe cost vs dense: 0.227 / 0.217 / 0.189 / 0.168 at 4k / 16k / 64k / 128k (flop meter's formulas; 32 blocks, 8 full attention at blocks 3, 7, ..., 31). Document-local attention in training hurts learning per step: block 3 only is 0.01-0.02 held-out CE behind the recipe at every step (0.246 / 0.181 / 0.164 / 0.144 vs 0.229 / 0.172 / 0.140 / 0.124) for a 2.8% FLOP saving, so it is worse at matched FLOPs at 16k; local attention in blocks 3-15 or in all attention blocks stalls training. A causal-mask control of the same attention path trains normally and the masked attention matches a dense reference, so this is a real effect, not a bug: documents need cross-document attention in training. The floor is the linear per-token cost of blocks 0-6 (0.118x dense, 54% of the recipe's step at 16k). Branch loop/lenscale."
+ },
+ {
+  "id": "memscale",
+  "family": "scales with length",
+  "title": "Memory that stays flat at 256k-1M tokens",
+  "what": "Measure how peak training memory grows with row length (16k-256k) for dense LoRA and the recipe, then run the early blocks chunk by chunk (no-grad pass, later blocks on the kept tokens, second chunked pass with gradient) with a kept-token budget fixed in tokens, so the peak is one chunk plus the kept tokens instead of the whole row.",
+  "status": "done",
+  "result": "Works. Measured transient memory above baseline for one step (1 H200, micro-batch 1, activation checkpointing on, synthetic long rows): dense LoRA 0.37 GiB per 1k tokens (52 GiB at 128k, out of memory at 256k); recipe 0.24 (65 GiB at 256k); early blocks in 4k chunks 0.10 (57 GiB at 512k); plus a 4,096-token keep cap 0.074 (79 GiB at 1M); plus host offload of the early blocks' checkpoint inputs 0.040 (45 GiB at 1M, 86 GiB at 2M). Longest row that fits on 141 GB: dense LoRA 128k, recipe 256k, chunked 512k, capped 1M, offloaded 2M. Learning at 16k is unchanged: held-out CE at steps 50 / 100 / 150 / 200 is 0.202 / 0.161 / 0.146 / 0.123 with 4k chunks vs 0.216 / 0.156 / 0.142 / 0.121 for the recipe, same FLOPs (one seed, eval_size 184); the chunked forward is bit-exact and the gradient's cosine to the exact gradient is 0.993-0.996 (0.97-0.98 in blocks 0-6). Not yet tested: learning at 64k and beyond, where the cut cross-chunk gradient paths are a larger share, and the keep cap's effect on learning. Branch loop/memscale (merged into the loop branch; flags off by default)."
+ },
+ {
+  "id": "longpos",
+  "family": "scales with length",
+  "title": "Long-range positions on short rows",
+  "what": "Short rows only show the attention blocks distances below 2k. Give them positions that span 16k (stretching), and thin long rows by dropping whole documents at the input while keeping the survivors' original positions, so cheap rows carry long-range structure and fewer full long rows are needed for the 16k loss.",
+  "status": "done",
+  "result": "Mixed (one seed, 16k reading from 320 rows). Position-preserving document subsampling of long rows works: keeping 25% of the non-gold documents (45% of the tokens) on the all-long pool needs 1.23-1.35x fewer FLOPs than the plain recipe for the same 16k loss (about 3.1x vs dense LoRA at LR 2e-5) and ties the 80/20 pool where their FLOPs overlap; keeping 50% gives 1.10-1.16x. Position stretching of short rows does not help: a tie or slightly worse on the 80/20 pool (0.92x), and short rows alone stay far behind at 16k even when stretched (16k loss 0.46-0.57). Not yet tried: subsampling the long rows inside the 80/20 pool. Branch loop/longpos."
+ }
+]
