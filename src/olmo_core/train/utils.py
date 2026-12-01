@@ -5,7 +5,7 @@ import sys
 import zlib
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import torch
@@ -154,44 +154,58 @@ def move_metrics(
     return target
 
 
-def get_metrics_reduce_type_by_step(
-    steps: Iterable[int],
+def get_metrics_layout_by_step(
+    metrics: Dict[int, Dict[str, torch.Tensor]],
     metrics_reduce_type: Dict[str, Optional[ReduceType]],
     process_group: Optional[dist.ProcessGroup] = None,
-) -> Dict[int, Dict[str, Optional[ReduceType]]]:
-    all_ranks_metrics_reduce_type = all_gather_object(metrics_reduce_type, group=process_group)
+) -> Tuple[Dict[int, Dict[str, Optional[ReduceType]]], Dict[int, Dict[str, int]]]:
+    """
+    Gather, across all ranks, which metrics are held at each step, how each one is reduced, and
+    how many ranks hold it. Only the (step, name) pairs that some rank holds are included.
 
-    out: Dict[int, Dict[str, Optional[ReduceType]]] = defaultdict(dict)
-    for step in steps:
-        for rank_metrics_reduce_type in all_ranks_metrics_reduce_type:
-            for metric_name, reduce_type in rank_metrics_reduce_type.items():
-                out[step][metric_name] = reduce_type
+    This is a collective: every rank in ``process_group`` must call it.
 
-    return out
+    :param metrics: This rank's metrics, keyed by step and then by metric name.
+    :param metrics_reduce_type: The reduce type of each metric name this rank has recorded. It
+        must contain every name in ``metrics``.
+    :param process_group: The process group to gather over.
 
-
-def get_metric_world_sizes_by_step(
-    steps: Iterable[int],
-    metrics_reduce_type: Dict[str, Optional[ReduceType]],
-    process_group: Optional[dist.ProcessGroup] = None,
-) -> Dict[int, Dict[str, int]]:
-    all_ranks_metrics_reduce_type: List[Dict[str, Optional[ReduceType]]] = all_gather_object(
-        metrics_reduce_type, group=process_group
+    :returns: Two maps keyed by step and then by metric name: the reduce type of each metric,
+        and the number of ranks that hold that metric at that step.
+    """
+    local_layout: Dict[int, Dict[str, Optional[ReduceType]]] = {
+        step: {name: metrics_reduce_type[name] for name in step_metrics}
+        for step, step_metrics in metrics.items()
+    }
+    all_ranks_layout: List[Dict[int, Dict[str, Optional[ReduceType]]]] = all_gather_object(
+        local_layout, group=process_group
     )
 
-    all_steps_world_sizes: Dict[int, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    for step in steps:
-        for rank_metrics_reduce_type in all_ranks_metrics_reduce_type:
-            for metric_name in rank_metrics_reduce_type.keys():
-                all_steps_world_sizes[step][metric_name] += 1
+    reduce_type_by_step: Dict[int, Dict[str, Optional[ReduceType]]] = defaultdict(dict)
+    world_sizes_by_step: Dict[int, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for rank_layout in all_ranks_layout:
+        for step, step_layout in rank_layout.items():
+            for name, reduce_type in step_layout.items():
+                reduce_type_by_step[step][name] = reduce_type
+                world_sizes_by_step[step][name] += 1
 
-    return all_steps_world_sizes
+    return reduce_type_by_step, world_sizes_by_step
 
 
 def check_metrics_consistent(
     metrics_reduce_type: Dict[str, Optional[ReduceType]],
     process_group: Optional[dist.ProcessGroup] = None,
 ) -> bool:
+    """
+    Check whether every rank has recorded the same set of reduced metric names.
+
+    This is a collective: every rank in ``process_group`` must call it.
+
+    :param metrics_reduce_type: The reduce type of each metric name this rank has recorded.
+    :param process_group: The process group to check over.
+
+    :returns: ``True`` if every rank has recorded the same names with a non-``None`` reduce type.
+    """
     metrics_to_reduce: Set[str] = set(k for k, v in metrics_reduce_type.items() if v is not None)
     all_ranks_metrics_to_reduce = all_gather_object(metrics_to_reduce, group=process_group)
     for rank in range(get_world_size(process_group)):
@@ -216,6 +230,27 @@ def reduce_metrics(
     process_group: Optional[dist.ProcessGroup] = None,
     metrics_consistent: bool = True,
 ) -> Dict[int, Dict[str, float]]:
+    """
+    Reduce metrics across ranks.
+
+    In a distributed run this is a collective: every rank in ``process_group`` must call it,
+    including ranks that hold no metrics.
+
+    :param metrics: This rank's metrics, keyed by step and then by metric name.
+    :param metrics_reduce_type: The reduce type of each metric name this rank has recorded. It
+        may contain names that are not in ``metrics``.
+    :param device: The device to reduce on.
+    :param process_group: The process group to reduce over.
+    :param metrics_consistent: Whether every rank is expected to hold the same metrics. When
+        ``False``, the layout of metrics is gathered from all ranks first. When ``True``, the
+        ranks still check that they hold the same (step, name) pairs, and gather the layout if
+        they don't.
+
+    :returns: The reduced metrics, keyed by step and then by metric name. Each step contains only
+        the metrics that some rank holds at that step. A ``mean`` metric is divided by the number
+        of ranks that hold it at that step. Metrics with a ``None`` reduce type are not reduced
+        and keep this rank's value.
+    """
     metrics = move_metrics(metrics, device)
     out: Dict[int, Dict[str, float]] = defaultdict(dict)
 
@@ -250,20 +285,10 @@ def reduce_metrics(
     if metrics_consistent:
         steps = sorted(metrics.keys())
     else:
-        all_ranks_steps: List[Set[int]] = all_gather_object(
-            set(metrics.keys()), group=process_group
+        all_steps_metrics_reduce_type, all_steps_metric_world_sizes = get_metrics_layout_by_step(
+            metrics, metrics_reduce_type, process_group=process_group
         )
-        steps = sorted(set().union(*all_ranks_steps))
-        all_steps_metric_world_sizes = get_metric_world_sizes_by_step(
-            steps,
-            metrics_reduce_type,
-            process_group=process_group,
-        )
-        all_steps_metrics_reduce_type = get_metrics_reduce_type_by_step(
-            steps,
-            metrics_reduce_type,
-            process_group=process_group,
-        )
+        steps = sorted(all_steps_metrics_reduce_type.keys())
 
     # Flattened metrics by step and reduce type.
     sum_metric_names: List[List[str]] = []
