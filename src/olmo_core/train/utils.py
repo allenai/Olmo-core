@@ -358,12 +358,14 @@ def reduce_metrics(
     max_num_sum_metrics = max(t.numel() for t in sum_metric_values)
     max_num_max_metrics = max(t.numel() for t in max_metric_values)
 
+    # Ranks can hold metrics of different dtypes (float64 from Python scalars, float32 from
+    # tensors), and the all-reduces need the same dtype on every rank, so reduce in float64.
     all_sum_metrics = torch.stack(
         [F.pad(t, (0, max_num_sum_metrics - t.numel()), value=0.0) for t in sum_metric_values]
-    )
+    ).to(torch.float64)
     all_max_metrics = torch.stack(
         [F.pad(t, (0, max_num_max_metrics - t.numel()), value=0.0) for t in max_metric_values]
-    )
+    ).to(torch.float64)
     del sum_metric_values
     del max_metric_values
 

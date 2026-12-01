@@ -130,6 +130,20 @@ def run_reduce_metrics_with_rank_dependent_metrics(case: str):
         expected = {
             1: {"train/CrossEntropyLoss": 4.0, "checkpoint/save_async_duration_s": 7.0},
         }
+    elif case == "float64_metric_on_one_rank":
+        # Python-scalar metrics (like the async checkpoint duration) are recorded as float64,
+        # while the rank missing the metric fills in a placeholder.
+        raw_metrics = {}
+        if rank == 0:
+            raw_metrics = {
+                1: {
+                    "checkpoint/save_async_duration_s": torch.tensor(
+                        5.0, dtype=torch.float64, device=device
+                    )
+                }
+            }
+        metrics_reduce_type = {"checkpoint/save_async_duration_s": ReduceType.max}
+        expected = {1: {"checkpoint/save_async_duration_s": 5.0}}
     else:
         raise ValueError(case)
 
@@ -150,6 +164,7 @@ def run_reduce_metrics_with_rank_dependent_metrics(case: str):
         "stale_reduce_type_names",
         "inconsistent_hint_with_stale_names",
         "mean_on_some_ranks",
+        "float64_metric_on_one_rank",
     ],
 )
 def test_reduce_metrics_with_rank_dependent_metrics(backend, case):
