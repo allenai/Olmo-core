@@ -35,7 +35,12 @@ from olmo_core.nn.ddp.block import OLMoDDPTransformerBlockConfig
 from olmo_core.nn.transformer import OLMoDDPModelConfig
 from olmo_core.nn.transformer.config import normalize_legacy_config_dict
 from olmo_core.nn.vision import Molmo2TokenIds, MultimodalLMConfig
-from olmo_core.optim import CosWithWarmup, OptimGroupOverride, PerGroupScheduler
+from olmo_core.optim import (
+    ConstantScheduler,
+    CosWithWarmup,
+    OptimGroupOverride,
+    PerGroupScheduler,
+)
 from olmo_core.optim.multimodal_optimizer import MultimodalOLMoDDPOptimizerConfig
 from olmo_core.train import (
     Duration,
@@ -792,6 +797,8 @@ def _build_train_module(
                     warmup=connector_warmup, alpha_f=0.1, t_max=connector_horizon
                 ),
                 "vision": CosWithWarmup(warmup=policy.vision_warmup, alpha_f=0.1, t_max=horizon),
+                # A warmup schedule asserts a positive peak rate; the held experts stay at zero.
+                **({"held experts": ConstantScheduler()} if held_experts else {}),
             },
             default=CosWithWarmup(warmup=policy.lm_warmup, alpha_f=0.1, t_max=horizon),
         ),
