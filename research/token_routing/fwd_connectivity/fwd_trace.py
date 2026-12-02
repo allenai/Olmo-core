@@ -50,6 +50,7 @@ NB = 32
 LORA_R, LORA_S = 64, 32.0
 PS = (0.5, 0.8, 0.9, 0.95, 0.99)
 CHECK_PS = (0.8, 0.9, 0.95, 0.99)
+FLOW_QS = (0.5, 0.8, 0.9, 0.95)
 CLASSES = ["gold", "distractor", "marker", "prompt_query", "answer"]
 
 
@@ -245,6 +246,8 @@ class Capture:
             x = ob.float() * fac
             W[:, ss] = (x.square() * D).sum(-1).sqrt().sum(-1).T  # (T, nb)
         self.res["gdn"][b] = W
+        # write strength per token (beta * |v|, mean over heads): splits a piece's relevance over its tokens
+        self.res.setdefault("gdn_u", {})[b] = (kw["beta"][0].float() * kw["v"][0].float().norm(dim=-1)).mean(-1)
         if self.check:
             ref = norm_fn(o, gate)
             lin = (of * fac).to(ref.dtype)
@@ -317,6 +320,89 @@ def trace(cap, pred, pid, n_pieces, p):
         In[b] = src
         need = src
     return In, edges
+
+
+@torch.no_grad()
+def flow(cap, pred, pid, n_pieces):
+    """Relevance flow (rollout with contribution sizes): the answer's relevance (1, spread over the answer-predicting
+    positions) is passed down block by block; at block b each position i splits its relevance over its residual
+    (weight |x_i|, the block input; the per-token FFN goes with it) and its mixer sources (weights w_ij), in
+    proportion. DeltaNet piece relevance is spread over the piece's tokens in proportion to their write strength.
+    Returns Rin (NB, T) = relevance at each block's input (sums to 1 per block), and per block the share of
+    relevance leaving through the mixer to OTHER tokens."""
+    T = pred.numel()
+    dev = pred.device
+    R = pred.float() / pred.sum()
+    Rin = torch.zeros(NB, T, device=dev)
+    mixfrac = np.zeros(NB)
+    allrows = torch.arange(T, device=dev)
+    for b in range(NB - 1, -1, -1):
+        r = cap.res["norm_in"][b].to(dev).float()
+        new = torch.zeros(T, device=dev)
+        if b in cap.res["attn"]:
+            for rows, Wc in attn_weights(cap, b, allrows):
+                Z = r[rows] + Wc.sum(-1)
+                a_ = R[rows] / Z
+                new[rows] += a_ * r[rows]
+                contrib = a_[:, None] * Wc
+                diag = contrib[torch.arange(rows.numel(), device=dev), rows]
+                mixfrac[b] += float(contrib.sum() - diag.sum())
+                new += contrib.sum(0)
+        else:
+            W = cap.res["gdn"][b]  # (T, n_pieces)
+            Z = r + W.sum(-1)
+            a_ = R / Z
+            new += a_ * r
+            Rp = (a_[:, None] * W).sum(0)  # (n_pieces,)
+            own = (a_ * W[allrows, pid]).sum()
+            mixfrac[b] = float(Rp.sum() - own)
+            u = cap.res["gdn_u"][b].clamp(min=0) + 1e-12
+            us = torch.zeros(n_pieces, device=dev).index_add_(0, pid, u)
+            new += Rp[pid] * u / us[pid]
+        Rin[b] = new
+        R = new
+    return Rin, mixfrac
+
+
+def topq(R, q):
+    """bool mask of the smallest set of tokens holding share q of R (R >= 0)."""
+    return cover(R[None], q)[0]
+
+
+def flow_sets(Rin, pred, q):
+    """nested keep sets from relevance: In[b] = pred | top-q tokens of Rin[b'] for every b' >= b."""
+    In = torch.zeros_like(Rin, dtype=torch.bool)
+    acc = pred.clone()
+    for b in range(NB - 1, -1, -1):
+        acc = acc | topq(Rin[b], q)
+        In[b] = acc
+    return In
+
+
+def recipe_sets(score7, score16, body, cid, gen=None, f7=0.2, f16=0.07):
+    """the recipe's shape: all tokens through blocks 0-6; from block 7 each document keeps its top f7 of body tokens
+    (by score7, or random if gen), from block 16 the top f16 (by score16, within the block-7 set). Non-body
+    tokens (prompt, markers, query, answer) always stay."""
+    T = body.numel()
+    keep7 = ~body.clone()
+    keep16 = ~body.clone()
+    for c in torch.unique(cid[body]).tolist():
+        idx = torch.nonzero(body & (cid == c), as_tuple=True)[0]
+        n7 = max(1, int(round(f7 * idx.numel())))
+        n16 = max(1, int(round(f16 * idx.numel())))
+        if gen is not None:
+            u = torch.rand(idx.numel(), generator=gen, device=body.device)
+            o7 = idx[torch.argsort(u, descending=True)[:n7]]
+            o16 = o7[:n16]
+        else:
+            o7 = idx[torch.argsort(score7[idx], descending=True)[:n7]]
+            o16 = o7[torch.argsort(score16[o7], descending=True)[:n16]]
+        keep7[o7] = True
+        keep16[o16] = True
+    In = torch.ones(NB, T, dtype=torch.bool, device=body.device)
+    In[7:16] = keep7
+    In[16:] = keep16
+    return In
 
 
 # ---------------------------------------------------------------------------------------------- causal check
@@ -505,19 +591,42 @@ def main():
                     gen.manual_seed(1000 * j + int(p * 100))
                     ce_r, acc_r = sub_forward(model, x, matched_random(In, cls, pred, gen), pred, tgt)
                     rec["sub"][str(p)] = dict(ce=ce_s, acc=acc_s, ce_rand=ce_r, acc_rand=acc_r)
+            Rin, mixfrac = flow(cap, pred, pid, n_pieces)
+            rec["flow_mixfrac"] = mixfrac.tolist()
+            rec["flow_sub"] = {}
+            for q in FLOW_QS:
+                In = flow_sets(Rin, pred, q)
+                ce_s, acc_s = sub_forward(model, x, In, pred, tgt)
+                gen.manual_seed(7000 + 1000 * j + int(q * 100))
+                ce_r, acc_r = sub_forward(model, x, matched_random(In, cls, pred, gen), pred, tgt)
+                rec["flow_sub"][str(q)] = dict(share_nodes=float(In.float().mean()), ce=ce_s, acc=acc_s,
+                                               ce_rand=ce_r, acc_rand=acc_r)
+            body = cats["body"].bool()
+            if body.any():
+                rs = {}
+                for name, In in (("flow", recipe_sets(Rin[7], Rin[16], body, cats["cid"])),):
+                    rs[name] = sub_forward(model, x, In, pred, tgt)
+                rr = []
+                for sd in range(2):
+                    gen.manual_seed(9000 + 10 * j + sd)
+                    rr.append(sub_forward(model, x, recipe_sets(None, None, body, cats["cid"], gen=gen), pred, tgt))
+                rs["random"] = [float(np.mean([v[0] for v in rr])), float(np.mean([v[1] for v in rr]))]
+                rec["recipe_cut"] = {k: dict(ce=v[0], acc=v[1]) for k, v in rs.items()}
             cap.res = None
             rec["share_nodes"] = {str(p): float(ins[p].float().mean()) for p in PS}
             np.savez_compressed(fn + ".npz", In=np.stack([np.packbits(ins[p].cpu().numpy(), axis=-1) for p in PS]),
                                 cls=cls.cpu().numpy().astype(np.int8), cid=cats["cid"].cpu().numpy().astype(np.int16),
                                 body=cats["body"].cpu().numpy(), pid=pid.cpu().numpy().astype(np.int16),
                                 norm_in=res["norm_in"].half().numpy(), norm_mix=res["norm_mix"].half().numpy(),
-                                norm_ffn=res["norm_ffn"].half().numpy())
+                                norm_ffn=res["norm_ffn"].half().numpy(), Rin=Rin.cpu().numpy().astype(np.float32))
             json.dump(rec, open(fn + ".json", "w"))
             el = time.time() - t0
             if j in (0, 1, 4, 9) or j == len(idx) - 1:
                 log(f"{task} row {j + 1}/{len(idx)} T={len(ids)} ce={ce_full:.3f} share@0.9="
                     f"{rec['share_nodes']['0.9']:.3f} sub@0.9 ce={rec['sub']['0.9']['ce']:.3f} rand="
-                    f"{rec['sub']['0.9']['ce_rand']:.3f} | {el / (j + 1):.1f}s/row, ETA {el / (j + 1) * (len(idx) - j - 1) / 60:.1f} min"
+                    f"{rec['sub']['0.9']['ce_rand']:.3f} flow@0.9 share={rec['flow_sub']['0.9']['share_nodes']:.3f} ce="
+                    f"{rec['flow_sub']['0.9']['ce']:.3f} rand={rec['flow_sub']['0.9']['ce_rand']:.3f} recipe_cut="
+                    f"{json.dumps(rec.get('recipe_cut'))} | {el / (j + 1):.1f}s/row, ETA {el / (j + 1) * (len(idx) - j - 1) / 60:.1f} min"
                     + (f" checks={json.dumps(rec['checks'])}" if check else ""))
     log("done")
 
