@@ -755,7 +755,7 @@ def test_transformer_num_flops_per_token():
 @pytest.mark.parametrize(
     "config_builder,expected_d_model",
     [
-        pytest.param(TransformerConfig.gemma3_1B, 2304, id="gemma3_1B"),
+        pytest.param(TransformerConfig.gemma3_1B, 1152, id="gemma3_1B"),
         pytest.param(TransformerConfig.gemma3_4B, 2560, id="gemma3_4B"),
         pytest.param(TransformerConfig.gemma3_12B, 3840, id="gemma3_12B"),
         pytest.param(TransformerConfig.gemma3_27B, 5376, id="gemma3_27B"),
@@ -783,6 +783,61 @@ def test_gemma3_builder_configs(config_builder, expected_d_model):
     num_actual_params = sum(p.numel() for p in model.parameters())
     assert config.num_params == num_actual_params
     assert model.num_params == num_actual_params
+
+
+@pytest.mark.parametrize(
+    "config_builder,vocab_size,d_model,hidden_size,n_layers,n_heads,n_kv_heads,head_dim,window",
+    [
+        # Values from the `text_config` of the released Gemma 3 checkpoints.
+        pytest.param(
+            TransformerConfig.gemma3_1B, 262144, 1152, 6912, 26, 4, 1, 256, 512, id="gemma3_1B"
+        ),
+        pytest.param(
+            TransformerConfig.gemma3_4B, 262208, 2560, 10240, 34, 8, 4, 256, 1024, id="gemma3_4B"
+        ),
+        pytest.param(
+            TransformerConfig.gemma3_12B, 262208, 3840, 15360, 48, 16, 8, 256, 1024, id="gemma3_12B"
+        ),
+        pytest.param(
+            TransformerConfig.gemma3_27B,
+            262208,
+            5376,
+            21504,
+            62,
+            32,
+            16,
+            128,
+            1024,
+            id="gemma3_27B",
+        ),
+    ],
+)
+def test_gemma3_builder_configs_match_released_checkpoints(
+    config_builder,
+    vocab_size,
+    d_model,
+    hidden_size,
+    n_layers,
+    n_heads,
+    n_kv_heads,
+    head_dim,
+    window,
+):
+    config = config_builder()
+    assert config.vocab_size == vocab_size
+    assert config.d_model == d_model
+    assert config.n_layers == n_layers
+
+    local_block = config.resolved_block_configs[0]
+    assert local_block.feed_forward is not None
+    assert local_block.feed_forward.hidden_size == hidden_size
+    attention = local_block.sequence_mixer
+    assert isinstance(attention, AttentionConfig)
+    assert attention.n_heads == n_heads
+    assert attention.n_kv_heads == n_kv_heads
+    assert attention.head_dim == head_dim
+    assert attention.sliding_window is not None
+    assert attention.sliding_window.pattern == [window]
 
 
 def test_gemma3_hybrid_local_global_attention():
