@@ -838,6 +838,12 @@ def test_gemma3_builder_configs_match_released_checkpoints(
     assert attention.head_dim == head_dim
     assert attention.sliding_window is not None
     assert attention.sliding_window.pattern == [window]
+    assert config.tie_word_embeddings
+
+
+def test_gemma3_1B_num_params_matches_released_checkpoint():
+    # Parameter count of google/gemma-3-1b-pt (tied embeddings), from the Hub API.
+    assert TransformerConfig.gemma3_1B().num_params == 999_885_952
 
 
 def test_gemma3_hybrid_local_global_attention():

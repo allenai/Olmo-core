@@ -1356,6 +1356,7 @@ class TransformerConfig(ModelConfig):
             hidden_size=kwargs.pop("hidden_size", 6912),
             head_dim=kwargs.pop("head_dim", 256),
             local_window_size=kwargs.pop("local_window_size", 512),
+            tie_word_embeddings=kwargs.pop("tie_word_embeddings", True),
             **kwargs,
         )
 
@@ -1394,6 +1395,7 @@ class TransformerConfig(ModelConfig):
             n_kv_heads=kwargs.pop("n_kv_heads", 4),
             hidden_size=kwargs.pop("hidden_size", 10240),
             head_dim=kwargs.pop("head_dim", 256),
+            tie_word_embeddings=kwargs.pop("tie_word_embeddings", True),
             **kwargs,
         )
 
@@ -1432,6 +1434,7 @@ class TransformerConfig(ModelConfig):
             n_kv_heads=kwargs.pop("n_kv_heads", 8),
             hidden_size=kwargs.pop("hidden_size", 15360),
             head_dim=kwargs.pop("head_dim", 256),
+            tie_word_embeddings=kwargs.pop("tie_word_embeddings", True),
             **kwargs,
         )
 
@@ -1470,6 +1473,7 @@ class TransformerConfig(ModelConfig):
             n_kv_heads=kwargs.pop("n_kv_heads", 16),
             hidden_size=kwargs.pop("hidden_size", 21504),
             head_dim=kwargs.pop("head_dim", 128),
+            tie_word_embeddings=kwargs.pop("tie_word_embeddings", True),
             **kwargs,
         )
 
