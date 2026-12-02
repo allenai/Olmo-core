@@ -84,9 +84,9 @@ def fig_grad_vs_flops(dense, recipe):
         ax.grid(axis="x", color=GRID)
         ax.set_axisbelow(True)
         printed[title] = {GROUPS[i]: (round(100 * g[i], 1), round(100 * f[i], 1)) for i in keep}
-    axs[0].legend(loc="lower right", fontsize=8.5)
+    fig.legend(*axs[0].get_legend_handles_labels(), loc="upper center", ncol=2, fontsize=9, bbox_to_anchor=(0.5, 1.0))
     fig.text(0.99, 0.01, "label = gradient % / FLOP %", ha="right", fontsize=8, color=MUTED)
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, 0, 1, 0.93))
     fig.savefig(os.path.join(OUT, "whyworks_a1_grad_vs_flops.png"), dpi=150)
     print("grad_vs_flops", json.dumps(printed))
 
@@ -200,8 +200,9 @@ def fig_kept(recipe_conds):
         ax.grid(axis="y", color=GRID)
         ax.set_axisbelow(True)
     axs[0].set_ylabel("cos(routed gradient, dense gradient)")
-    axs[0].legend(loc="lower left", fontsize=8.5)
-    fig.tight_layout()
+    fig.legend(*axs[0].get_legend_handles_labels(), loc="upper center", ncol=3, fontsize=9, bbox_to_anchor=(0.5, 1.0),
+               title="which tokens are kept (same count per document)", title_fontsize=8.5)
+    fig.tight_layout(rect=(0, 0, 1, 0.88))
     fig.savefig(os.path.join(OUT, "whyworks_a1_kept_tokens.png"), dpi=150)
     print("kept", json.dumps(printed))
 
