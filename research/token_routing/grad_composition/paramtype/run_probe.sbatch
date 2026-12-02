@@ -12,7 +12,8 @@
 #SBATCH --output=/data/prasann/joblogs/%x-%j.out
 set -o pipefail
 CODE=${CODE:?}; CKPT=${CKPT:?}; KIND=${KIND:?}; LABEL=${LABEL:?}; N=${N:-16}
-TASKS=${TASKS:-contradiction,nq,outlier,oolong,reorder}
+# sbatch --export splits on commas: pass several tasks joined by "+" (TASKS=nq+outlier)
+TASKS=${TASKS:-contradiction,nq,outlier,oolong,reorder}; TASKS=${TASKS//+/,}
 ROOT=/data/prasann/grad_composition/paramtype
 ENV=/data/prasann/conda/envs/corpus-reasoning-olmo; PY=$ENV/bin/python
 mkdir -p $ROOT/tmp $ROOT/probe

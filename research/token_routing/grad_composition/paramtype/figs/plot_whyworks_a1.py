@@ -24,10 +24,13 @@ plt.rcParams.update({"font.size": 10, "axes.edgecolor": MUTED, "axes.labelcolor"
                      "figure.facecolor": "white", "axes.facecolor": "white", "savefig.facecolor": "white"})
 
 
-def tmean(cond, key, sub=None):
+GOLD_TASKS = ["contradiction", "nq", "outlier"]  # tasks with a gold / distractor split
+
+
+def tmean(cond, key, sub=None, tasks=None):
     """mean over tasks of per_task[task][key] (optionally [sub])."""
     vals = []
-    for t in TASKS:
+    for t in tasks or TASKS:
         d = S["conds"][cond]["per_task"].get(t)
         if d is None or key not in d:
             continue
@@ -48,19 +51,30 @@ SHOW = [g for g in GROUPS]
 def fig_grad_vs_flops(dense, recipe):
     """per parameter type: share of |grad|^2 vs share of training FLOPs, dense FT (full-weight gradient) and the recipe
     (adapter gradient, recipe FLOPs)."""
-    fig, axs = plt.subplots(1, 2, figsize=(11, 4.8), sharey=True)
+    fig, axs = plt.subplots(1, 2, figsize=(11, 4.8))
     printed = {}
+    gall = {}
+    for cond, view, fk in [(dense, "full", "flops_dense_share"), (recipe, "lora", "flops_recipe_share")]:
+        gall[view] = ([tmean(cond, f"grad_share_{view}", k).sum() for k in GROUPS],
+                      [tmean(cond, fk, k).sum() for k in GROUPS])
+    # rows: every group visible in either panel; the recipe panel leaves out what it does not train via adapters
+    keep_all = [i for i in range(len(GROUPS)) if any(gall[v][0][i] > 0.002 or gall[v][1][i] > 0.002 for v in gall)]
     for ax, (cond, view, fk, title) in zip(axs, [(dense, "full", "flops_dense_share", "dense full fine-tuning"),
                                                  (recipe, "lora", "flops_recipe_share", "the recipe (LoRA r64 + token drop)")]):
-        g = [tmean(cond, f"grad_share_{view}", k).sum() for k in GROUPS]
-        f = [tmean(cond, fk, k).sum() for k in GROUPS]
-        keep = [i for i in range(len(GROUPS)) if g[i] > 0.002 or f[i] > 0.002]
+        g, f = gall[view]
+        keep = keep_all
         y = np.arange(len(keep))
         ax.barh(y - 0.2, [100 * g[i] for i in keep], 0.38, color=C1, label="gradient (share of |grad|²)")
         ax.barh(y + 0.2, [100 * f[i] for i in keep], 0.38, color=MUTED, alpha=0.55, label="training FLOPs")
         for yy, i in zip(y, keep):
+            if view == "lora" and GROUPS[i] in ("LM head", "embeddings", "norms", "GDN A_log/dt_bias/conv"):
+                ax.text(max(100 * f[i], 0) + 1, yy, "not an adapter", va="center", fontsize=8, color=MUTED)
+                continue
+            if GROUPS[i].startswith("mixer core"):
+                ax.text(100 * f[i] + 1, yy, "no parameters", va="center", fontsize=8, color=MUTED)
+                continue
             r = g[i] / f[i] if f[i] > 0 else float("inf")
-            lab = f"{r:.1f}×" if np.isfinite(r) else "no FLOPs"
+            lab = f"{r:.1f}×" if np.isfinite(r) else "~0 FLOPs"
             ax.text(max(100 * g[i], 100 * f[i]) + 1, yy, lab, va="center", fontsize=8.5, color=INK)
         ax.set_yticks(y)
         ax.set_yticklabels([GROUPS[i] for i in keep])
@@ -81,7 +95,7 @@ def fig_by_block(conds):
     """gradient share per block (full-weight view), stacked by mixer / FFN, one panel per task; FLOP share line."""
     fig, axs = plt.subplots(len(conds), len(TASKS), figsize=(15, 2.5 * len(conds)), sharex=True, sharey="row")
     axs = np.atleast_2d(axs)
-    parts = [("mixer", ["attn q/k/v/gate", "attn out", "GDN q/k/v", "GDN out gate", "GDN out", "GDN decay/beta"], C1),
+    parts = [("mixer", ["attn q/k/v/gate", "attn out", "GDN q/k/v", "GDN out gate", "GDN out", "GDN a/b proj (decay, beta)", "GDN A_log/dt_bias/conv"], C1),
              ("FFN", ["FFN up+gate", "FFN down"], C2), ("norms", ["norms"], C4)]
     x = np.arange(32)
     for r, (cond, lab) in enumerate(conds):
@@ -126,7 +140,7 @@ def fig_token_classes(items):
     tok = None
     for cond, view, lab in items:
         for st in stages:
-            v = tmean(cond, f"class_share_{view}_proj", f"{st}|all")
+            v = tmean(cond, f"class_share_{view}_proj", f"{st}|all", GOLD_TASKS)
             if v is None:
                 continue
             left = 0
@@ -139,7 +153,7 @@ def fig_token_classes(items):
             yi += 1
         yi += 0.5
         ylab.append("")
-        tok = tmean(cond, "class_token_share")
+        tok = tmean(cond, "class_token_share", None, GOLD_TASKS)
     ax.set_yticks([i for i in np.arange(len(ylab)) * 1.0 if True][:0])
     ys, k = [], 0
     for lbl in ylab:
