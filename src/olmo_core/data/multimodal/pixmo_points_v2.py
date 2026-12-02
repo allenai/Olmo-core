@@ -65,6 +65,7 @@ from .pixmo_points import (
     _validate_annotation_sampling,
     select_annotation,
 )
+from .sequence_builder import example_rng
 from .sft_common import (
     EpochSeededExamples,
     SftMessageFormat,
@@ -248,6 +249,11 @@ class PixMoPointsV2DatasetConfig(Config):
     """Tail-truncate the built sequence to this many tokens. Applies outside the default
     ``qwen3`` / ``"all"`` path, which keeps the released stage-1 example exactly."""
     seed: int = 0
+    max_total_points_per_example: Optional[int] = None
+    """With ``annotation_sampling="all"``, pack whole annotations into examples with at most
+    this many points. Extra examples count toward the source length and use the configured
+    per-example loss weighting. Negatives appear once per image. ``None`` keeps one example per
+    image."""
 
     def validate(self):
         if self.kind not in _KIND_TO_SOURCE:
@@ -262,6 +268,13 @@ class PixMoPointsV2DatasetConfig(Config):
             raise OLMoConfigurationError("p_paired_negatives must be in [0, 1]")
         if self.min_points < 0 or self.max_points < self.min_points:
             raise OLMoConfigurationError("need 0 <= min_points <= max_points")
+        if self.max_total_points_per_example is not None and (
+            self.max_total_points_per_example < 1
+            or self.max_total_points_per_example < self.max_points
+        ):
+            raise OLMoConfigurationError(
+                "max_total_points_per_example must be >= max(1, max_points)"
+            )
         if self.n_easy_samples < 0 or self.n_hard_negatives < 0:
             raise OLMoConfigurationError("n_easy_samples / n_hard_negatives must be >= 0")
         _validate_annotation_sampling(self.annotation_sampling)
@@ -335,10 +348,15 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
         self.tokenizer = tokenizer
         self._data = _load_split(config.dataset_path, "train")
         self._index = self._build_index()
+        self._parts: Dict[int, Tuple[int, slice]] = {}
+        self._num_examples = len(self._index)
+        if config.max_total_points_per_example is not None and config.annotation_sampling == "all":
+            self._index_parts(config.max_total_points_per_example)
         log.info(
-            "PixMoPointsV2 (%s): %d of %d images have a trainable annotation "
+            "PixMoPointsV2 (%s): %d examples from %d of %d images "
             "(%d dropped for appearing in a held-out set)",
             config.dataset_path,
+            len(self),
             len(self._index),
             len(self._data),
             self.n_heldout_dropped,
@@ -366,34 +384,37 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
             return False
         return cfg.min_points <= len(points) <= cfg.max_points
 
+    def _kept_point_counts(self, flat) -> np.ndarray:
+        """Number of points per annotation, or -1 for one rejected by keep()."""
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        cfg = self.config
+        n_points = pc.fill_null(pc.list_value_length(flat.field("points")), -1).to_numpy()
+        has_label = _bool_np(pc.invert(pc.equal(pc.utf8_trim_whitespace(flat.field("label")), "")))
+        keep = has_label & (n_points >= cfg.min_points) & (n_points <= cfg.max_points)
+        if cfg.filter_audit:
+            failed = _bool_np(
+                pc.is_in(
+                    flat.field("audit_result"),
+                    value_set=pa.array(sorted(FAILED_AUDIT_RESULTS)),
+                )
+            )
+            keep &= ~failed
+        return np.where(keep, n_points, -1)
+
     def _build_index(self) -> np.ndarray:
         """Row indices with ``kind``'s source and at least one annotation passing :meth:`keep`
         -- mm_olmo's build-time ``ds.filter``, computed in memory instead of as an Arrow cache
         file next to the (shared) data."""
-        import pyarrow as pa
         import pyarrow.compute as pc
 
         cfg = self.config
         table = self._data.data
 
-        def _keep_flat(flat) -> np.ndarray:
-            n_points = pc.list_value_length(flat.field("points")).to_numpy(zero_copy_only=False)
-            n_points = np.nan_to_num(n_points.astype(np.float64), nan=-1)
-            has_label = _bool_np(
-                pc.invert(pc.equal(pc.utf8_trim_whitespace(flat.field("label")), ""))
-            )
-            keep = has_label & (n_points >= cfg.min_points) & (n_points <= cfg.max_points)
-            if cfg.filter_audit:
-                failed = _bool_np(
-                    pc.is_in(
-                        flat.field("audit_result"),
-                        value_set=pa.array(sorted(FAILED_AUDIT_RESULTS)),
-                    )
-                )
-                keep &= ~failed
-            return keep
-
-        rows = _rows_with_any(table.column("annotations"), _keep_flat)
+        rows = _rows_with_any(
+            table.column("annotations"), lambda flat: self._kept_point_counts(flat) >= 0
+        )
         source = _KIND_TO_SOURCE[cfg.kind]
         if source is not None:
             rows &= _bool_np(pc.equal(table.column("source"), source))
@@ -401,8 +422,36 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
         self.n_heldout_dropped = int((rows & ~train_only).sum())
         return np.flatnonzero(rows & train_only)
 
+    def _index_parts(self, cap: int) -> None:
+        import pyarrow.compute as pc
+
+        # Keep the original image indices (and their RNG streams). Append only overflow groups.
+        offset = 0
+        for chunk in self._data.data.column("annotations").chunks:
+            counts = self._kept_point_counts(pc.list_flatten(chunk))
+            positive = counts > 0
+            counts = counts[positive]
+            parents = pc.list_parent_indices(chunk).to_numpy()[positive]
+            totals = np.bincount(parents, weights=counts, minlength=len(chunk))
+            for row in np.flatnonzero(totals > cap):
+                image = int(np.searchsorted(self._index, offset + row))
+                if image == len(self._index) or self._index[image] != offset + row:
+                    continue
+                lo, hi = np.searchsorted(parents, [row, row + 1])
+                example, start, total = image, 0, 0
+                for branch, count in enumerate(counts[lo:hi]):
+                    if total + count > cap:
+                        self._parts[example] = (image, slice(start, branch))
+                        example = self._num_examples
+                        self._num_examples += 1
+                        start, total = branch, 0
+                    total += count
+                # format_row emits negatives after all positives. Keep them with the last part.
+                self._parts[example] = (image, slice(start, None))
+            offset += len(chunk)
+
     def __len__(self) -> int:
-        return len(self._index)
+        return self._num_examples
 
     # -- formatting ------------------------------------------------------------------------
 
@@ -483,13 +532,19 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
 
     def _build(self, i: int, epoch: Optional[int] = None) -> Dict[str, np.ndarray]:
         cfg = self.config
-        row = self._data[int(self._index[i])]
-        # Per (row, epoch): the negative sub-sampling in `format_row` has to rotate across epochs.
-        rng = self.epoch_rng(i, epoch)
+        i = range(len(self))[i]
+        image_index, branch_slice = self._parts.get(i, (i, None))
+        row = self._data[int(self._index[image_index])]
+        # The per-image epoch stride must stay independent of how many groups each image needs.
+        rng = example_rng(
+            cfg.seed, image_index, epoch=self.resolve_epoch(epoch), dataset_len=len(self._index)
+        )
         messages, weights = self.format_row(row, rng)
+        if branch_slice is not None:
+            messages, weights = messages[branch_slice], weights[branch_slice]
         fmt = SftFormatter(seed=cfg.seed, **STAGE1_PROMPT_FAMILY)
         if _released_layout(cfg):
-            branches = [fmt.format_turns(msg, index=i, rng=rng)[0] for msg in messages]
+            branches = [fmt.format_turns(msg, index=image_index, rng=rng)[0] for msg in messages]
             return _build_example(
                 self.tokenizer,
                 _open_image(row["image"]),
@@ -501,7 +556,7 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
                 branch_weights=weights,
             )
         return _build_selected_example(
-            self, _open_image(row["image"]), fmt, messages, weights, i, epoch, rng
+            self, _open_image(row["image"]), fmt, messages, weights, image_index, epoch, rng
         )
 
 
