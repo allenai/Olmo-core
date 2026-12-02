@@ -22,6 +22,7 @@ plt.rcParams.update({"font.size": 10, "axes.edgecolor": MUTED, "axes.labelcolor"
                      "axes.titlesize": 10.5, "axes.titleweight": "bold", "legend.frameon": False,
                      "figure.facecolor": "white", "axes.facecolor": "white", "savefig.facecolor": "white"})
 TASKS = ["contradiction", "nq", "outlier", "oolong", "reorder"]
+GOLD_TASKS = ["contradiction", "nq", "outlier"]  # tasks with a gold / other-document split
 TCOL = dict(zip(TASKS, [C1, C2, C3, C4, C6]))
 LABELS = S["labels"]
 LNAME = {"base": "base", "dense_s50": "dense FT, step 50", "dense_s200": "dense FT, step 200",
@@ -46,98 +47,116 @@ def save(fig, name):
     print(f"wrote whyworks_a2_{name}.png")
 
 
-def fig_share_vs_p():
-    """share of (token, block) nodes the answer needs vs the per-computation coverage p, one line per task (base)."""
-    fig, ax = plt.subplots(figsize=(5.6, 3.9))
-    for t in tasks_of(REF):
-        y = [100 * pt(REF, t)[str(p)]["share_nodes"][0] for p in PS]
-        e = [100 * pt(REF, t)[str(p)]["share_nodes"][1] for p in PS]
-        ax.errorbar(PS, y, yerr=e, color=TCOL[t], marker="o", ms=4, lw=1.6, capsize=2, label=t)
-        print("share_vs_p", REF, t, [round(v, 2) for v in y])
-    ax.set_xlabel("share p of each computation kept (per mixer output)")
-    ax.set_ylabel("% of (token × block) nodes the answer needs")
-    ax.set_title(f"How much of the dense forward the answer reaches ({LNAME.get(REF, REF)})")
+def tmean(lab, f, tasks=None):
+    v = [np.asarray(f(pt(lab, t)), float) for t in (tasks or tasks_of(lab)) if pt(lab, t) and f(pt(lab, t)) is not None]
+    return np.mean(v, 0) if v else None
+
+
+def fig_union():
+    """share of tokens needed at each block's input, tracing back from the answer, keeping per computation the
+    sources holding share p (base, mean of tasks)."""
+    fig, ax = plt.subplots(figsize=(5.8, 3.7))
+    cols = {"0.5": "#c9dcf3", "0.8": "#8fb8e8", "0.9": C1, "0.95": "#1d579e", "0.99": INK}
+    for p in PS:
+        y = 100 * tmean(REF, lambda d: d[str(p)]["frac_tokens_by_block"])
+        ax.plot(range(32), y, color=cols.get(str(p), C1), lw=1.8, label=f"p = {p}")
+        print("union", p, [round(float(y[b]), 1) for b in (31, 30, 28, 24, 16, 7, 0)],
+              "nodes%", round(100 * float(tmean(REF, lambda d: d[str(p)]["share_nodes"][0])), 1))
+    ax.set_xlabel("block (input)")
+    ax.set_ylabel("% of the row's tokens needed")
+    ax.set_xlim(31.5, -0.5)
+    ax.set_title("Tracing back from the answer: needed tokens per block")
     ax.grid(axis="y", color=GRID, lw=0.8)
-    ax.legend(fontsize=8.5, loc="upper left")
-    save(fig, "share_vs_p")
+    ax.legend(fontsize=8, loc="lower right")
+    save(fig, "union_trace")
 
 
-def fig_causal_check():
-    """CE increase when the forward runs only on the traced sub-graph vs a class-matched random one (mean of tasks)."""
-    cps = [str(p) for p in S["check_ps"]]  # union checks (p) 
-    fig, axs = plt.subplots(1, 2, figsize=(9.6, 3.6), gridspec_kw={"width_ratios": [1.4, 1]})
+CLS_SHOW = [("prompt_query", "prompt + query", C6), ("marker", "markers", C4), ("gold", "gold documents", C3),
+            ("distractor", "other documents", C2), ("answer", "answer positions", MUTED)]
+
+
+def fig_flow():
+    """where the answer's relevance sits at each block's input, by token class (base vs latest recipe)."""
+    labs = [REF] + [l for l in ("recipe_s200", "dense_s200") if l in LABELS][:1]
+    fig, axs = plt.subplots(1, len(labs), figsize=(5.2 * len(labs), 3.7), sharey=True, squeeze=False)
+    for ax, lab in zip(axs[0], labs):
+        ys = []
+        for c, name, col in CLS_SHOW:
+            y = 100 * tmean(lab, lambda d: d["flow"]["class_share"][c], GOLD_TASKS)
+            ys.append(y)
+        ax.stackplot(range(32), *ys, colors=[c[2] for c in CLS_SHOW], labels=[c[1] for c in CLS_SHOW], alpha=0.85)
+        for b in (7, 16):
+            ax.axvline(b, color=INK, ls=":", lw=1)
+        ax.set_xlim(31, 0)
+        ax.set_xlabel("block (input)")
+        ax.set_title(LNAME.get(lab, lab))
+        tok = 100 * tmean(lab, lambda d: np.asarray(d["class_tokens"]) / np.sum(d["class_tokens"]), GOLD_TASKS)
+        print("token share %", lab, dict(zip(S["classes"], np.round(tok, 1).tolist())))
+        print("flow", lab, {c: [round(float(y[b]), 1) for b in (31, 16, 7, 0)] for (c, _, _), y in zip(CLS_SHOW, ys)})
+    axs[0][0].set_ylabel("% of answer relevance (contradiction, nq, outlier)")
+    axs[0][0].legend(fontsize=7.5, loc="lower left")
+    save(fig, "flow_classes")
+
+
+def fig_causal():
+    """answer CE change when blocks run only on (a) the tokens holding share q of relevance vs class-matched
+    random tokens, (b) the recipe's 20% / 7% per-document cut chosen by relevance vs at random."""
+    qs = [q for q in ("0.8", "0.9") if q in pt(REF, tasks_of(REF)[0])["flow"]["sub"]]
+    fig, axs = plt.subplots(1, 2, figsize=(10.4, 3.7), gridspec_kw={"width_ratios": [1.5, 1]})
     ax = axs[0]
-    x = np.arange(len(cps))
-    w = 0.8 / max(1, len(LABELS))
-    for k, lab in enumerate(LABELS):
-        ts = tasks_of(lab)
-        ys = [np.mean([pt(lab, t)[p]["dce_sub"][0] for t in ts]) for p in cps]
-        yr = [np.mean([pt(lab, t)[p]["dce_rand"][0] for t in ts]) for p in cps]
-        ax.bar(x + (k - (len(LABELS) - 1) / 2) * w, ys, w * 0.9, color=LCOL.get(lab, C1), label=LNAME.get(lab, lab))
-        print("causal", lab, "traced", np.round(ys, 4).tolist(), "random", np.round(yr, 3).tolist())
+    x = np.arange(len(LABELS))
+    w = 0.8 / len(qs)
+    for k, q in enumerate(qs):
+        yf = [float(tmean(l, lambda d: d["flow"]["sub"][q]["dce"][0])) for l in LABELS]
+        yr = [float(tmean(l, lambda d: d["flow"]["sub"][q]["dce_rand"][0])) for l in LABELS]
+        sh = [100 * float(tmean(l, lambda d: d["flow"]["sub"][q]["share_nodes"][0])) for l in LABELS]
+        xx = x + (k - (len(qs) - 1) / 2) * w
+        ax.bar(xx, yf, w * 0.42, color=C1, alpha=0.5 + 0.5 * k / max(1, len(qs) - 1), label=f"by relevance, q={q}")
+        ax.bar(xx + w * 0.44, yr, w * 0.42, color=MUTED, alpha=0.3 + 0.4 * k / max(1, len(qs) - 1), label=f"random, q={q}")
+        print("causal q", q, "flow", np.round(yf, 3).tolist(), "rand", np.round(yr, 3).tolist(), "nodes%", np.round(sh, 1).tolist())
     ax.axhline(0, color=MUTED, lw=0.8)
     ax.set_xticks(x)
-    ax.set_xticklabels([f"p={p}" for p in cps])
+    ax.set_xticklabels([LNAME.get(l, l).replace(", ", "\n") for l in LABELS], fontsize=8)
     ax.set_ylabel("answer CE increase (nats / token)")
-    ax.set_title("Traced sub-graph only: answer CE change")
-    ax.legend(fontsize=7.5, ncol=1)
+    ax.set_title("Keep the tokens holding share q of relevance")
+    ax.legend(fontsize=7, ncol=2)
     ax = axs[1]
-    for k, lab in enumerate(LABELS):
-        ts = tasks_of(lab)
-        yr = [np.mean([pt(lab, t)[p]["dce_rand"][0] for t in ts]) for p in cps]
-        ax.plot(x, yr, color=LCOL.get(lab, C1), marker="o", ms=4, lw=1.4)
+    yf = [float(tmean(l, lambda d: d["flow"]["recipe_cut"]["flow"]["dce"][0])) for l in LABELS]
+    yr = [float(tmean(l, lambda d: d["flow"]["recipe_cut"]["random"]["dce"][0])) for l in LABELS]
+    ax.bar(x - 0.2, yf, 0.38, color=C1, label="by relevance")
+    ax.bar(x + 0.2, yr, 0.38, color=MUTED, alpha=0.6, label="random")
+    print("recipe cut flow", np.round(yf, 3).tolist(), "random", np.round(yr, 3).tolist())
+    ax.axhline(0, color=MUTED, lw=0.8)
     ax.set_xticks(x)
-    ax.set_xticklabels([f"p={p}" for p in cps])
-    ax.set_title("Same counts, random tokens")
-    ax.set_ylabel("answer CE increase (nats / token)")
-    ax.grid(axis="y", color=GRID, lw=0.8)
+    ax.set_xticklabels([LNAME.get(l, l).replace(", ", "\n") for l in LABELS], fontsize=8)
+    ax.set_title("The recipe's cut (20% @7, 7% @16 per doc)")
+    ax.legend(fontsize=8)
     save(fig, "causal_check")
 
 
-def fig_depth_by_class():
-    """share of each token class needed at the input of each block (p = 0.9), base vs the latest recipe checkpoint."""
-    labs = [REF] + [l for l in ("recipe_s200", "dense_s200") if l in LABELS][:1]
-    fig, axs = plt.subplots(1, len(labs), figsize=(5.2 * len(labs), 3.8), sharey=True, squeeze=False)
-    gold_tasks = ["contradiction", "nq", "outlier"]
-    for ax, lab in zip(axs[0], labs):
-        for c, col, ts in [("gold", C3, gold_tasks), ("distractor", C2, gold_tasks), ("marker", C4, TASKS),
-                           ("prompt_query", C6, TASKS)]:
-            v = [pt(lab, t)[P0][f"frac_{c}_by_block"] for t in ts if pt(lab, t) and pt(lab, t)[P0][f"frac_{c}_by_block"]]
-            if not v:
-                continue
-            y = 100 * np.mean(v, 0)
-            ax.plot(range(32), y, color=col, lw=1.8, label=c.replace("_", " / "))
-            print("depth", lab, c, [round(float(y[b]), 1) for b in (0, 7, 16, 24, 31)])
-        for b, f in ((7, 20), (16, 7)):
-            ax.axvline(b, color=MUTED, ls=":", lw=1)
-            ax.plot([b], [f], marker="_", ms=14, mew=2.2, color=INK)
-        ax.set_xlabel("block (input)")
-        ax.set_title(LNAME.get(lab, lab))
-        ax.grid(axis="y", color=GRID, lw=0.8)
-    axs[0][0].set_ylabel(f"% of class tokens still needed (p={P0})")
-    axs[0][0].legend(fontsize=8)
-    save(fig, "depth_by_class")
-
-
-def fig_checkpoints():
-    """share of nodes needed at p = 0.9 per task, per checkpoint."""
-    fig, ax = plt.subplots(figsize=(6.6, 3.6))
+def fig_within_doc():
+    """share of a document's relevance held by its top 20% tokens at block 7 and top 7% at block 16 (uniform = 20 / 7)."""
+    fig, axs = plt.subplots(1, 2, figsize=(9.6, 3.5), sharey=False)
     x = np.arange(len(TASKS))
-    w = 0.8 / max(1, len(LABELS))
-    for k, lab in enumerate(LABELS):
-        y = [100 * pt(lab, t)[P0]["share_nodes"][0] if pt(lab, t) else np.nan for t in TASKS]
-        ax.bar(x + (k - (len(LABELS) - 1) / 2) * w, y, w * 0.9, color=LCOL.get(lab, C1), label=LNAME.get(lab, lab))
-        print("ckpt", lab, [round(v, 2) for v in y])
-    ax.set_xticks(x)
-    ax.set_xticklabels(TASKS)
-    ax.set_ylabel(f"% of nodes needed (p={P0})")
-    ax.set_title("Does training change how much of the graph the answer uses?")
-    ax.grid(axis="y", color=GRID, lw=0.8)
-    ax.legend(fontsize=7.5)
-    save(fig, "checkpoints")
+    w = 0.8 / len(LABELS)
+    for ax, b, f in ((axs[0], 7, 20), (axs[1], 16, 7)):
+        for k, lab in enumerate(LABELS):
+            y = [100 * pt(lab, t)["flow"][f"doc_top_share_b{b}"][0] if pt(lab, t) and pt(lab, t)["flow"][f"doc_top_share_b{b}"] else np.nan for t in TASKS]
+            ax.bar(x + (k - (len(LABELS) - 1) / 2) * w, y, w * 0.9, color=LCOL.get(lab, C1), label=LNAME.get(lab, lab))
+            print("within_doc b", b, lab, [round(v, 1) for v in y])
+        ax.axhline(f, color=INK, ls=":", lw=1)
+        ax.text(len(TASKS) - 0.5, f, " uniform", va="bottom", ha="right", fontsize=8, color=INK)
+        ax.set_xticks(x)
+        ax.set_xticklabels(TASKS, fontsize=8.5)
+        ax.set_title(f"block {b}: top {f}% of each document's tokens")
+        ax.grid(axis="y", color=GRID, lw=0.8)
+    axs[0].set_ylabel("% of the document's relevance")
+    h, l = axs[1].get_legend_handles_labels()
+    fig.legend(h, l, fontsize=8, ncol=5, loc="lower center", bbox_to_anchor=(0.5, -0.06))
+    save(fig, "within_doc")
 
 
-fig_share_vs_p()
-fig_causal_check()
-fig_depth_by_class()
-fig_checkpoints()
+fig_union()
+fig_flow()
+fig_causal()
+fig_within_doc()

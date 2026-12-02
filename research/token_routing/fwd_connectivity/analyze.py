@@ -59,6 +59,32 @@ def row_stats(rec, z, ps, attn_blocks):
         d["update_share"] = {"attention": mix_attn / tot, "deltanet": mix_gdn / tot, "ffn": ffn / tot}
         d["edges"] = rec["edges"][str(p)]
         out[str(p)] = d
+    # relevance flow
+    R = z["Rin"].astype(np.float64)  # (NB, T), each row sums to 1
+    pred = np.zeros(T, bool)
+    pred[:-1] = cls[1:] == CLASSES.index("answer")
+    f = {}
+    for q in (0.5, 0.9):
+        srt = -np.sort(-R, axis=1)
+        cs = np.cumsum(srt, 1)
+        f[f"tokfrac_q{q}"] = ((cs - srt) < q * cs[:, -1:]).mean(1).tolist()
+    f["class_share"] = {c: R[:, cls == k].sum(1).tolist() for k, c in enumerate(CLASSES)}
+    f["other_tokens_share"] = (1 - R[:, pred].sum(1)).tolist()  # relevance that left the answer positions
+    f["mixfrac"] = rec["flow_mixfrac"]
+    # within-document concentration at the recipe's cuts: share of a doc's body relevance on its top 20% / 7% tokens
+    for b, fr in RECIPE_CUTS.items():
+        vals = []
+        for c in np.unique(cid[body]):
+            if c < 0:
+                continue
+            r = np.sort(R[b, (cid == c) & body])[::-1]
+            if r.sum() <= 0:
+                continue
+            k = max(1, int(round(fr * r.size)))
+            vals.append(r[:k].sum() / r.sum())
+        f[f"doc_top_share_b{b}"] = float(np.mean(vals)) if vals else None
+    f["body_share"] = R[:, body].sum(1).tolist()
+    out["flow"] = f
     return out
 
 
@@ -112,10 +138,35 @@ def main():
                     e["acc_sub"] = mse([x["acc"] for x in sub])
                     e["acc_rand"] = mse([x["acc_rand"] for x in sub])
                 d[P] = e
+            F = [s["flow"] for s in st]
+            fl = {k: np.mean([x[k] for x in F], 0).tolist() for k in ("tokfrac_q0.5", "tokfrac_q0.9",
+                                                                    "other_tokens_share", "mixfrac", "body_share")}
+            fl["class_share"] = {c: np.mean([x["class_share"][c] for x in F], 0).tolist() for c in CLASSES}
+            for b in RECIPE_CUTS:
+                fl[f"doc_top_share_b{b}"] = mse([x[f"doc_top_share_b{b}"] for x in F if x[f"doc_top_share_b{b}"] is not None])
+            fl["other_tokens_share_b0"] = mse([x["other_tokens_share"][0] for x in F])
+            fs = {}
+            for q in recs[0]["flow_sub"]:
+                sub = [r["flow_sub"][q] for r in recs]
+                fs[q] = {"share_nodes": mse([x["share_nodes"] for x in sub]),
+                         "dce": mse([x["ce"] - r["ce_full"] for x, r in zip(sub, recs)]),
+                         "dce_rand": mse([x["ce_rand"] - r["ce_full"] for x, r in zip(sub, recs)]),
+                         "dacc": mse([x["acc"] - r["acc_full"] for x, r in zip(sub, recs)]),
+                         "dacc_rand": mse([x["acc_rand"] - r["acc_full"] for x, r in zip(sub, recs)]),
+                         "flow_beats_rand": mse([float(x["ce"] < x["ce_rand"]) for x in sub])}
+            fl["sub"] = fs
+            rc = [r for r in recs if r.get("recipe_cut")]
+            if rc:
+                fl["recipe_cut"] = {k: {"dce": mse([r["recipe_cut"][k]["ce"] - r["ce_full"] for r in rc]),
+                                        "dacc": mse([r["recipe_cut"][k]["acc"] - r["acc_full"] for r in rc])}
+                                    for k in rc[0]["recipe_cut"]}
+                fl["recipe_cut"]["flow_minus_random"] = mse([r["recipe_cut"]["flow"]["ce"] - r["recipe_cut"]["random"]["ce"]
+                                                             for r in rc])
+            d["flow"] = fl
             C[t] = d
         S["conds"][lab] = {"meta": meta, "per_task": C}
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    json.dump(S, open(a.out, "w"), indent=1)
+    json.dump(S, open(a.out, "w"), separators=(",", ":"))
     print(f"wrote {a.out}")
 
 
