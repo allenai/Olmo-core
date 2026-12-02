@@ -1173,6 +1173,7 @@ class NumpyPackedFSLDataset(NumpyFSLDatasetBase):
         long_doc_strategy: LongDocStrategy = LongDocStrategy.truncate,
         source_group_size: int = 1,
         use_array_if_local: Optional[bool] = None,
+        mask_cross_document_targets: bool = False,
     ):
         super().__init__(
             *paths,
@@ -1194,6 +1195,7 @@ class NumpyPackedFSLDataset(NumpyFSLDatasetBase):
         self._long_doc_strategy = long_doc_strategy
         self._source_group_size = source_group_size
         self._use_array_if_local = use_array_if_local
+        self._mask_cross_document_targets = mask_cross_document_targets
 
         self._source_path_groups = list(chunked(self.paths, self.source_group_size))
         self._label_mask_path_groups: Optional[List[List[PathOrStr]]] = None
@@ -1223,6 +1225,8 @@ class NumpyPackedFSLDataset(NumpyFSLDatasetBase):
         # For backwards compat, only add this when it's not the default.
         if self._source_group_size > 1:
             fields = fields + ("source_group_size",)
+        if self._mask_cross_document_targets:
+            fields = fields + ("_mask_cross_document_targets",)
         # Likewise: this changes which document boundaries are used, and therefore the resulting
         # instances, so it has to participate in the fingerprint or a cached index built with the
         # other boundary source would be reused.
@@ -1395,6 +1399,13 @@ class NumpyPackedFSLDataset(NumpyFSLDatasetBase):
             label_mask = F.pad(label_mask, pad_shape, value=False)
         else:
             label_mask = F.pad(torch.ones_like(input_ids, dtype=torch.bool), pad_shape, value=False)
+        if self._mask_cross_document_targets:
+            # get_labels shifts the mask with the target IDs. Exclude the first token
+            # of each later document, keeping the preceding document's final target.
+            offset = 0
+            for document in document_token_ids[:-1]:
+                offset += document.numel()
+                label_mask[offset : offset + 1] = False
         input_ids = F.pad(input_ids, pad_shape, value=self.pad_token_id)
 
         # Prepare final output.
@@ -2996,6 +3007,12 @@ class NumpyPackedFSLDatasetConfig(NumpyDatasetConfig):
     emit documents that are not EOS-terminated -- see the warning on
     :func:`~olmo_core.data.utils.iter_document_indices`.
     """
+    mask_cross_document_targets: bool = False
+    """
+    Exclude the first token of each subsequent packed document from the loss. Enable for
+    independent-document training. The default preserves the continuous-stream objective.
+    Changing this option changes the dataset fingerprint used when resuming training.
+    """
 
     def validate(self):
         if self.sequence_length <= 0:
@@ -3026,6 +3043,7 @@ class NumpyPackedFSLDatasetConfig(NumpyDatasetConfig):
             label_mask_paths=label_masks,
             source_group_size=self.source_group_size,
             use_array_if_local=self.use_array_if_local,
+            mask_cross_document_targets=self.mask_cross_document_targets,
         )
         return self._finalize(dataset)
 
