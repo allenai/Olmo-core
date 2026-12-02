@@ -212,12 +212,12 @@ class Capture:
         def f(o, gate, *args, **kwargs):
             out = orig(o, gate, *args, **kwargs)
             if self.on:
-                self._gdn_decompose(a, b, o, gate, out)
+                self._gdn_decompose(a, b, o, gate, out, orig)
             return out
         return f
 
     @torch.no_grad()
-    def _gdn_decompose(self, a, b, o, gate, out):
+    def _gdn_decompose(self, a, b, o, gate, out, norm_fn):
         kw, o_k = self._gdn_args
         nrm = a.o_norm
         eps = float(getattr(nrm, "eps", 1e-5))
@@ -246,7 +246,7 @@ class Capture:
             W[:, ss] = (x.square() * D).sum(-1).sqrt().sum(-1).T  # (T, nb)
         self.res["gdn"][b] = W
         if self.check:
-            ref = nrm(o, gate)
+            ref = norm_fn(o, gate)
             lin = (of * fac).to(ref.dtype)
             self.res["checks"][f"gdn{b}_sum_rel"] = float((tot - o_k.float()).norm() / o_k.float().norm())
             self.res["checks"][f"gdn{b}_onorm_rel"] = float((lin.float() - ref.float()).norm() / ref.float().norm())
