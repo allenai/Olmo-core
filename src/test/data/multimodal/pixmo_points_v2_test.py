@@ -482,6 +482,89 @@ def test_points_v2_example_applies_branch_weights_after_shuffle(tmp_path):
     assert not ex["loss_masks"][ex["subsegment_ids"] == ATTEND_ALL_SUBSEGMENT_ID].any()
 
 
+@pytest.mark.parametrize("sampling, expected_examples", [("all", 3), ("one", 2)])
+def test_points_v2_total_point_cap_preserves_targets(tmp_path, sampling, expected_examples):
+    path = _write_points_v2(tmp_path)
+    cfg = _points_cfg(
+        path,
+        max_points=2,
+        annotation_sampling=sampling,
+        n_easy_samples=1,
+        p_paired_negatives=1.0,
+        negative_weight=0.5,
+    )
+    original = cfg.build(_FakeTok())
+    cfg.max_total_points_per_example = 2
+    capped = cfg.build(_FakeTok())
+    assert len(original) == 2
+    assert len(capped) == expected_examples
+
+    def supervised_branches(example):
+        masks = example["loss_masks"]
+        ids = example.get("subsegment_ids", np.zeros_like(masks))
+        targets = []
+        for branch in np.unique(ids[masks > 0]):
+            supervised = (ids == branch) & (masks > 0)
+            targets.append((tuple(example["labels"][supervised]), tuple(masks[supervised])))
+        return targets
+
+    for epoch in (0, 1):
+        expected = [supervised_branches(original.get(i, epoch)) for i in range(len(original))]
+        actual = [supervised_branches(capped.get(i, epoch)) for i in range(len(capped))]
+        if sampling == "all":
+            # Red Cup carries two points, Spoon one. Kettle is the other retained image.
+            assert len(actual[0]) == 1
+            assert sorted(actual[0] + actual[2]) == sorted(expected[0])
+            assert actual[1] == expected[1]
+        else:
+            assert actual == expected
+
+
+@pytest.mark.parametrize("message_format", ["qwen3", "document"])
+def test_points_v2_total_point_cap_preserves_image_rng(tmp_path, message_format):
+    tokenizer = _FakeTok()
+    cfg = _points_cfg(
+        _write_points_v2(tmp_path),
+        max_points=2,
+        message_format=message_format,
+        style=("pointing", "point_count"),
+        n_easy_samples=1,
+        p_paired_negatives=0.5,
+    )
+    original = cfg.build(tokenizer)
+    cfg.max_total_points_per_example = 2
+    capped = cfg.build(tokenizer)
+    for epoch in range(4):
+        # Kettle fits the cap. Its complete example is the same even as the dataset grows.
+        expected, actual = original.get(1, epoch), capped.get(1, epoch)
+        for key in expected:
+            np.testing.assert_array_equal(actual[key], expected[key])
+        # Negatives have the same answer; check which questions the split image received.
+        expected = original.get(0, epoch)
+        parts = [capped.get(i, epoch) for i in (0, 2)]
+        for negative in ("giraffe", "piano", "sailboat", "mug", "glass"):
+            tokens = tokenizer.encode(negative)
+            assert sum(_contains(p["input_ids"], tokens) for p in parts) == _contains(
+                expected["input_ids"], tokens
+            )
+
+
+def test_points_v2_total_point_cap_uses_only_retained_annotations(tmp_path):
+    path = _write_points_v2(tmp_path)
+    cfg = _points_cfg(path, max_points=2, max_total_points_per_example=2)
+    heldout = _write_heldout(tmp_path, "heldout", "image_url", validation=["u0"])
+    cfg.heldout_paths = (heldout,)
+    assert len(cfg.build(_FakeTok())) == 1  # both groups of the held-out image are excluded
+    cfg.heldout_paths = ()
+    cfg.filter_audit = True
+    assert len(cfg.build(_FakeTok())) == 2  # removing Spoon brings Red Cup exactly to the cap
+
+
+def test_points_v2_rejects_cap_that_would_split_one_annotation(tmp_path):
+    with pytest.raises(OLMoConfigurationError, match="max_total_points_per_example"):
+        _points_cfg(tmp_path, max_points=2, max_total_points_per_example=1).validate()
+
+
 def test_points_v2_example_is_deterministic_per_index(tmp_path):
     path = _write_points_v2(tmp_path)
     ds = _points_cfg(path, p_paired_negatives=0.5).build(_FakeTok())
