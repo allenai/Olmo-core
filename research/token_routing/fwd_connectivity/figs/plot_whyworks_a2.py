@@ -64,7 +64,7 @@ def fig_share_vs_p():
 
 def fig_causal_check():
     """CE increase when the forward runs only on the traced sub-graph vs a class-matched random one (mean of tasks)."""
-    cps = [str(p) for p in S["check_ps"]]
+    cps = [str(p) for p in S["check_ps"]]  # union checks (p) 
     fig, axs = plt.subplots(1, 2, figsize=(9.6, 3.6), gridspec_kw={"width_ratios": [1.4, 1]})
     ax = axs[0]
     x = np.arange(len(cps))

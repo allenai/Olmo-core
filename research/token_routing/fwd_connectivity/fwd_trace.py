@@ -49,8 +49,8 @@ import probe as GP  # noqa: E402  (token categories, checkpoint finder)
 NB = 32
 LORA_R, LORA_S = 64, 32.0
 PS = (0.5, 0.8, 0.9, 0.95, 0.99)
-CHECK_PS = (0.8, 0.9, 0.95, 0.99)
-FLOW_QS = (0.5, 0.8, 0.9, 0.95)
+CHECK_PS = (0.9,)
+FLOW_QS = (0.5, 0.8, 0.9)
 CLASSES = ["gold", "distractor", "marker", "prompt_query", "answer"]
 
 
