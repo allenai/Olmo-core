@@ -114,6 +114,12 @@ def test_bridge_optimizer_and_freezing(alignment_recipe):
         ),
         (["*connector.*"], {"lr": 2e-4, "weight_decay": 0.0, "scheduler_name": "connector"}),
         (["*vision.*"], {"lr": 0.0, "weight_decay": 0.0, "scheduler_name": "vision"}),
+        # Expert parallelism is on: the routed experts cannot be frozen, so they are held at a
+        # zero learning rate in their own clip group.
+        (
+            ["*lm.blocks.*.routed_experts.*"],
+            {"lr": 0.0, "weight_decay": 0.0, "scheduler_name": "held experts"},
+        ),
     ]
 
 

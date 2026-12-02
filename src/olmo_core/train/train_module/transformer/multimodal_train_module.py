@@ -949,20 +949,38 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
         super().__init__(model, *args, **kwargs)
 
         # Expert parallelism re-creates the routed experts' parameters while it shards them, as
-        # trainable parameters, so a freeze pattern that covers them no longer holds. Refuse it
-        # instead of training "frozen" experts.
+        # trainable parameters, so a freeze pattern that covers them no longer holds. They can
+        # still be held fixed by an optimizer group with zero learning rate and zero weight decay:
+        # AdamW scales both the update and the decay by the rate, so the weights never change,
+        # and they keep the sharded optimizer path for loading and checkpoints. Anything else is
+        # refused instead of training "frozen" experts.
         if self.freeze_params:
-            unfrozen = [
-                name
+            held = {
+                id(param)
+                for group in (self.optim.param_groups if self.optim is not None else [])
+                if float(group.get("initial_lr", group["lr"])) == 0.0
+                and float(group["weight_decay"]) == 0.0
+                for param in group["named_params"].values()
+            }
+            reopened = [
+                (name, id(param) in held)
                 for name, param in self.multimodal_model.named_parameters()
                 if param.requires_grad
                 and any(fnmatch(name, pattern) for pattern in self.freeze_params)
             ]
+            unfrozen = [name for name, is_held in reopened if not is_held]
             if unfrozen:
                 raise NotImplementedError(
                     "Training with frozen expert-parallel expert weights is not supported: expert "
                     f"sharding made {len(unfrozen)} frozen parameter(s) trainable again, e.g. "
-                    f"{unfrozen[:3]}; freeze them with expert parallelism off"
+                    f"{unfrozen[:3]}; freeze them with expert parallelism off, or hold them in "
+                    "an optimizer group with lr=0 and weight_decay=0"
+                )
+            if reopened:
+                log.info(
+                    "Holding %d expert-parallel parameter tensors fixed at zero learning rate "
+                    "(covered by freeze_params; expert sharding keeps them in the optimizer)",
+                    len(reopened),
                 )
 
         # Every rank holds the whole vision encoder and its own sequences (no TP, CP or PP here),

@@ -727,6 +727,18 @@ def _build_train_module(
         connector_lr, connector_warmup = bridge.connector_lr, bridge.connector_warmup
         connector_horizon = bridge.connector_decay_steps
     optim_settings, module_settings = text_train_settings(text)
+    held_experts: list[OptimGroupOverride] = []
+    if "lm.blocks.*" in policy.freeze_params and module_settings.get("ep_config") is not None:
+        # A frozen-LM phase under expert parallelism: sharding re-creates the routed experts as
+        # trainable parameters, so they cannot be frozen. Hold them at zero learning rate
+        # instead (the weights never change; they load and checkpoint through the optimizer as
+        # in joint). Their own clip group keeps their gradients out of the connector's clipping.
+        held_experts = [
+            OptimGroupOverride(
+                params=["*lm.blocks.*.routed_experts.*"],
+                opts={"lr": 0.0, "weight_decay": 0.0, "scheduler_name": "held experts"},
+            )
+        ]
     return MultimodalOLMoDDPTrainModuleConfig(
         rank_microbatch_size=policy.microbatch_instances * sequence_length,
         max_sequence_length=sequence_length,
@@ -753,6 +765,7 @@ def _build_train_module(
                     params=["*vision.*"],
                     opts={"lr": policy.vision_lr, "weight_decay": 0.0, "scheduler_name": "vision"},
                 ),
+                *held_experts,
             ],
             foreach_chunk_size=50_000_000,
             clip_grad_norm_by_scheduler_group=True,
