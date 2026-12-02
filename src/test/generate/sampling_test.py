@@ -67,6 +67,16 @@ def test_top_p_filtering():
     assert torch.equal(filtered_batch, expected_batch)
 
 
+def test_top_p_filtering_keeps_smallest_nucleus() -> None:
+    """Keep only the top token when it alone exceeds the cutoff."""
+    logits = torch.tensor([[0.10, 0.60, 0.30], [0.15, 0.45, 0.40]], device="cpu").log()
+
+    filtered = top_p_filtering(logits, top_p=0.5)
+
+    expected = torch.tensor([[False, True, False], [False, True, True]])
+    assert torch.equal(torch.isfinite(filtered), expected)
+
+
 @pytest.mark.parametrize(
     "logits_data",
     [
