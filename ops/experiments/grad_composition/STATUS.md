@@ -2,19 +2,22 @@
 experiment: grad_composition
 title: Per-token x per-block gradient / activation composition of the answer loss over CTC fine-tuning (Qwen3.5-4B), to guide train-time token / layer router design
 status: done
-updated: 2026-11-10
+updated: 2026-12-01
 branch: claude/grad-composition-6f09c7
 launcher: research/token_routing/grad_composition/launch.py (Beaker, SFT), run_probe_lambda.sbatch (Lambda), run_cpt_probe.sbatch (cubbins 8xH200, CPT)
 records:
   - records/grad-composition.md
   - records/cpt-gradient-maps.md
+  - records/gradient-composition-by-param-type.md
 results:
+  - research/token_routing/grad_composition/paramtype/data/summary.json (parameter-type analysis, 12-01; raw: sneetches /data/prasann/grad_composition/paramtype/)
   - research/token_routing/grad_concentration/gradmaps_cpt/ (CPT maps, summaries, oracle tables; raw arrays cubbins /data/prasann/grad_composition/cpt_gradmap*, cpt_oracle/)
   - research/token_routing/grad_composition/results/ (gitignored; <label>/probe.json + probe_stats.npz; Lambda copy /accounts/projects/sewonm/prasann/ctc_suite/gradcomp_out/)
 artifacts:
   - https://claude.ai/artifact/BVaPjZdAKjETHdQDdGqqtQ
+  - token-dropping hub, "why the recipe works" tab, analysis 1 (fragment paramtype/hub_part.html; spliced by the main session)
 wandb_group:
-next_step: CPT gradient maps DONE 2026-11-10 (branch claude/cpt-gradmaps-34a768; record cpt-gradient-maps.md; artifact section 'CPT gradient maps'; ops gradcomp_cptmap_* / gradcomp_cptoracle_*). Open: projection-ranked CPT oracle (fairer upper bound than energy); Qwen3.5-4B CPT contrast needs its cpt_u1B checkpoints staged from weka.
+next_step: 12-01 parameter-type analysis (branch claude/whyworks-grad-paramtype-bd1013, record gradient-composition-by-param-type.md, ops gradcomp_pt_*) first version done at eval_size 16/task; open: probe all 64 held-out rows/task (~1.5 GPU-h), measure how much of each linear's full gradient a rank-64 adapter can follow.
 ---
 
 # grad_composition
@@ -103,6 +106,23 @@ later layers, gradient vs activation targets, and why strmatch / grouping resist
 | CPT dense 480 vs base | OLMo 3 7B, dev 32k | CE gain 0-4k +0.169, 16-32k +0.167; of the >=4k gain 0.56 from near (<=4k) 4-gram repeats, 0.07 from far-only repeats | 48 rows ⚠ | ±0.01 | no-cot (TF CE) | ops gradcomp_cpt_ce_gain_vs_base_* |
 | CPT base -> dense (32k / 64k) | OLMo 3 7B, Longmino dev | attribution oracle for cos 0.95 (blocks 7-31): global tokens 5.9% -> 69.9% / 12.0% -> 74.4%; global cells 5.7% -> 71.0% / 11.9% -> 75.8%; random 5.9% -> 83.0% / 36.2% -> 79.3% | one step (16 x 32k / 8 x 64k) ⚠ | n/a (one step) | no-cot (TF grad) | ops gradcomp_cptoracle_*; records/cpt-gradient-maps.md |
 | CPT base -> dense (32k / 64k / 128k) | OLMo 3 7B, Longmino dev | share of tokens holding 95% of weight-grad energy 35% -> 54% / 27% -> 59% / 2.7% -> 49%; late 1k span: pre-span energy within 4k 0.65 / 0.57 / 0.48 (dense) | 8 / 8 / 3 docs ⚠ | ±0.05-0.17 | no-cot (TF grad) | ops gradcomp_cptmap_* |
+
+## 2026-12-01: gradient by parameter type ("why the recipe works", analysis 1)
+
+- Brief (FLOP-drop main session): for contradiction / nq / outlier / oolong / reorder, split the answer-loss gradient
+  by block, parameter type and token class, as full weights and as LoRA r64 adapters, with FLOPs per component
+  (Prasann: "record the FLOPs per component side-by-side with its gradient contribution"); a fragment + 4 figures for the
+  hub tab. Prasann: first result within ~30 min of wall-clock, so 16 rows per task.
+- Agent choices: 5-task 8k pool (fast8k mt4 rows 0-1463 + new4 8k reorder rows; build_pool.py) and two new training runs
+  on it (dense full FT LR 5e-6, the recipe LR 1e-5; slurm 5269365 / 5269364, sneetches 2 H200 each, one-epoch schedule,
+  stopped at 200, checkpoints every 50), because no existing checkpoint set had all five tasks at early and mid points.
+  Probed base, step 50 and step 200 of both (jobs 5269486-92, 5269505-11). Additive projection share as the primary
+  token measure, energy alongside.
+- RESULT (⚠ eval_size 16 per task): dense gradient / FLOP share: full-attention projections 2.3x, GDN projections 1.0x,
+  FFN ~0.8x, LM head 0.5x; GDN A_log / dt_bias / conv hold 14% of |grad|^2 at ~0 FLOPs (frozen by the recipe). 90% of
+  other-document gradient on 20% (blocks 7-15) / 2% (16-31) of those tokens, energy says 6% / 0.2%. Routed adapter
+  gradient vs dense, cos router 0.53 / 0.71, oracle 0.62 / 0.75, random 0.16 / 0.25. GPU: ~2.9 GPU-h.
+- Trap hit: `sbatch --export=...,TASKS=a,b` splits on the comma (only task a ran); run_probe.sbatch now takes "a+b".
 
 ## Next step
 v2 is complete. Follow-ups (each its own run, not started): grad_fidelity.py on strmatch / grouping rows with the

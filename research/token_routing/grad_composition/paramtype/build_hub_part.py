@@ -78,21 +78,25 @@ def SEC(title, n, body, open_=False):
             f'</summary>\n<div class="secbody">\n{body}\n</div>\n</details>')
 
 
+concE = {st: tm(D, "concentration_distractor", f"full|energy|{st}|all", GOLD) for st in ("7-15", "16-31")}
+concG = {st: tm(D, "concentration_distractor", f"full|proj|{st}|all", GOLD) for st in ("7-15", "16-31")}
+attn_r = attn_g / attn_f
 verdict = (
-    f"The recipe drops what carries little gradient per FLOP: inside the documents the answer gradient sits on a few "
-    f"percent of tokens, the router's 20% / 7% keep points the adapter gradient about as well as an oracle keep at the "
-    f"same counts (cos {f2(cos[('router', '7-15')])} / {f2(cos[('router', '16-31')])} vs oracle "
-    f"{f2(cos[('oracle', '7-15')])} / {f2(cos[('oracle', '16-31')])}, random {f2(cos[('random', '7-15')])} / "
-    f"{f2(cos[('random', '16-31')])}), and the dense FLOPs it never spends (late blocks, the LM head) carry far less "
-    f"gradient than FLOPs.")
+    f"The recipe cuts where the answer gradient is thin: after block 16, 90% of the gradient that other-document "
+    f"tokens carry sits on {p(concG['16-31'][1])} of them (after block 7, on {p(concG['7-15'][1])}), close to the 7% "
+    f"and 20% it keeps; the router's keep points the gradient almost as well as an oracle keep of the same size "
+    f"(cos {f2(cos[('router', '16-31')])} vs {f2(cos[('oracle', '16-31')])}, random {f2(cos[('random', '16-31')])}); "
+    f"and the {p(gdn_small)} of the dense gradient that sits in GDN decay / step-size / conv parameters, which the "
+    f"recipe never trains, is evidently not needed for it to match dense quality.")
 
 figs = [
     FIG("figs/whyworks_a1_grad_vs_flops.png", "Gradient share vs FLOP share, by parameter type",
         f"Share of the squared answer-loss gradient (blue) and of training FLOPs (grey) per parameter type, mean of 5 "
-        f"tasks at step 50 ({W} eval_size 16 per task). Dense: attention projections carry "
-        f"{p(attn_g)} of the gradient on {p(attn_f)} of FLOPs, the LM head {p(head)} on {p(head_f)}; the GDN "
-        f"decay / step-size / conv parameters ({p(gdn_small)}) cost almost nothing and the recipe freezes them. "
-        f"Right: the recipe's adapter gradient against its own FLOPs."),
+        f"tasks at step 50 ({W} eval_size 16 per task); label = gradient % / FLOP %. Dense: the full-attention "
+        f"projections get {attn_r:.1f}× their FLOP share, the FFN {ffn_g / ffn_f:.1f}×, the LM head {head / head_f:.1f}×; "
+        f"GDN A_log / dt_bias / conv hold {p(gdn_small)} of the gradient at ~0 FLOPs, and the recipe freezes them "
+        f"(with the norms and embeddings). Right: the recipe's adapter gradient against its own FLOPs; its LM head is "
+        f"trained in full and left out of the adapter total."),
     FIG("figs/whyworks_a1_by_block.png", "Gradient by block",
         f"Share of |grad|² per block (full weights), mixer vs FFN, against each block's FLOP share (line); dotted lines "
         f"= the recipe's cuts at blocks 7 and 16. In the dense model at step 50 blocks 16-31 carry {p(late_g)} of the "
@@ -100,15 +104,20 @@ figs = [
     FIG("figs/whyworks_a1_token_classes.png", "Which tokens the gradient comes from",
         f"Additive share of |grad|² by token class and stage (contradiction, nq, outlier only: the tasks with gold "
         f"documents). Gold documents are {p(tok[0])} of tokens but {p(cls7[0])} of the blocks 7-15 gradient in the "
-        f"dense model at step 50; other documents are {p(tok[1])} of tokens and {p(cls7[1])} / {p(cls16[1])} of it in "
-        f"blocks 7-15 / 16-31. Within those other-document tokens, {p(conc['7-15'][1])} / {p(conc['16-31'][1])} of them "
-        f"hold 90% of the positive gradient mass."),
+        f"dense model at step 50, the answer {p(tok[4])} of tokens but {p(cls16[4])} of the blocks 16-31 gradient; "
+        f"other documents are {p(tok[1])} of tokens and {p(cls7[1])} / {p(cls16[1])} of it in blocks 7-15 / 16-31. "
+        f"Within those other-document tokens, 90% of the positive projection sits on {p(concG['7-15'][1])} / "
+        f"{p(concG['16-31'][1])} of them; per-token energy |δ|²|x|² would say {p(concE['7-15'][1])} / "
+        f"{p(concE['16-31'][1])}, overstating the concentration because it ignores cancellation between tokens."),
     FIG("figs/whyworks_a1_kept_tokens.png", "Does the router keep the right tokens?",
         f"Cosine between the adapter gradient of the recipe's routed forward and of the dense forward, after each cut, "
         f"for the router's keep and for a random and an oracle keep (top tokens by the dense gradient projection) with "
-        f"the same per-document counts. The kept tokens alone also hold {p(cap[('router', '7-15')])} / "
-        f"{p(cap[('router', '16-31')])} of the dense projection (random {p(cap[('random', '7-15')])} / "
-        f"{p(cap[('random', '16-31')])})."),
+        f"the same per-document counts (5-task mean, {W} eval_size 16 per task). Per-row cosines are below 1 even for "
+        f"the oracle because dropping tokens also changes the forward pass of the kept ones. In the dense pass the kept "
+        f"tokens (with the always-kept prompt, markers, query and answer) hold {p(cap[('router', '7-15')])} / "
+        f"{p(cap[('router', '16-31')])} of the adapter gradient projection (random {p(cap[('random', '7-15')])} / "
+        f"{p(cap[('random', '16-31')])}, oracle {p(cap[('oracle', '7-15')])} / {p(cap[('oracle', '16-31')])}). On "
+        f"oolong, where every document matters, random is nearly as good."),
 ]
 
 ces = {c: ce(c) for c in S["conds"]}
@@ -121,7 +130,8 @@ limits = (
     f"projection ⟨g_t, g⟩/|g|² (sums to 1 per matrix), checked against autograd (relative error ≤ 0.003). The full-"
     f"weight view is dense fine-tuning's gradient, the adapter view is the recipe's (LoRA r64). Mean answer CE at step "
     f"50: dense {np.mean(list(ces[D].values())):.3f}, recipe {np.mean(list(ces[R].values())):.3f} (base "
-    f"{np.mean(list(ces['base'].values())):.2f}); none saturated. Gradients are per row, not per 16-row batch. FLOPs "
+    f"{np.mean(list(ces['base'].values())):.2f}); none saturated; step 200 gives the same picture (figures use step "
+    f"50). Gradients are per row, not per 16-row batch. FLOPs "
     f"count linears exactly (6·in·out per token dense; 4·in·out + adapter under the recipe) and the attention / "
     f"DeltaNet core as an estimate. Code and record: <code>research/token_routing/grad_composition/paramtype/</code>, "
     f"<code>records/gradient-composition-by-param-type.md</code>.</p>")
