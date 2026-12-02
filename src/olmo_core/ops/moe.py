@@ -541,6 +541,26 @@ def doc_prefix_sum(per_token: torch.Tensor, segment_ids: torch.Tensor) -> torch.
     return sums.to(per_token.dtype)
 
 
+def doc_sum_from_prefix(per_token: torch.Tensor, segment_ids: torch.Tensor) -> torch.Tensor:
+    """Sum values within each document and broadcast the sums back to its tokens.
+
+    The result of :func:`doc_sum_scatter`, computed from :func:`doc_prefix_sum` (each token takes
+    the running sum at its document's last token) with the same requirement on ``segment_ids``.
+    ``scatter_add_`` on CUDA adds repeated indices in no fixed order, so two runs on the same input
+    can differ in the last bits and move an expert in or out of a document's pool. That breaks
+    activation recompute under expert parallelism, where the recomputed block must route exactly
+    as the forward pass did; this version is bitwise repeatable.
+    """
+    seq_len = per_token.shape[1]
+    prefix = doc_prefix_sum(per_token, segment_ids)
+    positions = torch.arange(seq_len, device=segment_ids.device).expand_as(segment_ids)
+    is_end = torch.ones_like(segment_ids, dtype=torch.bool)
+    is_end[:, :-1] = segment_ids[:, 1:] != segment_ids[:, :-1]
+    end = torch.where(is_end, positions, torch.full_like(positions, seq_len - 1))
+    end = end.flip(1).cummin(dim=1).values.flip(1)
+    return prefix.gather(1, end.unsqueeze(-1).expand_as(prefix))
+
+
 def pool_keep_mask(
     document_scores: torch.Tensor,
     pool_size_per_token: torch.Tensor,

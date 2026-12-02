@@ -103,7 +103,9 @@ class EmoRouterV2(MoERouterV2):
 
             keep = document_pool_keep_mask(scores, segment_ids, self._pool_sizes(segment_ids))
         else:
-            document_scores = ops.doc_sum_scatter(scores, segment_ids)
+            # Repeatable document sums: block recompute under expert parallelism must reproduce
+            # the forward pass's routing (see ops.doc_sum_from_prefix).
+            document_scores = ops.doc_sum_from_prefix(scores, segment_ids)
             keep = ops.pool_keep_mask(document_scores, self._pool_sizes(segment_ids))
 
         if self.gating_function == MoERouterGatingFunction.topk_softmax:
