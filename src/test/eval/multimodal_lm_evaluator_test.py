@@ -145,3 +145,15 @@ def test_bounded_pairs_reject_changed_donors(drift):
         rows[donor]["images"] = rows[recipient]["images"].copy()
     with pytest.raises(OLMoConfigurationError, match="geometry or distinctness changed"):
         wrong[0]
+
+
+def test_multimodal_lm_evaluator_keeps_a_fractional_loss_weight():
+    evaluator = _make_evaluator()
+    # One token of weight 0.25 with CE 2: the summed weighted loss is 0.5.
+    evaluator.update_metrics(
+        {"labels": torch.tensor([[1]]), "loss_masks": torch.tensor([[0.25]])},
+        ce_loss=torch.tensor(0.5),
+        logits=None,
+    )
+
+    torch.testing.assert_close(evaluator.compute_metrics()["CE loss"], torch.tensor(2.0))

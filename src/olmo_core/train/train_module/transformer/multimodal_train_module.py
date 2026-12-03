@@ -899,8 +899,11 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
         if is_distributed():
             value = value.clone()
             dist.all_reduce(value, group=self.dp_process_group)
-            return value.clamp_min(1) / get_world_size(self.dp_process_group)
-        return value.clamp_min(1)
+        # Only an all-zero sum is replaced: a fractional loss mass must still normalise the loss.
+        value = torch.where(value > 0, value, torch.ones_like(value))
+        if is_distributed():
+            return value / get_world_size(self.dp_process_group)
+        return value
 
     def _record_data_metrics(self, batch: Dict[str, Any]) -> None:
         """Record packing and supervision density without synchronizing CUDA."""
@@ -1035,7 +1038,8 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
         total_loss_weight = sum(
             (source_stats["loss_weight"] for source_stats in stats.values()),
             start=global_stats.new_zeros(()),
-        ).clamp_min(1.0)
+        )
+        total_loss_weight = torch.where(total_loss_weight > 0, total_loss_weight, 1.0)
         for source_name, target in self.source_loss_mass_targets.items():
             metric_stats = stats[source_name]
             for metric_name, value in metric_stats.items():

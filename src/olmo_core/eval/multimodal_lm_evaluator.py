@@ -76,7 +76,8 @@ class MultimodalLMEvaluator(Evaluator):
         if (labels := batch.get("labels")) is not None:
             valid &= labels.to(device=self.ce_loss.device) != -100
         weight = loss_weights.masked_select(valid).sum()
-        self.ce_loss.update(ce_loss.detach() / weight.clamp_min(1.0), weight)
+        divisor = torch.where(weight > 0, weight, 1.0)
+        self.ce_loss.update(ce_loss.detach() / divisor, weight)
 
     def compute_metrics(self) -> dict[str, torch.Tensor]:
         """Return response CE and, when configured, its gap from the preceding paired control."""

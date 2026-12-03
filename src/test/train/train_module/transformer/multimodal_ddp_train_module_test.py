@@ -284,6 +284,19 @@ def test_multimodal_loss_divisor_uses_float_weights():
     torch.testing.assert_close(kwargs["router_loss_div_factor"], torch.tensor(4))
 
 
+@pytest.mark.parametrize("mass, divisor", [(0.5, 0.5), (0.0, 1.0)])
+def test_multimodal_loss_divisor_replaces_only_an_all_zero_mass(mass, divisor):
+    train_module = object.__new__(MultimodalOLMoDDPTrainModule)
+    train_module.device = torch.device("cpu")
+    kwargs = train_module._batch_auxiliary_loss_kwargs(
+        {
+            "input_ids": torch.zeros((1, 2), dtype=torch.long),
+            "loss_masks": torch.tensor([[mass, 0]]),
+        }
+    )
+    torch.testing.assert_close(kwargs["loss_weight_div_factor"], torch.tensor(divisor))
+
+
 def test_multimodal_source_metrics_report_realized_loss_mass():
     train_module = object.__new__(MultimodalOLMoDDPTrainModule)
     train_module.source_loss_mass_targets = {"caption": 0.75, "native": 0.25}
