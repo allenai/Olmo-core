@@ -2,11 +2,12 @@
 experiment: sparsity_scale
 title: Does token-drop + layer-skip headroom grow with model scale? Frozen sweep on the dense fs35 contradiction/oolong SFT checkpoints, Qwen3.5 0.8B/2B/9B/27B
 status: active
-updated: 2026-10-21
+updated: 2026-12-02
 branch: prasann/sparsity-scale (pushed 7fa42b801; code on top of origin/prasann/flopdrop_clean)
 launcher: research/token_routing/sparsity_scale/launch_beaker.py
 records:
   - records/sparsity-scale-plan.md
+  - records/model-scale-flop-drop.md
 results:
 artifacts:
   - https://claude.ai/artifact/DeDhCkJLGyMug1cNW5znGs
@@ -22,6 +23,9 @@ trained model shed before its answer CE moves by more than 0.05 nats? Does that 
 0.8B to 27B?
 
 ## Decisions
+- 2026-12-02 (Prasann / agent, branch claude/whyworks-model-scale-4c223e): trained early-CE check at 4B / 9B / 27B (kl16k, stopped at
+  step 75, 1 seed, eval_size 144): dropping more than the recipe costs no less at larger sizes
+  (`records/model-scale-flop-drop.md`). LR untuned at 9B / 27B. The frozen sweep below is still unrun.
 - 2026-10-21 (agent): marker gate passed on all 8 checkpoints (|mean ΔCE| ≤ 0.010); two script bugs fixed on the way
   (27B OOM from a fp32 .cuda; an exact-length assert that oolong's line wrapping breaks), commit 656f4cad6.
 - 2026-10-21 (Prasann): run the simple version: a frozen sweep on existing trained checkpoints, one
