@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed the `TransformerConfig.gemma3_1B/4B/12B/27B()` presets so they match the released Gemma 3 text models: `gemma3_1B` used Gemma 2 2B-sized dimensions (now d_model 1152, 4 heads, 1 KV head, FFN 6912, window 512, vocab 262144), `gemma3_4B` and `gemma3_12B` used twice/1.5x too many attention heads, and none of the presets set the head dimension (256, or 128 for 27B), so it defaulted to `d_model // n_heads`. The presets now also tie the input and output embeddings, as Gemma 3 does (`tie_word_embeddings=False` restores the old behaviour).
 - Let OLMoDDP release its process groups when its wrapper goes out of scope, preventing CPU Gloo shutdown aborts caused by retained gradient hooks (https://github.com/allenai/Olmo-core/pull/973).
 - Keep Kimi Delta Attention decay parameters in FP32 through OLMoDDP initialization, training, and eval-only scoring, and synchronize mixed-dtype model weights without rounding FP32 parameters to BF16.
 - Preserve FP32 Kimi Delta Attention decay parameters when exporting Olmo 3.5 checkpoints to Hugging Face with a requested dtype such as BF16.

@@ -1343,17 +1343,20 @@ class TransformerConfig(ModelConfig):
         )
 
     @classmethod
-    def gemma3_1B(cls, vocab_size: int = 262208, **kwargs) -> "TransformerConfig":
+    def gemma3_1B(cls, vocab_size: int = 262144, **kwargs) -> "TransformerConfig":
         """
         Gemma 3 1B model config.
         """
         return cls.gemma3_like(
-            d_model=2304,
+            d_model=1152,
             vocab_size=vocab_size,
             n_layers=kwargs.pop("n_layers", 26),
-            n_heads=kwargs.pop("n_heads", 8),
-            n_kv_heads=kwargs.pop("n_kv_heads", 4),
-            hidden_size=kwargs.pop("hidden_size", 9216),
+            n_heads=kwargs.pop("n_heads", 4),
+            n_kv_heads=kwargs.pop("n_kv_heads", 1),
+            hidden_size=kwargs.pop("hidden_size", 6912),
+            head_dim=kwargs.pop("head_dim", 256),
+            local_window_size=kwargs.pop("local_window_size", 512),
+            tie_word_embeddings=kwargs.pop("tie_word_embeddings", True),
             **kwargs,
         )
 
@@ -1388,9 +1391,11 @@ class TransformerConfig(ModelConfig):
             d_model=2560,
             vocab_size=vocab_size,
             n_layers=kwargs.pop("n_layers", 34),
-            n_heads=kwargs.pop("n_heads", 16),
+            n_heads=kwargs.pop("n_heads", 8),
             n_kv_heads=kwargs.pop("n_kv_heads", 4),
             hidden_size=kwargs.pop("hidden_size", 10240),
+            head_dim=kwargs.pop("head_dim", 256),
+            tie_word_embeddings=kwargs.pop("tie_word_embeddings", True),
             **kwargs,
         )
 
@@ -1425,9 +1430,11 @@ class TransformerConfig(ModelConfig):
             d_model=3840,
             vocab_size=vocab_size,
             n_layers=kwargs.pop("n_layers", 48),
-            n_heads=kwargs.pop("n_heads", 24),
+            n_heads=kwargs.pop("n_heads", 16),
             n_kv_heads=kwargs.pop("n_kv_heads", 8),
             hidden_size=kwargs.pop("hidden_size", 15360),
+            head_dim=kwargs.pop("head_dim", 256),
+            tie_word_embeddings=kwargs.pop("tie_word_embeddings", True),
             **kwargs,
         )
 
@@ -1465,6 +1472,8 @@ class TransformerConfig(ModelConfig):
             n_heads=kwargs.pop("n_heads", 32),
             n_kv_heads=kwargs.pop("n_kv_heads", 16),
             hidden_size=kwargs.pop("hidden_size", 21504),
+            head_dim=kwargs.pop("head_dim", 128),
+            tie_word_embeddings=kwargs.pop("tie_word_embeddings", True),
             **kwargs,
         )
 
