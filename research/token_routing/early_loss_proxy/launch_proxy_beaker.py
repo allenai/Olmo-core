@@ -73,6 +73,8 @@ def main():
     ap.add_argument("--heldout", default=f"{ROOT}/heldout_v2.npz", help="held-out rows on weka")
     ap.add_argument("--data", default=f"{ROOT}/shards/mtb16k", help="training pool on weka")
     ap.add_argument("--base", default=f"{W}/ctc_suite/bases/q35-4b-base-markerfix/model_and_optim")
+    ap.add_argument("--scale", default="4b", help="trainer --model-scale (match --base)")
+    ap.add_argument("--experiment", default="tokdrop_lr", help="ops experiment the job is registered under")
     ap.add_argument("--seq-len", type=int, default=16384)
     ap.add_argument("--gpus", type=int, default=2)
     ap.add_argument("--micro", type=int, default=2, help="micro-batch rows per GPU (run_proxy.sbatch: 2)")
@@ -125,7 +127,7 @@ def main():
     from olmo_core.internal.common import build_launch_config
     from olmo_core.launch.beaker import BeakerEnvVar
 
-    env = {"TAG": a.tag, "STEPS": a.steps, "SETS": a.sets, "HELDOUT": a.heldout, "DATA": a.data, "BASE": a.base,
+    env = {"TAG": a.tag, "STEPS": a.steps, "SETS": a.sets, "HELDOUT": a.heldout, "DATA": a.data, "BASE": a.base, "SCALE": a.scale,
            "SEQLEN": str(a.seq_len), "NGPU": str(a.gpus), "GB": str(a.global_batch), "MICRO": str(a.micro),
            "STOPCE": str(a.stop_ce) if a.stop_ce else "", "MAXTRAIN": str(a.max_train_s) if a.max_train_s else "",
            "MAXPF": str(a.max_pf) if a.max_pf else "", "PFPOINTS": a.pf_points,
@@ -154,11 +156,11 @@ def main():
     st = json.load(open(STATE)) if os.path.exists(STATE) else {"jobs": {}}
     st["jobs"][ex] = {"tag": a.tag, "runs": [ln.split("\t")[0] for ln in lines], "steps": a.steps, "sets": a.sets,
                       "commit": head, "branch": branch, "extra": a.extra, "lr_mult": a.lr_mult, "data": a.data,
-                      "heldout": a.heldout, "seq_len": a.seq_len, "gpus": a.gpus, "micro": a.micro,
+                      "heldout": a.heldout, "seq_len": a.seq_len, "scale": a.scale, "gpus": a.gpus, "micro": a.micro,
                       "custom": a.custom, "min_runtime": min_rt, "expected_minutes": minutes}
     json.dump(st, open(STATE + f".{ex}", "w"), indent=1)
     os.replace(STATE + f".{ex}", STATE)
-    subprocess.run([OPS, "register", "--run-id", f"elp-{a.tag}-bk{ex[-8:]}", "--experiment", "tokdrop_lr",
+    subprocess.run([OPS, "register", "--run-id", f"elp-{a.tag}-bk{ex[-8:]}", "--experiment", a.experiment,
                     "--cluster", "beaker", "--job-id", ex, "--expected-minutes", str(minutes), "--git", REPO])
 
 
