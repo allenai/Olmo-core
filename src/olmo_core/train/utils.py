@@ -2,6 +2,7 @@ import logging
 import math
 import random
 import sys
+import zlib
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -153,50 +154,72 @@ def move_metrics(
     return target
 
 
-def get_metrics_reduce_type_by_step(
+def get_metrics_layout_by_step(
     metrics: Dict[int, Dict[str, torch.Tensor]],
     metrics_reduce_type: Dict[str, Optional[ReduceType]],
     process_group: Optional[dist.ProcessGroup] = None,
-) -> Dict[int, Dict[str, Optional[ReduceType]]]:
-    all_ranks_metrics_reduce_type = all_gather_object(metrics_reduce_type, group=process_group)
+) -> Tuple[Dict[int, Dict[str, Optional[ReduceType]]], Dict[int, Dict[str, int]]]:
+    """
+    Gather, across all ranks, which metrics are held at each step, how each one is reduced, and
+    how many ranks hold it. Only the (step, name) pairs that some rank holds are included.
 
-    out: Dict[int, Dict[str, Optional[ReduceType]]] = defaultdict(dict)
-    for step in metrics.keys():
-        for rank_metrics_reduce_type in all_ranks_metrics_reduce_type:
-            for metric_name, reduce_type in rank_metrics_reduce_type.items():
-                out[step][metric_name] = reduce_type
+    This is a collective: every rank in ``process_group`` must call it.
 
-    return out
+    :param metrics: This rank's metrics, keyed by step and then by metric name.
+    :param metrics_reduce_type: The reduce type of each metric name this rank has recorded. It
+        must contain every name in ``metrics``.
+    :param process_group: The process group to gather over.
 
-
-def get_metric_world_sizes_by_step(
-    metrics: Dict[int, Dict[str, torch.Tensor]],
-    metrics_reduce_type: Dict[str, Optional[ReduceType]],
-    process_group: Optional[dist.ProcessGroup] = None,
-) -> Dict[int, Dict[str, int]]:
-    all_ranks_metrics_reduce_type: List[Dict[str, Optional[ReduceType]]] = all_gather_object(
-        metrics_reduce_type, group=process_group
+    :returns: Two maps keyed by step and then by metric name: the reduce type of each metric,
+        and the number of ranks that hold that metric at that step.
+    """
+    local_layout: Dict[int, Dict[str, Optional[ReduceType]]] = {
+        step: {name: metrics_reduce_type[name] for name in step_metrics}
+        for step, step_metrics in metrics.items()
+    }
+    all_ranks_layout: List[Dict[int, Dict[str, Optional[ReduceType]]]] = all_gather_object(
+        local_layout, group=process_group
     )
 
-    all_steps_world_sizes: Dict[int, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    for step in metrics.keys():
-        for rank_metrics_reduce_type in all_ranks_metrics_reduce_type:
-            for metric_name in rank_metrics_reduce_type.keys():
-                all_steps_world_sizes[step][metric_name] += 1
+    reduce_type_by_step: Dict[int, Dict[str, Optional[ReduceType]]] = defaultdict(dict)
+    world_sizes_by_step: Dict[int, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for rank_layout in all_ranks_layout:
+        for step, step_layout in rank_layout.items():
+            for name, reduce_type in step_layout.items():
+                reduce_type_by_step[step][name] = reduce_type
+                world_sizes_by_step[step][name] += 1
 
-    return all_steps_world_sizes
+    return reduce_type_by_step, world_sizes_by_step
 
 
 def check_metrics_consistent(
     metrics_reduce_type: Dict[str, Optional[ReduceType]],
     process_group: Optional[dist.ProcessGroup] = None,
 ) -> bool:
+    """
+    Check whether every rank has recorded the same set of reduced metric names.
+
+    This is a collective: every rank in ``process_group`` must call it.
+
+    :param metrics_reduce_type: The reduce type of each metric name this rank has recorded.
+    :param process_group: The process group to check over.
+
+    :returns: ``True`` if every rank has recorded the same names with a non-``None`` reduce type.
+    """
     metrics_to_reduce: Set[str] = set(k for k, v in metrics_reduce_type.items() if v is not None)
     all_ranks_metrics_to_reduce = all_gather_object(metrics_to_reduce, group=process_group)
     for rank in range(get_world_size(process_group)):
         if metrics_to_reduce != all_ranks_metrics_to_reduce[rank]:
             return False
     return True
+
+
+def _metrics_signature(metrics: Dict[int, Dict[str, torch.Tensor]]) -> int:
+    # A deterministic (across processes) fingerprint of the (step, name) pairs a rank holds.
+    keys = sorted(
+        f"{step}:{name}" for step, step_metrics in metrics.items() for name in step_metrics
+    )
+    return zlib.crc32("\n".join(keys).encode())
 
 
 @torch.no_grad()
@@ -207,6 +230,27 @@ def reduce_metrics(
     process_group: Optional[dist.ProcessGroup] = None,
     metrics_consistent: bool = True,
 ) -> Dict[int, Dict[str, float]]:
+    """
+    Reduce metrics across ranks.
+
+    In a distributed run this is a collective: every rank in ``process_group`` must call it,
+    including ranks that hold no metrics.
+
+    :param metrics: This rank's metrics, keyed by step and then by metric name.
+    :param metrics_reduce_type: The reduce type of each metric name this rank has recorded. It
+        may contain names that are not in ``metrics``.
+    :param device: The device to reduce on.
+    :param process_group: The process group to reduce over.
+    :param metrics_consistent: Whether every rank is expected to hold the same metrics. When
+        ``False``, the layout of metrics is gathered from all ranks first. When ``True``, the
+        ranks still check that they hold the same (step, name) pairs, and gather the layout if
+        they don't.
+
+    :returns: The reduced metrics, keyed by step and then by metric name. Each step contains only
+        the metrics that some rank holds at that step. A ``mean`` metric is divided by the number
+        of ranks that hold it at that step. Metrics with a ``None`` reduce type are not reduced
+        and keep this rank's value.
+    """
     metrics = move_metrics(metrics, device)
     out: Dict[int, Dict[str, float]] = defaultdict(dict)
 
@@ -218,19 +262,33 @@ def reduce_metrics(
 
     world_size = get_world_size(process_group)
     divide_factor = get_reduce_divide_factor(world_size)
+
+    # Which (step, name) pairs a rank holds can depend on thread timing, for example when a metric
+    # is recorded from an async checkpoint's done-callback. The flattened all-reduces below are only
+    # correct when every rank holds the same pairs, so check that first with one small all-reduce.
+    # Every rank must take part, even one with no metrics, or the ranks that do have metrics
+    # would wait on it forever.
+    signature = _metrics_signature(metrics)
+    agreement = torch.tensor(
+        [int(bool(metrics)), signature, -signature], dtype=torch.int64, device=device
+    )
+    dist.all_reduce(agreement, op=dist.ReduceOp.MAX, group=process_group)
+    any_metrics, max_signature, neg_min_signature = agreement.tolist()
+    if not any_metrics:
+        return out
+    if max_signature != -neg_min_signature:
+        metrics_consistent = False
+
+    steps: List[int]
     all_steps_metric_world_sizes: Dict[int, Dict[str, int]] = {}
     all_steps_metrics_reduce_type: Dict[int, Dict[str, Optional[ReduceType]]] = {}
-    if not metrics_consistent:
-        all_steps_metric_world_sizes = get_metric_world_sizes_by_step(
-            metrics,
-            metrics_reduce_type,
-            process_group=process_group,
+    if metrics_consistent:
+        steps = sorted(metrics.keys())
+    else:
+        all_steps_metrics_reduce_type, all_steps_metric_world_sizes = get_metrics_layout_by_step(
+            metrics, metrics_reduce_type, process_group=process_group
         )
-        all_steps_metrics_reduce_type = get_metrics_reduce_type_by_step(
-            metrics,
-            metrics_reduce_type,
-            process_group=process_group,
-        )
+        steps = sorted(all_steps_metrics_reduce_type.keys())
 
     # Flattened metrics by step and reduce type.
     sum_metric_names: List[List[str]] = []
@@ -238,7 +296,7 @@ def reduce_metrics(
     max_metric_names: List[List[str]] = []
     max_metric_values: List[torch.Tensor] = []
 
-    for step in sorted(metrics.keys()):
+    for step in steps:
         step_metrics_reduce_type: Dict[
             str, Optional[ReduceType]
         ] = all_steps_metrics_reduce_type.get(step, metrics_reduce_type)
@@ -247,7 +305,7 @@ def reduce_metrics(
         step_max_metric_names: List[str] = []
         step_max_metric_values: List[torch.Tensor] = []
 
-        step_metrics = metrics[step]
+        step_metrics = metrics.get(step, {})
 
         sorted_metric_names: List[str]
         if not metrics_consistent:
@@ -300,12 +358,14 @@ def reduce_metrics(
     max_num_sum_metrics = max(t.numel() for t in sum_metric_values)
     max_num_max_metrics = max(t.numel() for t in max_metric_values)
 
+    # Ranks can hold metrics of different dtypes (float64 from Python scalars, float32 from
+    # tensors), and the all-reduces need the same dtype on every rank, so reduce in float64.
     all_sum_metrics = torch.stack(
         [F.pad(t, (0, max_num_sum_metrics - t.numel()), value=0.0) for t in sum_metric_values]
-    )
+    ).to(torch.float64)
     all_max_metrics = torch.stack(
         [F.pad(t, (0, max_num_max_metrics - t.numel()), value=0.0) for t in max_metric_values]
-    )
+    ).to(torch.float64)
     del sum_metric_values
     del max_metric_values
 
@@ -328,7 +388,7 @@ def reduce_metrics(
     all_sum_metrics = all_sum_metrics.cpu()
     all_max_metrics = all_max_metrics.cpu()
 
-    for i, step in enumerate(sorted(metrics.keys())):
+    for i, step in enumerate(steps):
         step_metrics_reduce_type = all_steps_metrics_reduce_type.get(step, metrics_reduce_type)
         step_sum_metric_names = sum_metric_names[i]
         step_sum_metric_items = all_sum_metrics[i].tolist()
