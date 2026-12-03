@@ -40,17 +40,17 @@ ALIGNMENT_LOSS_TARGETS: dict[str, dict[str, float]] = {
 
 ALIGNMENT_MEAN_LOSS_WEIGHTS: dict[str, dict[str, float]] = {
     "bridge": {
-        "pixmo_caption": 28.829104933305643,
-        "pixmo_transcript": 29.77422616124386,
+        "pixmo_caption": 28.504544186405838,
+        "pixmo_transcript": 29.699449828243814,
     },
     "perception": {
-        "audited_alignment": 18.860581716464367,
-        "cosyn_point": 19.9274699697271,
-        "ocr_document": 4.121176112443209,
-        "pixmo_caption": 28.593906218127813,
-        "pixmo_points_basic": 33.50284379025106,
+        "audited_alignment": 18.696413921716157,
+        "cosyn_point": 19.90814993873937,
+        "ocr_document": 4.103901697322726,
+        "pixmo_caption": 28.26835112122353,
+        "pixmo_points_basic": 33.4985158557829,
         "pixmo_points_high_frequency": 27.439346029539593,
-        "pixmo_transcript": 29.704384807148017,
+        "pixmo_transcript": 29.593976828677114,
         "scalar_count": 3.464101552963257,
     },
     "joint": {
@@ -65,23 +65,30 @@ ALIGNMENT_MEAN_LOSS_WEIGHTS: dict[str, dict[str, float]] = {
         "pixmo_transcript": 29.65188992714684,
     },
 }
-"""Loss-weight calibration at 8,192 tokens for each phase."""
+"""Loss-weight calibration at 8,192 tokens for each phase.
+
+Bridge and perception were remeasured on 2026-11-02 with ``tokenizer.json``'s split
+(:attr:`~olmo_core.data.multimodal.alignment.MultimodalMixtureConfig.tokenizer_json_split`);
+the earlier GPT2Tokenizer split gave means up to 1.1% higher. The joint entries are unchanged:
+today's builder no longer reproduces them even with the earlier split (it builds perception's
+sources), so they predate the current code."""
 
 ALIGNMENT_ONE_ANNOTATION_MEAN_LOSS_WEIGHTS: dict[str, dict[str, float]] = {
     "perception": {
-        "cosyn_point": 9.25648039940279,
-        "pixmo_points_basic": 9.418736778199673,
+        "cosyn_point": 9.248663923586719,
+        "pixmo_points_basic": 9.417051777942106,
         "pixmo_points_high_frequency": 18.28113580151694,
     },
     "joint": {
-        "cosyn_point": 9.25648039940279,
-        "pixmo_points_basic": 9.418736778199673,
+        "cosyn_point": 9.248663923586719,
+        "pixmo_points_basic": 9.417051777942106,
         "pixmo_points_high_frequency": 18.28113580151694,
     },
 }
 """Calibration at 8,192 tokens of the multi-annotation sources when each example keeps one
 sampled annotation (``annotation_sampling="one"``, used for language models with document
-boundaries). The other sources keep :data:`ALIGNMENT_MEAN_LOSS_WEIGHTS`."""
+boundaries). The other sources keep :data:`ALIGNMENT_MEAN_LOSS_WEIGHTS`. Remeasured 2026-11-02 with
+``tokenizer.json``'s split (at most 0.1% lower than with the earlier split)."""
 
 ALIGNMENT_ARTIFACT_MANIFESTS: dict[str, str] = {
     "pixmo-cap-content-disjoint-v1/build-state.json": (
@@ -502,33 +509,33 @@ STAGE1_V3_LOSS_TARGETS: dict[str, float] = {
 39.2 / 12.8 / 38.9 / 9.1 / 0.08)."""
 
 STAGE1_V3_MEAN_LOSS_WEIGHTS: dict[str, float] = {
-    "pixmo_caption": 208.78125,
-    "pixmo_transcript": 225.8046875,
+    "pixmo_caption": 203.859375,
+    "pixmo_transcript": 224.28125,
     "pixmo_points_v2": 28.5625,
     "pixmo_count_v2": 34.2265625,
-    "cosyn_point_v2": 21.9375,
-    "olmocr_documents": 766.2734375,
-    "olmocr_books": 506.1484375,
-    "olmocr_loc_transcripts": 345.171875,
-    "olmocr_national_archives": 288.4453125,
-    "text_rich_chart": 204.3828125,
-    "text_rich_diagram": 223.1015625,
-    "text_rich_doc": 276.5703125,
-    "text_rich_graphic": 158.296875,
-    "text_rich_table": 262.3515625,
-    "textocr": 50.953125,
-    "nvidia_synth_en": 183.015625,
-    "synth_receipts_en": 171.2421875,
-    "cosyn_chart_exp": 47.109375,
-    "cosyn_chemical_exp": 45.6015625,
-    "cosyn_diagram_exp": 39.6953125,
-    "cosyn_document": 5.515625,
-    "cosyn_math_exp": 405.0703125,
-    "cosyn_music_exp": 37.3203125,
-    "cosyn_table_exp": 50.9375,
+    "cosyn_point_v2": 21.8984375,
+    "olmocr_documents": 725.8515625,
+    "olmocr_books": 485.2734375,
+    "olmocr_loc_transcripts": 330.25,
+    "olmocr_national_archives": 274.046875,
+    "text_rich_chart": 200.421875,
+    "text_rich_diagram": 218.8359375,
+    "text_rich_doc": 271.1796875,
+    "text_rich_graphic": 155.0,
+    "text_rich_table": 257.9296875,
+    "textocr": 50.234375,
+    "nvidia_synth_en": 180.4453125,
+    "synth_receipts_en": 170.046875,
+    "cosyn_chart_exp": 46.7734375,
+    "cosyn_chemical_exp": 45.390625,
+    "cosyn_diagram_exp": 39.4921875,
+    "cosyn_document": 5.4765625,
+    "cosyn_math_exp": 380.4453125,
+    "cosyn_music_exp": 37.234375,
+    "cosyn_table_exp": 50.8515625,
     "dv_qa": 2.3125,
     "figure_qa": 3.0,
-    "plot_qa": 6.0,
+    "plot_qa": 5.8046875,
     "pixmo_clocks": 10.7421875,
 }
 """Calibration of the stage-1 v3 sources as the alignment recipe builds them for a document-mode
