@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Fixed
+
+- Preserve the requested index dtype when expanding shuffled chunks, preventing `SamplingInstanceSource` from duplicating and dropping training samples when `sequence_length` is shorter than `max_sequence_length`.
+
 ### Added
 
 - Added Qwen3-0.6B and Qwen3-1.7B variants of the Molmo2 stage-1 recipe (`MultimodalLMConfig.molmo2_0_6B()` / `molmo2_1_7B()`, `--model_size=0.6b|1.7b`).
