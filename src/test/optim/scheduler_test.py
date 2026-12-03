@@ -3,6 +3,7 @@ import warnings
 from typing import List, Tuple, Type
 
 import pytest
+import torch
 
 import olmo_core.optim.scheduler as scheduler_module
 from olmo_core.exceptions import OLMoConfigurationError
@@ -137,6 +138,28 @@ def test_power_lr():
         lr_at_tail_start * 0.5
     )
     assert scheduler.get_lr(initial_lr, t_max, t_max) == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(
+    "decay,decay_fraction,t_max", [(0, None, 10), (None, 0.0, 10), (None, 0.1, 4)]
+)
+@pytest.mark.parametrize("tensor_lr", [False, True])
+def test_power_lr_without_linear_decay_tail(decay, decay_fraction, t_max, tensor_lr):
+    warmup = 1
+    b = -0.5
+    initial_lr = 1e-3
+    scheduler = PowerLR(
+        warmup=warmup,
+        decay=decay,
+        decay_fraction=decay_fraction,
+        b=b,
+    )
+    lr = torch.tensor(initial_lr) if tensor_lr else initial_lr
+
+    # A disabled (including rounded-to-zero) tail leaves the power law active.
+    for current in range(warmup, t_max + 1):
+        expected = initial_lr * (current / warmup) ** b
+        assert float(scheduler.get_lr(lr, current, t_max)) == pytest.approx(expected)
 
 
 def test_power_lr_errors():
