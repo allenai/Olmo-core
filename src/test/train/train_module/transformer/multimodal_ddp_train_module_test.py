@@ -612,7 +612,7 @@ def _build_multimodal_ddp_train_module_for_checkpoint(
     config = MultimodalOLMoDDPTrainModuleConfig(
         rank_microbatch_size=8,
         max_sequence_length=8,
-        optim=OLMoDDPOptimizerConfig(lr=1e-3),
+        optim=MultimodalOLMoDDPOptimizerConfig(lr=1e-3),
         freeze_params=freeze_params or None,
         dp_config=TransformerDataParallelConfig(name=DataParallelType.ddp),
         ep_config=TransformerExpertParallelConfig(degree=2),
