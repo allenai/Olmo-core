@@ -11,12 +11,12 @@ from types import SimpleNamespace
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dist_cp
-from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.checkpoint.metadata import (
     Metadata,
     TensorProperties,
     TensorStorageMetadata,
 )
+from torch.distributed.device_mesh import init_device_mesh
 
 from olmo_core.optim.multimodal_optimizer import MultimodalOLMoDDPOptimizer
 from olmo_core.testing import run_distributed_test
