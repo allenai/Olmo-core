@@ -238,3 +238,22 @@ def test_calibration_is_bounded_reproducible_and_does_not_mutate(monkeypatch):
     assert first == second
     assert datasets["large"].calls[8:] == first_indices
     assert config.mean_loss_weight == {"old_source": 2.0}
+
+
+def test_estimate_mean_loss_weights_excludes_ignored_labels(monkeypatch):
+    class FilteredTextDataset:
+        def __len__(self):
+            return 4
+
+        def get(self, index, epoch):
+            del epoch
+            # Row 0 is repetition-filtered: denominator loss_masks stay 1.0, labels are all -100.
+            labels = [-100, -100, -100, -100] if index == 0 else [1, 2, -100, 3]
+            return {"loss_masks": [1.0, 1.0, 1.0, 1.0], "labels": labels}
+
+    config = MultimodalMixtureConfig(tokenizer=TokenizerConfig.dolma2())
+    monkeypatch.setattr(config, "build_tokenizer", lambda: (object(), Molmo2TokenIds()))
+    monkeypatch.setattr(config, "build_sources", lambda *args: {"text": FilteredTextDataset()})
+    means = config.estimate_mean_loss_weights(4, seed=0)
+    # Active weights are [0, 3, 3, 3] -> mean = 2.25 (not gross 4.0).
+    assert means == {"text": pytest.approx(2.25)}

@@ -169,9 +169,10 @@ def test_document_masking_matches_the_text_stages_segments(tmp_path, chunked):
     # and a document straddling that edge.
     tokens = np.array([5, 6, EOS, 7, 8, 9, PAD, PAD, PAD, 10, 11, EOS, 12, 13, PAD, PAD])
     mask = tokens != PAD
-    mt, lc = [{"input_ids": tokens, "label_mask": mask}], [
-        {"input_ids": tokens, "label_mask": mask}
-    ]
+    mt, lc = (
+        [{"input_ids": tokens, "label_mask": mask}],
+        [{"input_ids": tokens, "label_mask": mask}],
+    )
     replay = ComposableTextReplayConfig(
         source=_InterleavedSourceConfig(first=mt, second=lc),
         work_dir=str(tmp_path),
@@ -250,3 +251,83 @@ def test_document_masking_needs_eos(tmp_path):
         ComposableTextReplayConfig(
             source=_ListSourceConfig(instances=[]), work_dir=str(tmp_path), document_masking=True
         ).build()
+
+
+def test_replay_pad_tokens_masked_from_router_through_packing_and_collation(tmp_path):
+    from olmo_core.data.multimodal.collator import MultimodalCollator
+    from olmo_core.data.multimodal.packing import pack_examples
+
+    tokens_with_pad = np.array([5, 6, 7, EOS, PAD, PAD, PAD, PAD], dtype=np.int64)
+    tokens_no_pad = np.array([10, 11, 12, 13, 14, 15, 16, EOS], dtype=np.int64)
+    replay = _replay(
+        tmp_path,
+        {"input_ids": tokens_with_pad},
+        {"input_ids": tokens_no_pad},
+        pad_token_id=PAD,
+        eos_token_id=EOS,
+    )
+
+    ex_pad = replay.get(0)
+    ex_clean = replay.get(1)
+    assert "router_token_mask" in ex_pad
+    np.testing.assert_array_equal(
+        ex_pad["router_token_mask"], np.array([True, True, True, True, False, False, False, False])
+    )
+    assert "router_token_mask" not in ex_clean
+
+    packed = pack_examples([ex_clean, ex_pad])
+    assert "router_token_mask" in packed
+    np.testing.assert_array_equal(
+        packed["router_token_mask"],
+        np.array([True] * 8 + [True, True, True, True, False, False, False, False]),
+    )
+
+    collator = MultimodalCollator(pad_token_id=PAD, pad_sequence_length=20, batch_metadata=True)
+    batch = collator([packed, ex_clean])
+    assert batch["router_token_mask"][0].tolist() == [True] * 12 + [False] * 8
+    assert batch["router_token_mask"][1].tolist() == [True] * 8 + [False] * 12
+
+
+def test_document_masking_resets_position_ids_per_document(tmp_path):
+    tokens = np.array([5, 6, EOS, 7, 8, 9, EOS, 10], dtype=np.int64)
+    replay = _replay(
+        tmp_path, {"input_ids": tokens}, pad_token_id=PAD, eos_token_id=EOS, document_masking=True
+    )
+    ex = replay.get(0)
+    np.testing.assert_array_equal(ex["document_ids"], np.array([0, 0, 0, 1, 1, 1, 1, 2]))
+    np.testing.assert_array_equal(ex["position_ids"], np.array([0, 1, 2, 0, 1, 2, 3, 0]))
+
+
+def test_composable_replay_keeps_eos_targets_when_pad_equals_eos(tmp_path):
+    tokens = np.array([5, 6, EOS, 7, 8, EOS, 9, 10], dtype=np.int64)
+    replay = _replay(tmp_path, {"input_ids": tokens}, pad_token_id=EOS, eos_token_id=EOS)
+    ex = replay.get(0)
+    assert "router_token_mask" not in ex
+    np.testing.assert_array_equal(ex["input_ids"], tokens)
+    np.testing.assert_array_equal(ex["labels"], np.array([6, EOS, 7, 8, EOS, 9, 10, -100]))
+    np.testing.assert_array_equal(
+        ex["loss_masks"], np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0], dtype=np.float32)
+    )
+
+
+def test_composable_replay_rejects_nonpositive_segment_options(tmp_path):
+    for bad in (0, -1, False):
+        with pytest.raises(OLMoConfigurationError, match="max_document_segments"):
+            ComposableTextReplayConfig(
+                source=_ListSourceConfig(instances=[{"input_ids": np.arange(8)}]),
+                work_dir=str(tmp_path),
+                pad_token_id=PAD,
+                eos_token_id=EOS,
+                document_masking=True,
+                max_document_segments=bad,
+            ).build()
+        with pytest.raises(OLMoConfigurationError, match="chunk_length"):
+            ComposableTextReplayConfig(
+                source=_ListSourceConfig(instances=[{"input_ids": np.arange(8)}]),
+                work_dir=str(tmp_path),
+                pad_token_id=PAD,
+                eos_token_id=EOS,
+                document_masking=True,
+                chunked_source=0,
+                chunk_length=bad,
+            ).build()

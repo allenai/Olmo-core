@@ -29,10 +29,14 @@ import glob as _glob
 import logging
 import os
 import re
+import threading
+from contextlib import contextmanager
 from typing import (
     Any,
+    Callable,
     Collection,
     Dict,
+    Iterator,
     List,
     Literal,
     Optional,
@@ -44,7 +48,7 @@ from typing import (
 
 import numpy as np
 
-from olmo_core.nn.vision.molmo2_tokens import IM_PATCH_ID
+from olmo_core.nn.vision.molmo2_tokens import IM_PATCH_ID, Molmo2TokenIds
 
 from .message_weight import ATTEND_ALL_SUBSEGMENT_ID
 from .sequence_builder import example_rng
@@ -66,6 +70,7 @@ __all__ = [
     "truncate_example",
     "truncate_for_format",
     "get_example_with_skip",
+    "track_row_skips",
     "sft_example_rng",
     "validate_sft_message_format",
 ]
@@ -297,6 +302,8 @@ def decode_pil_image(obj: Any):
 
     if isinstance(obj, Image.Image):
         return obj
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return Image.open(io.BytesIO(obj))
     if isinstance(obj, dict):
         data = obj.get("bytes")
         if data:
@@ -404,6 +411,24 @@ def truncate_example(
     return out
 
 
+_THREAD_ROW_SKIPS = threading.local()
+
+
+def _get_thread_row_skip_count() -> int:
+    return int(getattr(_THREAD_ROW_SKIPS, "count", 0))
+
+
+def _record_thread_row_skip() -> None:
+    _THREAD_ROW_SKIPS.count = _get_thread_row_skip_count() + 1
+
+
+@contextmanager
+def track_row_skips() -> Iterator[Callable[[], int]]:
+    """Yield a callable returning the number of internal row skips on this thread inside the block."""
+    before = _get_thread_row_skip_count()
+    yield lambda: max(0, _get_thread_row_skip_count() - before)
+
+
 def get_example_with_skip(
     dataset,
     index: int,
@@ -418,8 +443,8 @@ def get_example_with_skip(
     subsequent rows are tried instead (wrapping at the end), which keeps the substitution
     deterministic and therefore identical across ranks and resumes.
 
-    The first few failures per dataset instance are logged (tracked on ``dataset._warned``)
-    so a systematically broken source stays visible without flooding the log.
+    Skipped rows are counted on the dataset (``_row_skip_count``, ``_row_skip_by_error``) and
+    recorded for :func:`track_row_skips`.
 
     :param dataset: Object exposing ``_build(i)`` and a mutable ``_warned`` counter.
     :param index: Requested row.
@@ -438,14 +463,33 @@ def get_example_with_skip(
             return dataset._build(i) if epoch is None else dataset._build(i, epoch)
         except Exception as exc:  # noqa: BLE001 - never crash training on one bad row
             last = exc
+            _record_thread_row_skip()
+            total_skips = int(getattr(dataset, "_row_skip_count", 0)) + 1
+            dataset._row_skip_count = total_skips
+            by_err = getattr(dataset, "_row_skip_by_error", None)
+            if not isinstance(by_err, dict):
+                by_err = {}
+                dataset._row_skip_by_error = by_err
+            err_name = type(exc).__name__
+            by_err[err_name] = by_err.get(err_name, 0) + 1
             if getattr(dataset, "_warned", 0) < 5:
                 dataset._warned = getattr(dataset, "_warned", 0) + 1
                 log.warning(
                     "%s: skipping row %d (%s: %s)",
                     type(dataset).__name__,
                     i,
-                    type(exc).__name__,
+                    err_name,
                     exc,
+                )
+            elif total_skips in (50, 500, 5000) or (
+                total_skips >= 10000 and total_skips % 10000 == 0
+            ):
+                log.warning(
+                    "%s: %d internal row substitutions so far (latest row=%d, errors=%s)",
+                    type(dataset).__name__,
+                    total_skips,
+                    i,
+                    by_err,
                 )
     raise RuntimeError(
         f"{type(dataset).__name__}: {MAX_ROW_SKIP} consecutive rows from {index} were unusable"

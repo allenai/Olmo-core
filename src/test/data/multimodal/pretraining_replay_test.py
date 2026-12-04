@@ -252,3 +252,73 @@ def test_resume_fingerprint_covers_filter_and_sequence(tmp_path):
     assert filtered.fingerprint != initial.fingerprint
     other_cache = PretrainingReplayConfig(dataset=config, work_dir=str(tmp_path / "cache")).build()
     assert filtered.fingerprint == other_cache.fingerprint
+
+
+def test_document_masking_and_pad_as_eos(tmp_path):
+    eos_id, pad_id = 126, 127
+    path = tmp_path / "doc_tokens.npy"
+    tokens = np.array([10, 11, eos_id, 20, 21, eos_id, pad_id, pad_id], dtype=np.uint16)
+    tokens.tofile(path)
+
+    base = _config(path)
+    base.sequence_length = 8
+    ds = PretrainingReplayConfig(dataset=base, document_masking=True, pad_as_eos=True).build()
+    ex = ds.get(0)
+
+    assert (ex["input_ids"] == pad_id).sum() == 0
+    np.testing.assert_array_equal(ex["input_ids"], [10, 11, eos_id, 20, 21, eos_id, eos_id, eos_id])
+    np.testing.assert_array_equal(
+        ex["router_token_mask"], [True, True, True, True, True, True, False, False]
+    )
+    np.testing.assert_array_equal(ex["loss_masks"], [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    np.testing.assert_array_equal(ex["labels"], [11, eos_id, 20, 21, eos_id, -100, -100, -100])
+    np.testing.assert_array_equal(ex["document_ids"], [0, 0, 0, 1, 1, 1, 2, 2])
+    np.testing.assert_array_equal(ex["position_ids"], [0, 1, 2, 0, 1, 2, 0, 1])
+
+    plain = PretrainingReplayConfig(dataset=base).build()
+    assert ds.fingerprint != plain.fingerprint
+
+
+def test_pad_as_eos_is_noop_when_pad_equals_eos(tmp_path):
+    eos_id = 126
+    path = tmp_path / "equal_pad_eos.npy"
+    tokens = np.array([10, 11, eos_id, 20, 21, eos_id, 30, 31], dtype=np.uint16)
+    tokens.tofile(path)
+
+    base = _config(path)
+    base.sequence_length = 8
+    base.tokenizer = TokenizerConfig(vocab_size=128, eos_token_id=eos_id, pad_token_id=eos_id)
+    ds = PretrainingReplayConfig(dataset=base, document_masking=True, pad_as_eos=True).build()
+    ex = ds.get(0)
+
+    assert "router_token_mask" not in ex
+    np.testing.assert_array_equal(ex["input_ids"], tokens.astype(np.int64))
+    np.testing.assert_array_equal(ex["labels"], [11, eos_id, 20, 21, eos_id, 30, 31, -100])
+    np.testing.assert_array_equal(ex["loss_masks"], [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0])
+
+
+def test_segment_options_reject_nonpositive_and_allow_none(tmp_path):
+    from olmo_core.data.multimodal.pretraining_replay import cap_segments
+
+    for bad in (0, -1, False):
+        with pytest.raises(ValueError, match="max_segments"):
+            cap_segments(np.array([2, 3, 4], dtype=np.int64), bad)
+
+    path = tmp_path / "seg_opts.npy"
+    np.arange(16, dtype=np.uint16).tofile(path)
+    base = _config(path)
+    base.sequence_length = 8
+
+    for bad in (0, -2, False):
+        with pytest.raises(OLMoConfigurationError, match="max_document_segments"):
+            PretrainingReplayConfig(
+                dataset=base, document_masking=True, max_document_segments=bad
+            ).build()
+        with pytest.raises(OLMoConfigurationError, match="chunk_length"):
+            PretrainingReplayConfig(dataset=base, document_masking=True, chunk_length=bad).build()
+
+    # None disables both the segment cap and chunking.
+    ds = PretrainingReplayConfig(
+        dataset=base, document_masking=True, chunk_length=None, max_document_segments=None
+    ).build()
+    assert ds.chunk_length is None and ds.max_document_segments is None

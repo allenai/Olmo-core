@@ -24,23 +24,28 @@ from olmo_core.data.multimodal.mixture_data_loader import (
     MixtureDataLoader,
     MixtureDataLoaderConfig,
 )
+from olmo_core.data.multimodal.sft_common import get_example_with_skip
 from olmo_core.exceptions import OLMoConfigurationError
 
 THREAD_NAME = "mixture-batch-prefetch"
 
 
 class _Dataset:
-    def __init__(self, tag, *, fail_at=None):
+    def __init__(self, tag, *, fail_at=None, skip_every=None):
         self.tag = tag
         self.fail_at = fail_at
+        self.skip_every = skip_every
+        self._warned = 0
         self.content_fingerprint = f"batch-prefetch-{tag}"
 
     def __len__(self):
         return 29
 
-    def get(self, index, epoch):
+    def _build(self, index, epoch=0):
         if self.fail_at is not None and index == self.fail_at:
             raise ValueError(f"synthetic failure at {self.tag}[{index}]")
+        if self.skip_every is not None and index % self.skip_every == 0:
+            raise ValueError(f"synthetic skip at {self.tag}[{index}]")
         size = 5 + index % 7
         crops = index % 3
         tag = self.tag + index + 1000 * epoch
@@ -56,6 +61,11 @@ class _Dataset:
             "pooled_patches_idx": np.arange(crops * 2, dtype=np.int64).reshape(crops, 2),
         }
 
+    def get(self, index, epoch):
+        if self.skip_every is not None:
+            return get_example_with_skip(self, index, len(self), epoch)
+        return self._build(index, epoch)
+
     def __getitem__(self, index):
         return self.get(index, 0)
 
@@ -69,6 +79,7 @@ def _loader(
     continuous=True,
     rank=0,
     fail_at=None,
+    skip_every=None,
     max_errors=0,
     process=False,
     compact=False,
@@ -84,7 +95,7 @@ def _loader(
             compact_images=True,
         )
     return MixtureDataLoader(
-        [_Dataset(100, fail_at=fail_at), _Dataset(200)],
+        [_Dataset(100, fail_at=fail_at, skip_every=skip_every), _Dataset(200)],
         [0.4, 0.6],
         collator,
         work_dir=path,
@@ -273,24 +284,35 @@ def test_checkpoint_after_consumed_batches_resumes_the_thread_free_stream(
     assert _no_prefetch_threads()
 
 
+@pytest.mark.parametrize("grouped", [False, True])
 @pytest.mark.parametrize("process", [False, True])
-def test_live_state_describes_consumed_batches_only(tmp_path, process):
-    """While the iterator is live and the queue is full, ``state_dict`` is the synchronous
-    loader's state after exactly the consumed batches, and closing the iterator keeps it."""
+def test_live_state_describes_consumed_batches_only(tmp_path, grouped, process):
+    """While the iterator is live and the queue is full, ``state_dict`` and row-substitution
+    counters match the synchronous loader after exactly the consumed batches, survive closing,
+    and accumulate across checkpoint resume."""
     sync_states = []
-    sync = _loader(tmp_path)
+    sync_totals = []
+    sync_counts = []
+    sync = _loader(tmp_path, grouped=grouped, skip_every=3)
     sync.reshuffle(epoch=1)
     sync_iterator = iter(sync)
     sync_states.append(copy.deepcopy(sync.state_dict()))
-    for _ in range(4):
+    sync_totals.append(sync.total_row_substitutions)
+    sync_counts.append(dict(sync.row_substitution_counts))
+    for _ in range(6):
         next(sync_iterator)
         sync_states.append(copy.deepcopy(sync.state_dict()))
+        sync_totals.append(sync.total_row_substitutions)
+        sync_counts.append(dict(sync.row_substitution_counts))
     sync_iterator.close()
+    assert sync_totals[4] > 0 and sync_totals[6] > sync_totals[4]
 
-    loader = _loader(tmp_path, depth=3, process=process)
+    loader = _loader(tmp_path, depth=3, grouped=grouped, process=process, skip_every=3)
     loader.reshuffle(epoch=1)
     iterator = iter(loader)
     _assert_equal(loader.state_dict(), sync_states[0])
+    assert loader.total_row_substitutions == sync_totals[0]
+    assert loader.row_substitution_counts == sync_counts[0]
     for k in range(1, 5):
         next(iterator)
         # Let the producer fill its queue so its own state is well ahead of the consumer's (a
@@ -304,10 +326,26 @@ def test_live_state_describes_consumed_batches_only(tmp_path, process):
             assert loader.batch_prefetch_stats.batches_produced >= k + 3
         _assert_equal(loader.state_dict(), sync_states[k])
         assert loader.state_dict()["batches_processed"] == k
+        assert loader.total_row_substitutions == sync_totals[k]
+        assert loader.row_substitution_counts == sync_counts[k]
     iterator.close()
     assert _no_prefetch_threads()
     _assert_equal(loader.state_dict(), sync_states[4])
-    _assert_equal(sync.state_dict(), sync_states[4])
+    assert loader.total_row_substitutions == sync_totals[4]
+    assert loader.row_substitution_counts == sync_counts[4]
+
+    # Resume from the saved state and verify row-substitution counters continue accumulating.
+    resumed = _loader(tmp_path, depth=3, grouped=grouped, process=process, skip_every=3)
+    resumed.load_state_dict(loader.state_dict())
+    resumed.reshuffle(epoch=1)
+    resumed_it = iter(resumed)
+    for k in (5, 6):
+        next(resumed_it)
+        assert resumed.total_row_substitutions == sync_totals[k]
+        assert resumed.row_substitution_counts == sync_counts[k]
+    resumed_it.close()
+    assert resumed.total_row_substitutions == sync_totals[6]
+    assert resumed.row_substitution_counts == sync_counts[6]
 
 
 @pytest.mark.parametrize("process", [False, True])
