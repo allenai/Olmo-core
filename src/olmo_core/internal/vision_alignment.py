@@ -100,8 +100,6 @@ from .vision_alignment_data import (
 
 log = logging.getLogger(__name__)
 
-_set_annotation_sampling = set_annotation_sampling
-
 _DOLMA2_REVISION = "5292e5d6c0f40b67cc765fe41bec991cf4345b5c"
 
 MULTIMODAL_OVERRIDES: dict[str, str] = {

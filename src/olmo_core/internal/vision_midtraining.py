@@ -1,6 +1,7 @@
 """Mixed text-and-vision midtraining through the shared internal experiment runner."""
 
 import json
+from collections.abc import Collection
 from dataclasses import dataclass, field, fields
 from math import isfinite
 from pathlib import Path
@@ -26,8 +27,13 @@ from olmo_core.nn.ddp.block import OLMoDDPTransformerBlockConfig
 from olmo_core.nn.moe import EmoRouterConfig
 from olmo_core.nn.moe.v2.ep_config import ExpertParallelPath, ExpertParallelSchedule
 from olmo_core.nn.transformer import OLMoDDPModelConfig
-from olmo_core.nn.vision import Molmo2TokenIds, MultimodalLMConfig
+from olmo_core.nn.vision import (
+    Molmo2TokenIds,
+    MultimodalLMConfig,
+    VisionConnectorConfig,
+)
 from olmo_core.optim import (
+    ConstantScheduler,
     CosWithWarmup,
     OptimGroupOverride,
     PerGroupScheduler,
@@ -56,7 +62,7 @@ from olmo_core.train.train_module.transformer.multimodal_train_module import (
 )
 
 from .experiment import CliContext, ExperimentConfig
-from .vision_alignment import _STAGE1_V3_POST_SETUP
+from .vision_alignment import _STAGE1_V3_POST_SETUP, CONNECTOR_WEIGHT_DECAY
 from .vision_alignment import _build_launch as _build_alignment_launch
 from .vision_alignment import (
     _check_text_lm_matches_checkpoint,
@@ -64,10 +70,11 @@ from .vision_alignment import (
     _image_token_rows,
     _load_text_config,
     _restore_pretraining_router_lb,
-    _set_annotation_sampling,
     _uses_document_mode,
     adapt_text_group_overrides,
+    connector_group_overrides,
     parse_cli_args,
+    reconcile_connector_group_overrides,
     resolve_hf_datasets_cache_dir,
     run,
     set_hf_datasets_cache,
@@ -76,7 +83,12 @@ from .vision_alignment import (
 )
 from .vision_alignment_data import (
     DEFAULT_ALIGNMENT_ARTIFACT_ROOT,
+    SA1B_POINTS_SOURCE_NAME,
+    STAGE1_EXTRA_SOURCES,
+    STAGE1_PDFA_SOURCES,
+    STAGE1_V3_DOCUMENTS_FILTERED_POINTING_MEAN_LOSS_WEIGHTS,
     STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS,
+    STAGE1_V3_FILTERED_POINTING_MEAN_LOSS_WEIGHTS,
     STAGE1_V3_LOSS_TARGETS,
     STAGE1_V3_MEAN_LOSS_WEIGHTS,
     STAGE1_V4_LOSS_TARGETS,
@@ -85,10 +97,19 @@ from .vision_alignment_data import (
     STAGE1_V7_GUI_SYN_MEAN_LOSS_WEIGHT,
     STAGE1_V7_LOSS_TARGETS,
     STAGE1_V7_NEMOTRON_MEAN_LOSS_WEIGHTS,
-    STAGE1_V7_TEXT_LOSS_SHARE,
+    apply_high_res_share,
+    apply_nemotron_caption_overrides,
+    build_stage1_extra_sources,
     build_stage1_gui_syn_source,
     build_stage1_nemotron_sources,
+    build_stage1_pdfa_sources,
+    build_stage1_sa1b_points_source,
+    build_stage1_shard_source,
     build_stage1_v3_sources,
+    parse_shard_kinds,
+    scale_visual_loss_shares,
+    set_annotation_sampling,
+    with_added_loss_shares,
 )
 from .vision_midtraining_data import (
     DEFAULT_MIDTRAINING_ARTIFACT_ROOT,
@@ -103,11 +124,11 @@ from .vision_midtraining_data import (
 _DOLMA2_REVISION = "5292e5d6c0f40b67cc765fe41bec991cf4345b5c"
 _SOURCE_MIX_PATH = "src/olmo_core/data/source_mixtures/OLMo3-32B-midtraining-modelnamefilter.yaml"
 _LEGACY_MAX_TOKENS = 50_000_000_000
-_CONNECTOR_LR_SCALE = 2.0
+_LEGACY_CONNECTOR_LR_SCALE = 2.0
+_V8_CONNECTOR_LR_SCALE = 1.0
 _VISION_LR_DIVISOR = 10
-"""Connector and vision learning rates relative to the LM's (Rustin's 2e-5 and 1e-6 at 1e-5), with
-no weight decay on either. On OLMo 3.5 this beat half the LM's LR with the text config's weight decay
-on every stage-1 task but olmOCR-Bench (10B microanneals from the 14T alignment endpoint, 2026-10-07)."""
+"""Connector (2.0x LM LR / 0 WD on midtraining and stage1_v3–v6; 1.0x LM LR / 0.01 projection WD
+on stage1_v7) and vision (1/10 LM LR, zero weight decay) optimizer scales for mixed midtraining."""
 _NUM_NODES = 2
 """Mixed midtraining runs on two eight-GPU nodes, as Rustin ran it, unless the caller passes a node
 count (the merged mid-training + long-context stage runs on the text stage's eight)."""
@@ -154,10 +175,8 @@ class MixedMidtrainingRecipeConfig(Config):
     legacy s002 recipe applies (OLMo 3 32B midtraining mix, LM learning rate 1e-5, EP8).
     """
     text_loss_share: float | None = None
-    """Target text fraction of expected supervised-token loss mass; one is text-only. Unset, it is
-    the visual data's default: 0.9, or
-    :data:`~olmo_core.internal.vision_alignment_data.STAGE1_V7_TEXT_LOSS_SHARE` for ``stage1_v7``
-    (which gives the text the step's positions v7's vision does not use)."""
+    """Target text fraction of expected supervised-token loss mass (default ``0.9``; ``1.0`` is
+    text-only)."""
     visual_example_weights: dict[str, float] = field(
         default_factory=lambda: dict(DEFAULT_VISUAL_EXAMPLE_WEIGHTS)
     )
@@ -256,10 +275,10 @@ class MixedMidtrainingRecipeConfig(Config):
     compile_loss: bool = True
     """Run the chunked weighted loss's per-chunk math as static-shape ``torch.compile`` graphs
     (see :attr:`~olmo_core.nn.vision.MultimodalLMConfig.compile_loss`) instead of eagerly."""
-    skip_nonfinite_grad_steps: bool = False
+    skip_nonfinite_grad_steps: bool = True
     """Skip, instead of aborting on, an optimizer step whose total gradient norm is non-finite (see
     :attr:`~olmo_core.optim.multimodal_optimizer.MultimodalOLMoDDPOptimizerConfig.skip_nonfinite_grad_steps`)."""
-    balance_vit_crops: bool = False
+    balance_vit_crops: bool = True
     """Share each micro-batch's image crops evenly among all ranks for the vision encoder (see
     :attr:`~olmo_core.train.train_module.transformer.multimodal_train_module.MultimodalOLMoDDPTrainModuleConfig.balance_vit_crops`)."""
     text_document_masking: bool = False
@@ -280,6 +299,73 @@ class MixedMidtrainingRecipeConfig(Config):
     (calibrated means :data:`~olmo_core.internal.vision_alignment_data.STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS`,
     65,536 tokens only); images with more annotations weigh more, as in the released Molmo2 v3
     recipe, which trains every annotation of each drawn image."""
+    annotation_layout: str = "documents"
+    """Layout for multi-annotation sources (``stage1_v5``–``stage1_v7``, or
+    :attr:`annotation_documents`): ``"documents"`` emits one document per annotation, ``"sequence"``
+    groups up to :attr:`annotation_max_turns_per_doc` annotations behind one image copy, and
+    ``"branched"`` shares one image prefix across isolated sibling branches."""
+    annotation_max_turns_per_doc: int | None = 4
+    """Maximum annotations per document when :attr:`annotation_layout` is ``"sequence"``."""
+    visual_loss_share_scale: dict[str, float] = field(default_factory=dict)
+    """Per-source visual loss multipliers (``stage1_v3``–``stage1_v7``), renormalized after scaling;
+    zero removes the source."""
+    nemotron_keep_rows: dict[str, str] = field(default_factory=dict)
+    """Per Nemotron source (``stage1_v7``), a keep-rows filter file
+    (:attr:`~olmo_core.data.multimodal.nemotron_image.NemotronImageDatasetConfig.keep_rows_path`).
+    Supply updated means via ``dataset.mean_loss_weight.<name>``."""
+    nemotron_caption_overrides: dict[str, str] = field(default_factory=dict)
+    """Per Nemotron caption source (``stage1_v7``), an Arrow recaption overrides file
+    (:attr:`~olmo_core.data.multimodal.nemotron_image.NemotronImageDatasetConfig.caption_overrides`).
+    Supply updated means via ``dataset.mean_loss_weight.<name>``."""
+    pdfa_loss_shares: dict[str, float] = field(default_factory=dict)
+    """Visual loss shares for PDFA sources
+    (:data:`~olmo_core.internal.vision_alignment_data.STAGE1_PDFA_SOURCES`) on
+    ``stage1_v3``–``stage1_v7``. Requires :attr:`pdfa_mean_loss_weights`."""
+    pdfa_mean_loss_weights: dict[str, float] = field(default_factory=dict)
+    """Calibrated mean loss weight per example for every source in :attr:`pdfa_loss_shares`."""
+    sa1b_points_loss_share: float = 0.0
+    """Visual loss share for SA-1B concept points on ``stage1_v3``–``stage1_v7``. Requires
+    :attr:`sa1b_points_mean_loss_weight` when positive."""
+    sa1b_points_mean_loss_weight: float = 0.0
+    """Calibrated mean loss weight per example for SA-1B concept points."""
+    high_res_share: dict[str, float] = field(default_factory=dict)
+    """Per visual source (``stage1_v3``–``stage1_v7``), probability of cropping at
+    :attr:`high_res_max_crops` instead of the source's ``max_crops`` (``p_high_res``)."""
+    high_res_max_crops: int = 24
+    """Crop budget used when high-resolution sampling triggers (:attr:`high_res_share`)."""
+    shard_sources: dict[str, str] = field(default_factory=dict)
+    """Image-text shard datasets (:mod:`olmo_core.data.multimodal.image_text_shards`) to add to
+    ``stage1_v3``–``stage1_v7``, mapping mixture name to dataset directory. Requires
+    :attr:`shard_loss_shares` and :attr:`shard_mean_loss_weights`."""
+    shard_loss_shares: dict[str, float] = field(default_factory=dict)
+    """Visual loss share for each source in :attr:`shard_sources`."""
+    shard_mean_loss_weights: dict[str, float] = field(default_factory=dict)
+    """Calibrated mean loss weight per example for each source in :attr:`shard_sources`."""
+    shard_keep_columns: dict[str, str] = field(default_factory=dict)
+    """Optional boolean filter column in the index for each source in :attr:`shard_sources`."""
+    shard_kinds: dict[str, str] = field(default_factory=dict)
+    """Optional comma-separated row kinds (``equation``, ``table``, ``page``) per shard source."""
+    shard_max_crops: dict[str, int] = field(default_factory=dict)
+    """Optional per-image crop budget per shard source (default 8)."""
+    shard_styles: dict[str, str] = field(default_factory=dict)
+    """Optional explicit style tag override per shard source."""
+    extra_loss_shares: dict[str, float] = field(default_factory=dict)
+    """Visual loss shares for extended stage-1 sources
+    (:data:`~olmo_core.internal.vision_alignment_data.STAGE1_EXTRA_SOURCES`) on
+    ``stage1_v3``–``stage1_v7``. Requires :attr:`extra_mean_loss_weights`."""
+    extra_mean_loss_weights: dict[str, float] = field(default_factory=dict)
+    """Calibrated mean loss weight per example for each source in :attr:`extra_loss_shares`."""
+    filter_pointing_audit: bool | None = None
+    """Filter audit-failed pointing annotations and halve PixMo-Points v2 negatives on
+    ``stage1_v3``–``stage1_v7``. ``None`` defaults to ``True`` for ``stage1_v7`` and ``False``
+    for ``stage1_v3``–``stage1_v6``."""
+    connector_lr_scale: float | None = None
+    """Connector learning-rate multiplier relative to the LM LR. ``None`` defaults to ``1.0``
+    for ``stage1_v7`` and ``2.0`` for ``midtraining`` and ``stage1_v3``–``stage1_v6``."""
+    connector_weight_decay: float | None = None
+    """Weight decay on connector projection and pooling weights (biases and pre-norm gains stay
+    at ``0.0``). ``None`` defaults to :data:`CONNECTOR_WEIGHT_DECAY` (``0.01``) for ``stage1_v7``
+    and ``0.0`` for ``midtraining`` and ``stage1_v3``–``stage1_v6``."""
 
 
 @dataclass
@@ -306,6 +392,113 @@ def _read_checkpoint_config(checkpoint: str) -> dict[str, Any]:
     return config
 
 
+_SHARD_OPTIONS = (
+    "shard_sources",
+    "shard_loss_shares",
+    "shard_mean_loss_weights",
+    "shard_keep_columns",
+    "shard_kinds",
+    "shard_max_crops",
+    "shard_styles",
+)
+
+
+def _has_shard_options(recipe: "MixedMidtrainingRecipeConfig") -> bool:
+    return any(getattr(recipe, option) for option in _SHARD_OPTIONS)
+
+
+def _collect_added_visual_sources(
+    existing_names: set[str],
+    combined_shares: dict[str, float],
+    combined_means: dict[str, float],
+    added_shares: dict[str, float],
+    added_means: dict[str, float],
+    *,
+    shares_field: str,
+    means_field: str,
+    allowed_sources: Collection[str] | None = None,
+    label: str = "Added",
+) -> None:
+    unknown_means = sorted(set(added_means) - set(added_shares))
+    if unknown_means:
+        raise OLMoConfigurationError(
+            f"recipe.{means_field} names {unknown_means}, which recipe.{shares_field} does not have"
+        )
+    missing = sorted(set(added_shares) - set(added_means))
+    if missing:
+        raise OLMoConfigurationError(f"recipe.{means_field} is missing {missing}")
+    for name, mean in added_means.items():
+        if not isfinite(mean) or mean <= 0:
+            raise OLMoConfigurationError(
+                f"recipe.{means_field}.{name} must be positive, got {mean}"
+            )
+    for name, share in added_shares.items():
+        if not isfinite(share):
+            raise OLMoConfigurationError(
+                f"recipe.{shares_field}.{name} must be finite, got {share}"
+            )
+    if allowed_sources is not None:
+        unknown = sorted(set(added_shares) - set(allowed_sources))
+        if unknown:
+            raise OLMoConfigurationError(
+                f"Unknown {label} sources {unknown}; known: {list(allowed_sources)}"
+            )
+    present = sorted(set(added_shares) & existing_names)
+    if present:
+        raise OLMoConfigurationError(f"Sources {present} are already in the recipe")
+    if any(share <= 0 for share in added_shares.values()) or sum(added_shares.values()) >= 1:
+        raise OLMoConfigurationError(
+            f"{label} loss shares must be positive and sum to less than one"
+        )
+    existing_names.update(added_shares)
+    combined_shares.update(added_shares)
+    combined_means.update({name: float(added_means[name]) for name in added_shares})
+
+
+def _validate_shard_sources(recipe: "MixedMidtrainingRecipeConfig", existing: set[str]) -> None:
+    """Validate ``recipe.shard_*`` options against each other and existing sources."""
+    names = set(recipe.shard_sources)
+    for option in _SHARD_OPTIONS[1:]:
+        unknown = sorted(set(getattr(recipe, option)) - names)
+        if unknown:
+            raise OLMoConfigurationError(
+                f"recipe.{option} names {unknown}, which recipe.shard_sources does not have"
+            )
+    for option, description in (
+        ("shard_sources", "must be a dataset path"),
+        ("shard_keep_columns", "must name an index column"),
+        ("shard_styles", "must name a style tag"),
+    ):
+        for name, value in getattr(recipe, option).items():
+            if not isinstance(value, str) or not value:
+                raise OLMoConfigurationError(f"recipe.{option}.{name} {description}")
+    for option in ("shard_loss_shares", "shard_mean_loss_weights"):
+        missing = sorted(names - set(getattr(recipe, option)))
+        if missing:
+            raise OLMoConfigurationError(f"recipe.{option} is missing {missing}")
+    taken = sorted(names & (existing | {TEXT_SOURCE_NAME}))
+    if taken:
+        raise OLMoConfigurationError(
+            f"recipe.shard_sources: {taken} are already sources of this recipe"
+        )
+    for name, crops in recipe.shard_max_crops.items():
+        if isinstance(crops, bool) or not isinstance(crops, int) or crops < 1:
+            raise OLMoConfigurationError(
+                f"recipe.shard_max_crops.{name} must be a positive integer, got {crops}"
+            )
+    for name, kinds in recipe.shard_kinds.items():
+        if not isinstance(kinds, str):
+            raise OLMoConfigurationError(
+                f"recipe.shard_kinds.{name} must be a comma-separated list of kinds"
+            )
+        try:
+            parse_shard_kinds(kinds)
+        except ValueError as exc:
+            raise OLMoConfigurationError(
+                f"recipe.shard_kinds.{name} must be a comma-separated list of kinds"
+            ) from exc
+
+
 def _build_recipe(
     cli: CliContext, overrides: list[tuple[str, Any]]
 ) -> MixedMidtrainingRecipeConfig:
@@ -316,12 +509,27 @@ def _build_recipe(
         "recipe.max_tokens",
         "recipe.max_crops",
         "recipe.text_mean_loss_weight",
+        "recipe.sa1b_points_loss_share",
+        "recipe.sa1b_points_mean_loss_weight",
         "recipe.pack_max_crops",
         "recipe.pack_buffer_size",
+        "recipe.high_res_max_crops",
+        "recipe.annotation_max_turns_per_doc",
+        "recipe.connector_lr_scale",
+        "recipe.connector_weight_decay",
     }
     numeric_maps = {
+        "recipe.high_res_share",
+        "recipe.shard_loss_shares",
+        "recipe.shard_mean_loss_weights",
+        "recipe.shard_max_crops",
         "recipe.visual_example_weights",
         "recipe.visual_loss_shares",
+        "recipe.visual_loss_share_scale",
+        "recipe.pdfa_loss_shares",
+        "recipe.pdfa_mean_loss_weights",
+        "recipe.extra_loss_shares",
+        "recipe.extra_mean_loss_weights",
         "dataset.mean_loss_weight",
     }
     for name, parsed in overrides:
@@ -357,9 +565,15 @@ def _build_recipe(
         ("max_crops", 1),
         ("pack_max_crops", 1),
         ("pack_buffer_size", 1),
+        ("high_res_max_crops", 1),
+        ("annotation_max_turns_per_doc", 1),
     ):
         value = getattr(recipe, name)
-        if name in ("max_tokens", "pack_max_crops", "pack_buffer_size") and value is None:
+        if (
+            name
+            in ("max_tokens", "pack_max_crops", "pack_buffer_size", "annotation_max_turns_per_doc")
+            and value is None
+        ):
             continue
         if type(value) is not int or value < minimum:
             raise OLMoConfigurationError(f"recipe.{name} must be an integer of at least {minimum}")
@@ -380,10 +594,12 @@ def _build_recipe(
             "recipe.annotation_documents needs stage1_v3 or stage1_v4 visual data (stage1_v5, "
             "stage1_v6 and stage1_v7 always train annotations as documents)"
         )
-    if recipe.text_loss_share is None:
-        recipe.text_loss_share = (
-            STAGE1_V7_TEXT_LOSS_SHARE if recipe.visual_data == "stage1_v7" else 0.9
+    if recipe.annotation_layout not in ("documents", "sequence", "branched"):
+        raise OLMoConfigurationError(
+            "recipe.annotation_layout must be documents, sequence, or branched"
         )
+    if recipe.text_loss_share is None:
+        recipe.text_loss_share = 0.9
     if (
         isinstance(recipe.text_loss_share, bool)
         or not isfinite(recipe.text_loss_share)
@@ -394,6 +610,20 @@ def _build_recipe(
         not isfinite(recipe.text_mean_loss_weight) or recipe.text_mean_loss_weight <= 0
     ):
         raise OLMoConfigurationError("recipe.text_mean_loss_weight must be finite and positive")
+    if recipe.connector_lr_scale is None:
+        recipe.connector_lr_scale = (
+            _V8_CONNECTOR_LR_SCALE
+            if recipe.visual_data == "stage1_v7"
+            else _LEGACY_CONNECTOR_LR_SCALE
+        )
+    if recipe.connector_weight_decay is None:
+        recipe.connector_weight_decay = (
+            CONNECTOR_WEIGHT_DECAY if recipe.visual_data == "stage1_v7" else 0.0
+        )
+    for field_name in ("connector_lr_scale", "connector_weight_decay"):
+        value = getattr(recipe, field_name)
+        if isinstance(value, bool) or not isfinite(value) or value < 0:
+            raise OLMoConfigurationError(f"recipe.{field_name} must be finite and nonnegative")
     resolve_hf_datasets_cache_dir(recipe, overrides)
     return recipe
 
@@ -666,9 +896,12 @@ def _build_train_module(
     text_only: bool,
     text: dict | None = None,
     lm: OLMoDDPModelConfig | None = None,
+    connector: VisionConnectorConfig | None = None,
+    connector_lr_scale: float = _LEGACY_CONNECTOR_LR_SCALE,
+    connector_weight_decay: float = 0.0,
     padding_input_token_id: int | None = None,
-    balance_vit_crops: bool = False,
-    skip_nonfinite_grad_steps: bool = False,
+    balance_vit_crops: bool = True,
+    skip_nonfinite_grad_steps: bool = True,
 ) -> MultimodalOLMoDDPTrainModuleConfig:
     """
     :param padding_input_token_id: With a token id (the merged stage passes EOS), padding slots
@@ -691,11 +924,12 @@ def _build_train_module(
     if text is not None:
         text_optim = text["train_module"]["optim"]
         lm_lr = float(text_optim["lr"])
-        connector_lr, vision_lr = _CONNECTOR_LR_SCALE * lm_lr, lm_lr / _VISION_LR_DIVISOR
+        connector_lr, vision_lr = connector_lr_scale * lm_lr, lm_lr / _VISION_LR_DIVISOR
         scheduler = Scheduler.from_dict(text["train_module"]["scheduler"])
         lm_groups = text_lm_group_overrides(text)
     else:
-        lm_lr, connector_lr, vision_lr = 1e-5, 2e-5, 1e-6
+        lm_lr, vision_lr = 1e-5, 1e-6
+        connector_lr = connector_lr_scale * lm_lr
         scheduler = CosWithWarmup(
             warmup=200 * batch_size, alpha_f=0.1, t_max=budget, units=SchedulerUnits.tokens
         )
@@ -707,20 +941,27 @@ def _build_train_module(
         if lm is None or (lm.lm_head is not None and lm.lm_head.layer_norm is not None):
             no_decay_params.append("*lm.lm_head.norm.*")
         lm_groups = [OptimGroupOverride(params=no_decay_params, opts={"weight_decay": 0.0})]
+    connector_groups = (
+        connector_group_overrides(connector, connector_lr, weight_decay=connector_weight_decay)
+        if connector_weight_decay > 0.0
+        else [
+            OptimGroupOverride(
+                params=["*connector.*"],
+                opts={
+                    "lr": connector_lr,
+                    "weight_decay": 0.0,
+                    "scheduler_name": "connector",
+                },
+            )
+        ]
+    )
     return MultimodalOLMoDDPTrainModuleConfig(
         rank_microbatch_size=microbatch,
         max_sequence_length=sequence_length,
         optim=MultimodalOLMoDDPOptimizerConfig(
             lr=lm_lr,
             group_overrides=[
-                OptimGroupOverride(
-                    params=["*connector.*"],
-                    opts={
-                        "lr": connector_lr,
-                        "weight_decay": 0.0,
-                        "scheduler_name": "connector",
-                    },
-                ),
+                *connector_groups,
                 OptimGroupOverride(
                     params=["*vision.*"],
                     opts={
@@ -748,7 +989,7 @@ def _build_train_module(
         diagnostics_interval=100,
         scheduler=PerGroupScheduler(
             schedulers={
-                "connector": scheduler.copy(),
+                "connector": ConstantScheduler() if connector_lr == 0.0 else scheduler.copy(),
                 "vision": scheduler.copy(),
                 **({"embeddings": scheduler.copy()} if padding_input_token_id is not None else {}),
             },
@@ -917,11 +1158,27 @@ def _configure_loss(
             raise OLMoConfigurationError("Text-only midtraining must not include visual sources")
         dataset.mean_loss_weight = {TEXT_SOURCE_NAME: dataset.mean_loss_weight[TEXT_SOURCE_NAME]}
     else:
+
+        def _calibration_key(source: Config | None) -> Config | None:
+            # Changing max_turns_per_doc preserves per-annotation loss weights, so calibrated
+            # means remain valid.
+            if source is None:
+                return None
+            if hasattr(source, "max_turns_per_doc"):
+                return source.replace(max_turns_per_doc=None)
+            inner = getattr(source, "dataset", None)
+            if inner is not None and hasattr(inner, "max_turns_per_doc"):
+                return source.replace(dataset=inner.replace(max_turns_per_doc=None))
+            return source
+
         changed = [
             name
             for name, source in dataset.sources.items()
             if name != TEXT_SOURCE_NAME
-            and (not reusable_visual_calibration or source != initial_visual_sources.get(name))
+            and (
+                not reusable_visual_calibration
+                or _calibration_key(source) != _calibration_key(initial_visual_sources.get(name))
+            )
             and not _explicit_mean(overrides, name)
         ]
         if changed:
@@ -1066,6 +1323,247 @@ def _validate_config(
         raise OLMoConfigurationError("Use a separate output folder for mixed midtraining")
 
 
+_STAGE1_VISUAL_LOSS_TARGETS: dict[str, dict[str, float]] = {
+    "stage1_v3": STAGE1_V3_LOSS_TARGETS,
+    "stage1_v4": STAGE1_V4_LOSS_TARGETS,
+    "stage1_v5": STAGE1_V5_LOSS_TARGETS,
+    "stage1_v6": STAGE1_V6_LOSS_TARGETS,
+    "stage1_v7": STAGE1_V7_LOSS_TARGETS,
+}
+
+
+def _check_stage1_only_options(recipe: MixedMidtrainingRecipeConfig) -> None:
+    for active, field_name, allowed in (
+        (bool(recipe.high_res_share), "recipe.high_res_share", "stage1_v3 to stage1_v7"),
+        (
+            bool(recipe.nemotron_caption_overrides),
+            "recipe.nemotron_caption_overrides",
+            "stage1_v7",
+        ),
+        (bool(recipe.nemotron_keep_rows), "recipe.nemotron_keep_rows", "stage1_v7"),
+        (
+            bool(recipe.visual_loss_share_scale),
+            "recipe.visual_loss_share_scale",
+            "stage1_v3 to stage1_v7",
+        ),
+        (
+            bool(recipe.pdfa_loss_shares or recipe.pdfa_mean_loss_weights),
+            "recipe.pdfa_loss_shares",
+            "stage1_v3 to stage1_v7",
+        ),
+        (
+            bool(recipe.sa1b_points_loss_share or recipe.sa1b_points_mean_loss_weight),
+            "recipe.sa1b_points_loss_share",
+            "stage1_v3 to stage1_v7",
+        ),
+        (_has_shard_options(recipe), "recipe.shard_sources", "stage1_v3 to stage1_v7"),
+        (
+            bool(recipe.extra_loss_shares or recipe.extra_mean_loss_weights),
+            "recipe.extra_loss_shares",
+            "stage1_v3 to stage1_v7",
+        ),
+        (
+            recipe.filter_pointing_audit is not None,
+            "recipe.filter_pointing_audit",
+            "stage1_v3 to stage1_v7",
+        ),
+        (
+            recipe.annotation_layout != "documents",
+            "recipe.annotation_layout",
+            "stage1_v5 to stage1_v7 or recipe.annotation_documents",
+        ),
+    ):
+        if active:
+            raise OLMoConfigurationError(
+                f"{field_name} needs {allowed} visual data built by the recipe"
+            )
+
+
+def _build_stage1_visual_sources_and_means(
+    recipe: MixedMidtrainingRecipeConfig,
+    *,
+    documents: bool,
+    build_sources: bool,
+) -> tuple[dict[str, Config], dict[str, float]]:
+    if not documents and recipe.annotation_layout != "documents":
+        raise OLMoConfigurationError(
+            "recipe.annotation_layout needs stage1_v5 to stage1_v7 or recipe.annotation_documents"
+        )
+    if documents and recipe.sequence_length < 65536:
+        raise OLMoConfigurationError(
+            "recipe.annotation_documents is calibrated at 65,536 tokens and longer, not "
+            f"{recipe.sequence_length}"
+        )
+    nemotron = recipe.visual_data == "stage1_v7"
+    filter_pointing_audit = (
+        nemotron if recipe.filter_pointing_audit is None else recipe.filter_pointing_audit
+    )
+    means = dict(
+        STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS
+        if documents
+        else _STAGE1_V3_MEANS.get(_stage1_v3_means_length(recipe.sequence_length) or 0, {})
+    )
+    if filter_pointing_audit and means:
+        means.update(
+            STAGE1_V3_DOCUMENTS_FILTERED_POINTING_MEAN_LOSS_WEIGHTS
+            if documents
+            else STAGE1_V3_FILTERED_POINTING_MEAN_LOSS_WEIGHTS
+        )
+    recipe.visual_example_weights = {}
+    recipe.visual_loss_shares = dict(_STAGE1_VISUAL_LOSS_TARGETS[recipe.visual_data])
+    if nemotron:
+        means.update(STAGE1_V7_NEMOTRON_MEAN_LOSS_WEIGHTS)
+        means["gui_syn"] = STAGE1_V7_GUI_SYN_MEAN_LOSS_WEIGHT
+    if not build_sources:
+        return {}, means
+
+    if recipe.visual_loss_share_scale:
+        try:
+            recipe.visual_loss_shares = scale_visual_loss_shares(
+                recipe.visual_loss_shares, recipe.visual_loss_share_scale
+            )
+        except ValueError as exc:
+            raise OLMoConfigurationError(str(exc)) from exc
+        means = {name: mean for name, mean in means.items() if name in recipe.visual_loss_shares}
+    existing_names = set(recipe.visual_loss_shares)
+    combined_added_shares: dict[str, float] = {}
+    combined_added_means: dict[str, float] = {}
+    if recipe.pdfa_loss_shares or recipe.pdfa_mean_loss_weights:
+        _collect_added_visual_sources(
+            existing_names,
+            combined_added_shares,
+            combined_added_means,
+            recipe.pdfa_loss_shares,
+            recipe.pdfa_mean_loss_weights,
+            shares_field="pdfa_loss_shares",
+            means_field="pdfa_mean_loss_weights",
+            allowed_sources=STAGE1_PDFA_SOURCES,
+            label="PDFA page",
+        )
+    if recipe.sa1b_points_loss_share or recipe.sa1b_points_mean_loss_weight:
+        if not recipe.sa1b_points_loss_share:
+            raise OLMoConfigurationError(
+                "recipe.sa1b_points_mean_loss_weight requires recipe.sa1b_points_loss_share"
+            )
+        if (
+            not isfinite(recipe.sa1b_points_mean_loss_weight)
+            or recipe.sa1b_points_mean_loss_weight <= 0
+        ):
+            raise OLMoConfigurationError(
+                "recipe.sa1b_points_loss_share needs recipe.sa1b_points_mean_loss_weight"
+            )
+        _collect_added_visual_sources(
+            existing_names,
+            combined_added_shares,
+            combined_added_means,
+            {SA1B_POINTS_SOURCE_NAME: recipe.sa1b_points_loss_share},
+            {SA1B_POINTS_SOURCE_NAME: recipe.sa1b_points_mean_loss_weight},
+            shares_field="sa1b_points_loss_share",
+            means_field="sa1b_points_mean_loss_weight",
+            label="SA-1B points",
+        )
+    if _has_shard_options(recipe):
+        _validate_shard_sources(recipe, existing_names)
+        _collect_added_visual_sources(
+            existing_names,
+            combined_added_shares,
+            combined_added_means,
+            recipe.shard_loss_shares,
+            recipe.shard_mean_loss_weights,
+            shares_field="shard_loss_shares",
+            means_field="shard_mean_loss_weights",
+            label="Shard",
+        )
+    if recipe.extra_loss_shares or recipe.extra_mean_loss_weights:
+        _collect_added_visual_sources(
+            existing_names,
+            combined_added_shares,
+            combined_added_means,
+            recipe.extra_loss_shares,
+            recipe.extra_mean_loss_weights,
+            shares_field="extra_loss_shares",
+            means_field="extra_mean_loss_weights",
+            allowed_sources=STAGE1_EXTRA_SOURCES,
+            label="Extra visual",
+        )
+    if combined_added_shares:
+        try:
+            recipe.visual_loss_shares = with_added_loss_shares(
+                recipe.visual_loss_shares, combined_added_shares, label="Added visual"
+            )
+        except ValueError as exc:
+            raise OLMoConfigurationError(str(exc)) from exc
+        means.update(combined_added_means)
+
+    visual_sources = build_stage1_v3_sources(
+        "joint",
+        recipe.sequence_length,
+        recipe.alignment_artifact_root,
+        filter_pointing_audit=filter_pointing_audit,
+    )
+    # KDA's document mode isolates packed documents, not sibling annotation branches.
+    set_annotation_sampling(visual_sources, "documents" if documents else "one")
+    if nemotron:
+        visual_sources.update(build_stage1_nemotron_sources(recipe.sequence_length))
+        visual_sources["gui_syn"] = build_stage1_gui_syn_source(recipe.sequence_length)
+    for name, path in recipe.nemotron_keep_rows.items():
+        if name not in visual_sources or not hasattr(visual_sources[name], "keep_rows_path"):
+            raise OLMoConfigurationError(f"recipe.nemotron_keep_rows: no Nemotron source {name!r}")
+        if not isinstance(path, str) or not path:
+            raise OLMoConfigurationError(
+                f"recipe.nemotron_keep_rows.{name}: {path!r} must be a non-empty file path"
+            )
+        setattr(visual_sources[name], "keep_rows_path", path)
+    apply_nemotron_caption_overrides(
+        visual_sources,
+        recipe.nemotron_caption_overrides,
+        verify_files=True,
+        error_cls=OLMoConfigurationError,
+        prefix="recipe.nemotron_caption_overrides",
+    )
+    if recipe.visual_loss_share_scale:
+        visual_sources = {
+            name: source
+            for name, source in visual_sources.items()
+            if name in recipe.visual_loss_shares
+        }
+    if recipe.pdfa_loss_shares:
+        pdfa = build_stage1_pdfa_sources(recipe.sequence_length)
+        visual_sources.update({name: pdfa[name] for name in recipe.pdfa_loss_shares})
+    if recipe.sa1b_points_loss_share:
+        visual_sources[SA1B_POINTS_SOURCE_NAME] = build_stage1_sa1b_points_source(
+            recipe.sequence_length
+        )
+    for name, path in recipe.shard_sources.items():
+        visual_sources[name] = build_stage1_shard_source(
+            recipe.sequence_length,
+            path,
+            keep_column=recipe.shard_keep_columns.get(name),
+            kinds=parse_shard_kinds(recipe.shard_kinds.get(name)),
+            max_crops=recipe.shard_max_crops.get(name, 8),
+            style=recipe.shard_styles.get(name),
+        )
+    if recipe.extra_loss_shares:
+        extras = build_stage1_extra_sources(recipe.sequence_length)
+        visual_sources.update({name: extras[name] for name in recipe.extra_loss_shares})
+    if documents and recipe.annotation_layout in ("sequence", "branched"):
+        sampling = "all" if recipe.annotation_layout == "branched" else "sequence"
+        kwargs = (
+            {"max_turns_per_doc": recipe.annotation_max_turns_per_doc}
+            if sampling == "sequence"
+            else {}
+        )
+        set_annotation_sampling(visual_sources, sampling, only_current="documents", **kwargs)
+    apply_high_res_share(
+        visual_sources,
+        recipe.high_res_share,
+        recipe.high_res_max_crops,
+        error_cls=OLMoConfigurationError,
+        prefix="recipe.high_res_share",
+    )
+    return visual_sources, means
+
+
 def build_config(
     cli: CliContext,
     text_config: ExperimentConfig | dict[str, Any] | None = None,
@@ -1181,6 +1679,17 @@ def build_config(
     token_ids: Molmo2TokenIds | None = None
     if recipe.parent_checkpoint:
         model = _build_model(parent, text)
+        if (
+            model.connector.pre_norm
+            and "splice_before_embedding_norm" not in parent["model"]
+            and not any(name == "model.splice_before_embedding_norm" for name, _ in overrides)
+        ):
+            raise OLMoConfigurationError(
+                "Parent checkpoint enables connector.pre_norm without recording "
+                "model.splice_before_embedding_norm (saved before that field existed). "
+                "Pass --model.splice_before_embedding_norm=true (for pre-norm-spliced v8 parents) "
+                "or --model.splice_before_embedding_norm=false explicitly."
+            )
         _apply_document_mode(model, recipe.document_mode)
         if phase != "joint":
             # Bridge and perception freeze the LM and switch router load balancing off; the LM
@@ -1195,67 +1704,33 @@ def build_config(
         ).build_tokenizer()
         model = _build_lm_model(recipe, text, token_ids)
     model.compile_loss = recipe.compile_loss
-    # v4 is v3's sources and calibration with its own loss split.
-    stage1_v3 = (
-        recipe.visual_data in ("stage1_v3", "stage1_v4", "stage1_v5", "stage1_v6", "stage1_v7")
-        and _text_loss_share(recipe) < 1.0
-    )
+    stage1_v3 = recipe.visual_data in _STAGE1_VISUAL_LOSS_TARGETS and _text_loss_share(recipe) < 1.0
     documents = recipe.annotation_documents or recipe.visual_data in (
         "stage1_v5",
         "stage1_v6",
         "stage1_v7",
     )
-    nemotron = stage1_v3 and recipe.visual_data == "stage1_v7"
+    replaced_sources = any(name in {"dataset", "dataset.sources"} for name, _ in overrides)
+    if not (stage1_v3 and not replaced_sources):
+        _check_stage1_only_options(recipe)
+    visual_sources: dict[str, Config] = {}
     if stage1_v3:
-        # The documents means were measured at 65,536 tokens, where no draw reached the
-        # budget (the largest, a PixMo-Points image's documents, is 26,864 tokens), so they
-        # hold at any longer sequence (the 256K stage) too.
-        if documents and recipe.sequence_length < 65536:
-            raise OLMoConfigurationError(
-                "recipe.annotation_documents is calibrated at 65,536 tokens and longer, not "
-                f"{recipe.sequence_length}"
-            )
-        means = dict(
-            STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS
-            if documents
-            else _STAGE1_V3_MEANS.get(_stage1_v3_means_length(recipe.sequence_length) or 0, {})
+        visual_sources, means = _build_stage1_visual_sources_and_means(
+            recipe, documents=documents, build_sources=not replaced_sources
         )
-        recipe.visual_example_weights = {}
-        recipe.visual_loss_shares = dict(
-            {
-                "stage1_v4": STAGE1_V4_LOSS_TARGETS,
-                "stage1_v5": STAGE1_V5_LOSS_TARGETS,
-                "stage1_v6": STAGE1_V6_LOSS_TARGETS,
-                "stage1_v7": STAGE1_V7_LOSS_TARGETS,
-            }.get(recipe.visual_data, STAGE1_V3_LOSS_TARGETS)
-        )
-        if nemotron:
-            means.update(STAGE1_V7_NEMOTRON_MEAN_LOSS_WEIGHTS)
-            means["gui_syn"] = STAGE1_V7_GUI_SYN_MEAN_LOSS_WEIGHT
     else:
         means = dict(DEFAULT_VISUAL_MEAN_LOSS_WEIGHTS) if _text_loss_share(recipe) < 1.0 else {}
+        if _text_loss_share(recipe) < 1.0 and not replaced_sources:
+            visual_sources = build_visual_sources(
+                sequence_length=recipe.sequence_length,
+                max_crops=recipe.max_crops,
+                alignment_artifact_root=recipe.alignment_artifact_root,
+                midtraining_artifact_root=recipe.midtraining_artifact_root,
+            )
     if not masked_text:
         means[TEXT_SOURCE_NAME] = float(recipe.sequence_length - 1)
     elif recipe.text_loss_share == 1.0:
         means[TEXT_SOURCE_NAME] = 1.0
-    replaced_sources = any(name in {"dataset", "dataset.sources"} for name, _ in overrides)
-    visual_sources: dict[str, Config] = {}
-    if stage1_v3 and not replaced_sources:
-        visual_sources = build_stage1_v3_sources(
-            "joint", recipe.sequence_length, recipe.alignment_artifact_root
-        )
-        # KDA's document mode isolates packed documents, not sibling annotation branches.
-        _set_annotation_sampling(visual_sources, "documents" if documents else "one")
-        if nemotron:
-            visual_sources.update(build_stage1_nemotron_sources(recipe.sequence_length))
-            visual_sources["gui_syn"] = build_stage1_gui_syn_source(recipe.sequence_length)
-    elif _text_loss_share(recipe) < 1.0 and not replaced_sources:
-        visual_sources = build_visual_sources(
-            sequence_length=recipe.sequence_length,
-            max_crops=recipe.max_crops,
-            alignment_artifact_root=recipe.alignment_artifact_root,
-            midtraining_artifact_root=recipe.midtraining_artifact_root,
-        )
     dataset = MultimodalMixtureConfig(
         tokenizer=tokenizer.copy(),
         sources=dict(sorted({**visual_sources, TEXT_SOURCE_NAME: text_replay}.items())),
@@ -1264,6 +1739,8 @@ def build_config(
         tokenizer_cache_dir=recipe.hf_cache_dir,
         model_vocab_size=model.lm.vocab_size,
     )
+    assert recipe.connector_lr_scale is not None
+    assert recipe.connector_weight_decay is not None
     config = MixedMidtrainingExperimentConfig(
         run_name=cli.run_name,
         launch=(
@@ -1287,6 +1764,9 @@ def build_config(
             text_only=recipe.text_loss_share == 1.0,
             text=text,
             lm=model.lm if isinstance(model.lm, OLMoDDPModelConfig) else None,
+            connector=model.connector,
+            connector_lr_scale=recipe.connector_lr_scale,
+            connector_weight_decay=recipe.connector_weight_decay,
             padding_input_token_id=tokenizer.eos_token_id if text_source is not None else None,
             balance_vit_crops=recipe.balance_vit_crops,
             skip_nonfinite_grad_steps=recipe.skip_nonfinite_grad_steps,
@@ -1305,6 +1785,11 @@ def build_config(
             and name in {f.name for f in fields(MixedMidtrainingExperimentConfig)}
         },
     ).merge(cli.overrides)
+    reconcile_connector_group_overrides(
+        config.train_module.optim,
+        config.model.connector,
+        overrides=overrides,
+    )
     if launch is not None and config.launch is not None:
         # A launcher-supplied launch config (scaling-ladders) skips the alignment launcher's
         # environment composition; the parquet sources' Arrow caches still go to shared storage.
@@ -1328,6 +1813,18 @@ def build_config(
         and tokenizer == TokenizerConfig.dolma2()
         and revision == _DOLMA2_REVISION
     )
+
+    def _calibrated_baseline_source(name: str, source: Config) -> Config:
+        updates: dict[str, Any] = {}
+        if name in recipe.nemotron_keep_rows:
+            updates["keep_rows_path"] = None
+        if name in recipe.nemotron_caption_overrides:
+            updates["caption_overrides"] = None
+        return source.replace(**updates) if updates else source
+
+    initial_visual_sources = {
+        name: _calibrated_baseline_source(name, source) for name, source in visual_sources.items()
+    }
     _validate_config(
         config,
         overrides,
@@ -1335,7 +1832,7 @@ def build_config(
         revision,
         budget,
         ancestry,
-        visual_sources,
+        initial_visual_sources,
         reusable_visual_calibration,
     )
     return config

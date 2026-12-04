@@ -272,7 +272,8 @@ def test_t100_keeps_text_and_nonvision_optimization_without_visual_access(
     assert text.train_module.rank_microbatch_size == mixed.train_module.rank_microbatch_size
     assert text.model == mixed.model
     expected_optim = mixed.train_module.optim.copy()
-    expected_optim.group_overrides[1].opts["lr"] = 0.0
+    vision_group = next(g for g in expected_optim.group_overrides if g.params == ["*vision.*"])
+    vision_group.opts["lr"] = 0.0
     assert text.train_module.optim == expected_optim
     assert text.train_module.scheduler == mixed.train_module.scheduler
     assert text.train_module.freeze_params == ["vision.*"]
@@ -317,6 +318,7 @@ def test_mixed_recipe_optimizer_contract(mixed_recipe, text_loss_share):
     assert module.optim.clip_grad_norm_by_scheduler_group
     assert module.optim.max_grad_norm == module.max_grad_norm == 1.0
     assert module.optim.sigma_factor == 12
+    assert module.optim.group_overrides[0].params == ["*connector.*"]
     assert module.optim.group_overrides[0].opts == {
         "lr": 2e-5,
         "weight_decay": 0.0,
@@ -877,9 +879,12 @@ def test_text_config_inherits_the_text_midtraining_recipe(mixed_recipe, text_con
     assert optim.lr == lr
     groups = {tuple(group.params): group.opts for group in optim.group_overrides}
     # Connector at 2x and vision at 1/10 of the LM's LR, no weight decay on either.
-    assert groups[("*connector.*",)]["lr"] == 2 * lr
+    assert groups[("*connector.*",)] == {
+        "lr": 2 * lr,
+        "weight_decay": 0.0,
+        "scheduler_name": "connector",
+    }
     assert groups[("*vision.*",)]["lr"] == lr / 10
-    assert groups[("*connector.*",)]["weight_decay"] == 0.0
     assert groups[("*vision.*",)]["weight_decay"] == 0.0
     for group in text_module["optim"]["group_overrides"]:
         expected_params = tuple(vision_alignment.adapt_lm_param_pattern(p) for p in group["params"])
@@ -1011,6 +1016,8 @@ def test_midtraining_without_alignment_starts_from_the_text_lm(mixed_recipe, tmp
     expected = MultimodalLMConfig.molmo2_vision_stack(config.model.lm, image_patch_token_id=100280)
     expected.compile_loss = True  # the recipe's default, on top of alignment's stack
     assert config.model == expected
+    assert config.model.connector.pre_norm is True
+    assert config.model.splice_before_embedding_norm is True
     # The initialization callback loads the LM and the vision encoder; resume uses the run's own
     # checkpoints.
     assert config.trainer.load_path is None
@@ -1116,7 +1123,7 @@ def test_stage1_v3_vision_installs_its_packages(
     monkeypatch.setattr(
         vision_midtraining,
         "build_stage1_v3_sources",
-        lambda phase, sequence_length, artifact_root: {
+        lambda phase, sequence_length, artifact_root, **kwargs: {
             name: PixMoCapDatasetConfig(
                 dataset_path=f"/data/{name}", max_sequence_length=sequence_length
             )
@@ -1203,9 +1210,12 @@ def test_text_config_from_the_text_lm_scales_the_components_alike(
     groups = {
         tuple(group.params): group.opts for group in config.train_module.optim.group_overrides
     }
-    assert groups[("*connector.*",)]["lr"] == 2 * lr
+    assert groups[("*connector.*",)] == {
+        "lr": 2 * lr,
+        "weight_decay": 0.0,
+        "scheduler_name": "connector",
+    }
     assert groups[("*vision.*",)]["lr"] == lr / 10
-    assert groups[("*connector.*",)]["weight_decay"] == 0.0
     assert groups[("*vision.*",)]["weight_decay"] == 0.0
     assert (
         config.train_module.optim.weight_decay
@@ -1301,7 +1311,7 @@ def merged_stage(mixed_recipe, text_config, tmp_path, monkeypatch):
     monkeypatch.setattr(
         vision_midtraining,
         "build_stage1_v3_sources",
-        lambda phase, sequence_length, artifact_root: {
+        lambda phase, sequence_length, artifact_root, **kwargs: {
             name: PixMoCapDatasetConfig(
                 dataset_path=f"/data/{name}", max_sequence_length=sequence_length
             )
@@ -1430,6 +1440,35 @@ class _MultiAnnotationConfig(PixMoCapDatasetConfig):
     """A stand-in source with ``annotation_sampling``, as the multi-annotation sources have."""
 
     annotation_sampling: str = "all"
+    max_turns_per_doc: int | None = None
+
+
+@dataclass
+class _HighResConfig(_MultiAnnotationConfig):
+    """A stand-in source with the high-resolution option, as the pointing sources have."""
+
+    p_high_res: float = 0.0
+    high_res_max_crops: int = 24
+
+
+def _stub_stage1_v3_sources(
+    monkeypatch, cls=_MultiAnnotationConfig, plain_names: tuple[str, ...] = ()
+) -> list[str]:
+    from olmo_core.internal.vision_alignment_data import STAGE1_V3_MEAN_LOSS_WEIGHTS
+
+    names = list(STAGE1_V3_MEAN_LOSS_WEIGHTS)
+    plain = set(plain_names)
+    monkeypatch.setattr(
+        vision_midtraining,
+        "build_stage1_v3_sources",
+        lambda phase, sequence_length, artifact_root, **kwargs: {
+            name: (_MultiAnnotationConfig if name in plain else cls)(
+                dataset_path=f"/data/{name}", max_sequence_length=sequence_length
+            )
+            for name in names
+        },
+    )
+    return names
 
 
 @pytest.mark.parametrize("documents", [False, True])
@@ -1441,16 +1480,7 @@ def test_merged_stage_annotation_documents(merged_stage, monkeypatch, documents)
         STAGE1_V3_MEAN_LOSS_WEIGHTS,
     )
 
-    monkeypatch.setattr(
-        vision_midtraining,
-        "build_stage1_v3_sources",
-        lambda phase, sequence_length, artifact_root: {
-            name: _MultiAnnotationConfig(
-                dataset_path=f"/data/{name}", max_sequence_length=sequence_length
-            )
-            for name in STAGE1_V3_MEAN_LOSS_WEIGHTS
-        },
-    )
+    _stub_stage1_v3_sources(monkeypatch)
     config = merged_stage.build(*(["--recipe.annotation_documents=true"] if documents else []))
     visual = {k: v for k, v in config.dataset.sources.items() if k != "text_midtraining"}
     assert {source.annotation_sampling for source in visual.values()} == {
@@ -1463,27 +1493,177 @@ def test_merged_stage_annotation_documents(merged_stage, monkeypatch, documents)
     assert config.dataset.target_loss_mass["text_midtraining"] == 0.9
 
 
+@pytest.mark.parametrize("layout", ["documents", "sequence", "branched"])
+def test_merged_stage_annotation_layout(merged_stage, monkeypatch, layout):
+    """``--recipe.annotation_layout`` switches multi-annotation sources between ``documents``,
+    chunked ``sequence``, and prefix-shared ``branched`` (``annotation_sampling="all"``); the
+    documents means and loss shares hold across all three since every annotation keeps its weight.
+    """
+    from olmo_core.internal.vision_alignment_data import (
+        STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS,
+    )
+
+    _stub_stage1_v3_sources(monkeypatch)
+    config = merged_stage.build(
+        "--recipe.visual_data=stage1_v6", f"--recipe.annotation_layout={layout}"
+    )
+    visual = {k: v for k, v in config.dataset.sources.items() if k != "text_midtraining"}
+    expected_sampling = "all" if layout == "branched" else layout
+    assert {source.annotation_sampling for source in visual.values()} == {expected_sampling}
+    means = {k: v for k, v in config.dataset.mean_loss_weight.items() if k != "text_midtraining"}
+    assert means == STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS
+
+
+def test_merged_stage_high_res_share(merged_stage, monkeypatch):
+    """``--recipe.high_res_share.<source>`` sets the named sources' ``p_high_res`` and crop
+    budget and leaves the others, the loss shares and the calibrated means alone."""
+    from olmo_core.internal.vision_alignment_data import (
+        STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS,
+        STAGE1_V3_MEAN_LOSS_WEIGHTS,
+    )
+
+    names = list(STAGE1_V3_MEAN_LOSS_WEIGHTS)
+    first, plain = names[0], names[-1]
+    _stub_stage1_v3_sources(monkeypatch, cls=_HighResConfig, plain_names=(plain,))
+    base = merged_stage.build("--recipe.visual_data=stage1_v6")
+    config = merged_stage.build(
+        "--recipe.visual_data=stage1_v6",
+        f"--recipe.high_res_share.{first}=0.3",
+        "--recipe.high_res_max_crops=16",
+    )
+    sources = config.dataset.sources
+    assert sources[first].p_high_res == 0.3 and sources[first].high_res_max_crops == 16
+    others = [s for n, s in sources.items() if n not in (first, plain, "text_midtraining")]
+    assert others and all(s.p_high_res == 0.0 and s.high_res_max_crops == 24 for s in others)
+    assert config.dataset.mean_loss_weight == base.dataset.mean_loss_weight
+    assert config.dataset.target_loss_mass == base.dataset.target_loss_mass
+    means = {k: v for k, v in config.dataset.mean_loss_weight.items() if k != "text_midtraining"}
+    assert means == STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS
+
+    for override, message in (
+        ("--recipe.high_res_share.no_such_source=0.3", "no visual source"),
+        (f"--recipe.high_res_share.{plain}=0.3", "no high-resolution option"),
+        (f"--recipe.high_res_share.{first}=1.5", "must be in"),
+        (f"--recipe.high_res_share.{first}=true", "numeric"),
+    ):
+        with pytest.raises(OLMoConfigurationError, match=message):
+            merged_stage.build("--recipe.visual_data=stage1_v6", override)
+    with pytest.raises(OLMoConfigurationError, match="high_res_max_crops"):
+        merged_stage.build("--recipe.visual_data=stage1_v6", "--recipe.high_res_max_crops=0")
+
+
+def test_merged_stage_shard_sources(merged_stage, monkeypatch):
+    """``--recipe.shard_sources`` adds image-text shards datasets at their shares of the visual
+    loss, scaling the recipe's other shares, with their means and per-source options."""
+    from olmo_core.data.multimodal.image_text_shards import ImageTextShardsDatasetConfig
+
+    names = _stub_stage1_v3_sources(monkeypatch, cls=_HighResConfig)
+    v6 = "--recipe.visual_data=stage1_v6"
+    eq = [
+        "--recipe.shard_sources.docgenome_eq=/data/docgenome",
+        "--recipe.shard_loss_shares.docgenome_eq=0.02",
+        "--recipe.shard_mean_loss_weights.docgenome_eq=41.5",
+    ]
+    base = merged_stage.build(v6)
+    config = merged_stage.build(
+        v6,
+        *eq,
+        "--recipe.shard_kinds.docgenome_eq=equation",
+        "--recipe.shard_keep_columns.docgenome_eq=keep",
+        "--recipe.shard_max_crops.docgenome_eq=4",
+        "--recipe.shard_sources.pubtables=/data/pubtables",
+        "--recipe.shard_loss_shares.pubtables=0.03",
+        "--recipe.shard_mean_loss_weights.pubtables=900",
+        "--recipe.high_res_share.pubtables=0.3",
+    )
+    sources = config.dataset.sources
+    eq_source, pages = sources["docgenome_eq"], sources["pubtables"]
+    assert isinstance(eq_source, ImageTextShardsDatasetConfig)
+    assert eq_source.dataset_path == "/data/docgenome" and eq_source.split == "train"
+    assert eq_source.kinds == ("equation",) and eq_source.keep_column == "keep"
+    assert eq_source.style == "olmocr_eq"
+    assert eq_source.max_crops == 4 and eq_source.p_high_res == 0.0
+    assert eq_source.message_format == "document" and eq_source.loss_token_weighting == "none"
+    assert eq_source.max_sequence_length == config.recipe.sequence_length
+    assert (
+        pages.kinds is None
+        and pages.keep_column is None
+        and pages.max_crops == 8
+        and pages.style == "olmocr"
+    )
+    assert pages.p_high_res == 0.3 and pages.high_res_max_crops == 24
+    styled = merged_stage.build(
+        v6,
+        *eq,
+        "--recipe.shard_kinds.docgenome_eq=equation",
+        "--recipe.shard_styles.docgenome_eq=custom_eq",
+    )
+    assert styled.dataset.sources["docgenome_eq"].style == "custom_eq"
+    assert set(sources) == set(base.dataset.sources) | {"docgenome_eq", "pubtables"}
+
+    # The two sources take 5% of the visual loss; every other visual share is scaled by 0.95.
+    mass, base_mass = config.dataset.target_loss_mass, base.dataset.target_loss_mass
+    visual = 1.0 - mass["text_midtraining"]
+    assert mass["text_midtraining"] == pytest.approx(base_mass["text_midtraining"])
+    assert mass["docgenome_eq"] == pytest.approx(0.02 * visual)
+    assert mass["pubtables"] == pytest.approx(0.03 * visual)
+    for name, share in base_mass.items():
+        if name != "text_midtraining":
+            assert mass[name] == pytest.approx(0.95 * share)
+    assert sum(mass.values()) == pytest.approx(sum(base_mass.values()))
+    means = config.dataset.mean_loss_weight
+    assert means["docgenome_eq"] == 41.5 and means["pubtables"] == 900.0
+    assert {k: v for k, v in means.items() if k not in ("docgenome_eq", "pubtables")} == (
+        base.dataset.mean_loss_weight
+    )
+
+    for overrides, message in (
+        (eq[:2], "shard_mean_loss_weights is missing"),
+        ([eq[0], eq[2]], "shard_loss_shares is missing"),
+        (eq[1:], "shard_sources does not have"),
+        ([*eq, "--recipe.shard_kinds.other=page"], "shard_sources does not have"),
+        ([*eq, "--recipe.shard_styles.other=olmocr_table"], "shard_sources does not have"),
+        ([*eq, "--recipe.shard_styles.docgenome_eq="], "style tag"),
+        ([*eq, "--recipe.shard_max_crops.docgenome_eq=0"], "positive integer"),
+        ([*eq, "--recipe.shard_max_crops.docgenome_eq=true"], "numeric"),
+        ([*eq, "--recipe.shard_loss_shares.docgenome_eq=1.0"], "less than one"),
+        ([*eq, "--recipe.shard_loss_shares.docgenome_eq=true"], "numeric"),
+        ([*eq, "--recipe.shard_mean_loss_weights.docgenome_eq=0"], "must be positive"),
+        ([*eq, "--recipe.shard_kinds.docgenome_eq=equation,,table"], "comma-separated"),
+        ([s.replace("docgenome_eq", names[0]) for s in eq], "already sources"),
+        ([s.replace("docgenome_eq", "text_midtraining") for s in eq], "already sources"),
+    ):
+        with pytest.raises(OLMoConfigurationError, match=message):
+            merged_stage.build(v6, *overrides)
+
+
+def test_shard_sources_need_stage1_visual_data(mixed_recipe):
+    with pytest.raises(OLMoConfigurationError, match="stage1_v3 to stage1_v7"):
+        mixed_recipe.build(
+            "--recipe.shard_sources.docgenome_eq=/data/docgenome",
+            "--recipe.shard_loss_shares.docgenome_eq=0.02",
+            "--recipe.shard_mean_loss_weights.docgenome_eq=41.5",
+        )
+
+
+def test_annotation_layout_rejects_unknown_value(mixed_recipe):
+    with pytest.raises(OLMoConfigurationError, match="annotation_layout"):
+        mixed_recipe.build("--recipe.annotation_layout=branches")
+    with pytest.raises(OLMoConfigurationError, match="annotation_layout"):
+        mixed_recipe.build("--recipe.annotation_layout=branched")
+
+
 def test_merged_stage_v5_trains_documents_with_its_loss_shares(merged_stage, monkeypatch):
     """``stage1_v5``: v3's sources with every annotation as a document, the documents means, and
     v3's loss shares with PixMo-Points v2 scaled to keep its positions per step."""
     from olmo_core.internal.vision_alignment_data import (
         STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS,
         STAGE1_V3_LOSS_TARGETS,
-        STAGE1_V3_MEAN_LOSS_WEIGHTS,
         STAGE1_V5_LOSS_TARGETS,
         STAGE1_V5_POINTING_SCALE,
     )
 
-    monkeypatch.setattr(
-        vision_midtraining,
-        "build_stage1_v3_sources",
-        lambda phase, sequence_length, artifact_root: {
-            name: _MultiAnnotationConfig(
-                dataset_path=f"/data/{name}", max_sequence_length=sequence_length
-            )
-            for name in STAGE1_V3_MEAN_LOSS_WEIGHTS
-        },
-    )
+    _stub_stage1_v3_sources(monkeypatch)
     config = merged_stage.build("--recipe.visual_data=stage1_v5")
     visual = {k: v for k, v in config.dataset.sources.items() if k != "text_midtraining"}
     assert {source.annotation_sampling for source in visual.values()} == {"documents"}
@@ -1502,21 +1682,11 @@ def test_merged_stage_v6_caps_the_repeated_sources(merged_stage, monkeypatch):
     loss shares still summing to one."""
     from olmo_core.internal.vision_alignment_data import (
         STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS,
-        STAGE1_V3_MEAN_LOSS_WEIGHTS,
         STAGE1_V5_LOSS_TARGETS,
         STAGE1_V6_LOSS_TARGETS,
     )
 
-    monkeypatch.setattr(
-        vision_midtraining,
-        "build_stage1_v3_sources",
-        lambda phase, sequence_length, artifact_root: {
-            name: _MultiAnnotationConfig(
-                dataset_path=f"/data/{name}", max_sequence_length=sequence_length
-            )
-            for name in STAGE1_V3_MEAN_LOSS_WEIGHTS
-        },
-    )
+    _stub_stage1_v3_sources(monkeypatch)
     config = merged_stage.build("--recipe.visual_data=stage1_v6")
     visual = {k: v for k, v in config.dataset.sources.items() if k != "text_midtraining"}
     assert {source.annotation_sampling for source in visual.values()} == {"documents"}
@@ -1530,6 +1700,90 @@ def test_merged_stage_v6_caps_the_repeated_sources(merged_stage, monkeypatch):
     assert config.dataset.target_loss_mass["text_midtraining"] == 0.9
 
 
+def test_merged_stage_nemotron_caption_overrides(merged_stage, monkeypatch, tmp_path):
+    """``--recipe.nemotron_caption_overrides.<source>=<file>`` points the named Nemotron sources
+    at a caption overrides file and requires explicit ``dataset.mean_loss_weight.<source>``."""
+    from olmo_core.internal.vision_alignment_data import STAGE1_V7_NEMOTRON_EPOCHS
+
+    names = _stub_stage1_v3_sources(monkeypatch)
+    store = tmp_path / "nemotron_openimages_1.arrow"
+    store.write_bytes(b"")  # the recipe checks that the file is there; the loader reads it
+    option = "--recipe.nemotron_caption_overrides"
+    base = merged_stage.build("--recipe.visual_data=stage1_v7")
+    assert all(
+        base.dataset.sources[name].caption_overrides is None for name in STAGE1_V7_NEMOTRON_EPOCHS
+    )
+    # Recaptioning without supplying an updated mean is refused.
+    with pytest.raises(OLMoConfigurationError, match="Supply calibrated dataset.mean_loss_weight"):
+        merged_stage.build(
+            "--recipe.visual_data=stage1_v7", f"{option}.nemotron_openimages_1={store}"
+        )
+    config = merged_stage.build(
+        "--recipe.visual_data=stage1_v7",
+        f"{option}.nemotron_openimages_1={store}",
+        "--dataset.mean_loss_weight.nemotron_openimages_1=700.5",
+    )
+    sources = config.dataset.sources
+    assert sources["nemotron_openimages_1"].caption_overrides == str(store)
+    assert all(
+        sources[name].caption_overrides is None
+        for name in STAGE1_V7_NEMOTRON_EPOCHS
+        if name != "nemotron_openimages_1"
+    )
+    assert config.dataset.mean_loss_weight["nemotron_openimages_1"] == 700.5
+    assert config.dataset.target_loss_mass == base.dataset.target_loss_mass
+    assert set(sources) == set(base.dataset.sources)
+
+    # Pruning the recaptioned source or clearing caption_overrides back to None needs no mean.
+    pruned = merged_stage.build(
+        "--recipe.visual_data=stage1_v7",
+        f"{option}.nemotron_openimages_1={store}",
+        "--recipe.visual_loss_share_scale.nemotron_openimages_1=0.0",
+    )
+    assert "nemotron_openimages_1" not in pruned.dataset.sources
+    cleared = merged_stage.build(
+        "--recipe.visual_data=stage1_v7",
+        f"{option}.nemotron_openimages_1={store}",
+        "--dataset.sources.nemotron_openimages_1.caption_overrides=null",
+    )
+    assert cleared.dataset.sources["nemotron_openimages_1"].caption_overrides is None
+
+    # Combining nemotron_keep_rows and nemotron_caption_overrides on the same source still
+    # requires recalibration even if only one override is cleared back to None.
+    keep_path = "/data/nemotron_openimages_1.keep_rows.json"
+    with pytest.raises(OLMoConfigurationError, match="Supply calibrated dataset.mean_loss_weight"):
+        merged_stage.build(
+            "--recipe.visual_data=stage1_v7",
+            f"{option}.nemotron_openimages_1={store}",
+            f"--recipe.nemotron_keep_rows.nemotron_openimages_1={keep_path}",
+            "--dataset.sources.nemotron_openimages_1.caption_overrides=null",
+        )
+    both = merged_stage.build(
+        "--recipe.visual_data=stage1_v7",
+        f"{option}.nemotron_openimages_1={store}",
+        f"--recipe.nemotron_keep_rows.nemotron_openimages_1={keep_path}",
+        "--dataset.mean_loss_weight.nemotron_openimages_1=316.05",
+    )
+    assert both.dataset.sources["nemotron_openimages_1"].caption_overrides == str(store)
+    assert both.dataset.sources["nemotron_openimages_1"].keep_rows_path == keep_path
+    assert both.dataset.mean_loss_weight["nemotron_openimages_1"] == pytest.approx(316.05)
+
+    first = names[0]
+    for override, message in (
+        (f"{option}.no_such_source={store}", "no Nemotron source 'no_such_source'"),
+        (f"{option}.{first}={store}", f"no Nemotron source '{first}'"),
+        (f"{option}.nemotron_openimages_1={tmp_path / 'missing.arrow'}", "is not a file"),
+        (f"{option}.nemotron_openimages_1={tmp_path}", "is not a file"),
+    ):
+        with pytest.raises(OLMoConfigurationError, match=message):
+            merged_stage.build("--recipe.visual_data=stage1_v7", override)
+    # The Nemotron sources are stage1_v7's.
+    with pytest.raises(OLMoConfigurationError, match="no Nemotron source"):
+        merged_stage.build(
+            "--recipe.visual_data=stage1_v6", f"{option}.nemotron_openimages_1={store}"
+        )
+
+
 def test_merged_stage_v7_adds_the_nemotron_sources(merged_stage, monkeypatch):
     """``stage1_v7``. Its base split: the Nemotron sources funded by the OCR group, the CoSyn and
     olmOCR sets capped at five passes with their loss moved to the Nemotron captions and reasoning
@@ -1539,6 +1793,7 @@ def test_merged_stage_v7_adds_the_nemotron_sources(merged_stage, monkeypatch):
     source at the base split's loss per step, and the positions vision leaves to the text."""
     from olmo_core.internal.vision_alignment_data import (
         STAGE1_POSITIONS_PER_LOSS_TOKEN,
+        STAGE1_V3_DOCUMENTS_FILTERED_POINTING_MEAN_LOSS_WEIGHTS,
         STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS,
         STAGE1_V3_GROUPS,
         STAGE1_V3_MEAN_LOSS_WEIGHTS,
@@ -1565,16 +1820,7 @@ def test_merged_stage_v7_adds_the_nemotron_sources(merged_stage, monkeypatch):
         stage1_run_passes,
     )
 
-    monkeypatch.setattr(
-        vision_midtraining,
-        "build_stage1_v3_sources",
-        lambda phase, sequence_length, artifact_root: {
-            name: _MultiAnnotationConfig(
-                dataset_path=f"/data/{name}", max_sequence_length=sequence_length
-            )
-            for name in STAGE1_V3_MEAN_LOSS_WEIGHTS
-        },
-    )
+    _stub_stage1_v3_sources(monkeypatch)
     config = merged_stage.build("--recipe.visual_data=stage1_v7")
     visual = {k: v for k, v in config.dataset.sources.items() if k != "text_midtraining"}
     assert set(visual) == (
@@ -1588,6 +1834,17 @@ def test_merged_stage_v7_adds_the_nemotron_sources(merged_stage, monkeypatch):
         assert visual[name].message_format == "document"
     means = {k: v for k, v in config.dataset.mean_loss_weight.items() if k != "text_midtraining"}
     assert means == {
+        **STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS,
+        **STAGE1_V3_DOCUMENTS_FILTERED_POINTING_MEAN_LOSS_WEIGHTS,
+        **STAGE1_V7_NEMOTRON_MEAN_LOSS_WEIGHTS,
+        "gui_syn": STAGE1_V7_GUI_SYN_MEAN_LOSS_WEIGHT,
+    }
+    unfiltered_v7 = merged_stage.build(
+        "--recipe.visual_data=stage1_v7", "--recipe.filter_pointing_audit=false"
+    )
+    assert {
+        k: v for k, v in unfiltered_v7.dataset.mean_loss_weight.items() if k != "text_midtraining"
+    } == {
         **STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS,
         **STAGE1_V7_NEMOTRON_MEAN_LOSS_WEIGHTS,
         "gui_syn": STAGE1_V7_GUI_SYN_MEAN_LOSS_WEIGHT,
@@ -1668,10 +1925,10 @@ def test_merged_stage_v7_adds_the_nemotron_sources(merged_stage, monkeypatch):
     assert {"pixmo_count_v2", "text_rich_doc", "plot_qa", "pixmo_clocks"} <= untouched
     for name in untouched:
         assert v7[name] == pytest.approx(base[name])
-    assert config.recipe.text_loss_share == STAGE1_V7_TEXT_LOSS_SHARE
-    assert config.dataset.target_loss_mass["text_midtraining"] == STAGE1_V7_TEXT_LOSS_SHARE
-    explicit = merged_stage.build("--recipe.visual_data=stage1_v7", "--recipe.text_loss_share=0.9")
-    assert explicit.dataset.target_loss_mass["text_midtraining"] == 0.9
+    assert config.recipe.text_loss_share == 0.9
+    assert config.dataset.target_loss_mass["text_midtraining"] == 0.9
+    explicit = merged_stage.build("--recipe.visual_data=stage1_v7", "--recipe.text_loss_share=0.88")
+    assert explicit.dataset.target_loss_mass["text_midtraining"] == 0.88
 
 
 def test_merged_stage_passes_text_document_masking(merged_stage):
@@ -1746,7 +2003,9 @@ def test_merged_stage_isolates_dead_embedding_rows(merged_stage, mixed_recipe):
         "weight_decay": 0.0,
         "scheduler_name": "embeddings",
     }
+    # Stale bare 'embeddings.weight' must never remain unprefixed.
     assert ("embeddings.weight",) not in groups
+    # *lm.embeddings.weight must appear in exactly one override group.
     assert (
         sum("*lm.embeddings.weight" in g.params for g in config.train_module.optim.group_overrides)
         == 1
@@ -1968,3 +2227,537 @@ def test_midtraining_group_overrides_pass_strict_validation(text_config):
             padding_input_token_id=pad_id,
         )
         tm.optim._validate_group_overrides_globally([wrapped_minimal], strict=True)
+
+
+def test_midtraining_defaults_and_stage1_source_settings(merged_stage, monkeypatch, tmp_path):
+    """Default midtraining config enables non-finite step skipping, disables spike skipping, uses
+    0.9 text loss share, caps sequence chunks at 4 turns, omits missing-page PDFA tasks, enables
+    connector pre-norm on fresh stacks, and sets grounding audit/negative defaults."""
+    from olmo_core.internal.vision_alignment_data import (
+        STAGE1_PDFA_SOURCES,
+        build_stage1_sa1b_points_source,
+        build_stage1_v3_sources,
+    )
+
+    from .conftest import write_caption_manifest
+
+    assert "pdfa_missing_page" not in STAGE1_PDFA_SOURCES
+    assert "pdfa_missing_page_long" not in STAGE1_PDFA_SOURCES
+
+    write_caption_manifest(tmp_path)
+    v6_sources = build_stage1_v3_sources("joint", 65536, str(tmp_path))
+    assert (
+        v6_sources["pixmo_points_v2"].filter_audit,
+        v6_sources["pixmo_points_v2"].n_easy_samples,
+        v6_sources["pixmo_points_v2"].p_paired_negatives,
+        v6_sources["pixmo_points_v2"].audit_style,
+    ) == (False, 2, 0.25, ("aux_point_count", "aux_pointing"))
+    v3_sources = build_stage1_v3_sources("joint", 65536, str(tmp_path), filter_pointing_audit=True)
+    pts = v3_sources["pixmo_points_v2"]
+    assert (pts.filter_audit, pts.n_easy_samples, pts.p_paired_negatives, pts.audit_style) == (
+        True,
+        1,
+        0.125,
+        None,
+    )
+    cnt = v3_sources["pixmo_count_v2"]
+    assert (cnt.filter_audit, cnt.audit_style) == (True, None)
+    cosyn = v3_sources["cosyn_point_v2"]
+    assert (cosyn.filter_audit, cosyn.audit_style) == (True, None)
+    assert build_stage1_sa1b_points_source(65536).n_easy_samples == 0
+    assert hasattr(v3_sources["text_rich_doc"], "p_high_res")
+    assert hasattr(v3_sources["textocr"], "p_high_res")
+
+    _stub_stage1_v3_sources(monkeypatch)
+    config = merged_stage.build(
+        "--recipe.visual_data=stage1_v7",
+        "--recipe.annotation_layout=sequence",
+        "--dataset.sources.pixmo_points_v2.max_turns_per_doc=2",
+    )
+    assert config.train_module.optim.skip_spike_steps is False
+    assert config.train_module.optim.skip_nonfinite_grad_steps is True
+    assert config.dataset.target_loss_mass["text_midtraining"] == 0.9
+    assert config.dataset.sources["dv_qa"].max_turns_per_doc == 4
+    assert config.dataset.sources["pixmo_points_v2"].max_turns_per_doc == 2
+    assert (
+        MultimodalLMConfig.molmo2_vision_stack(
+            config.model.lm, image_patch_token_id=100280
+        ).connector.pre_norm
+        is True
+    )
+    with pytest.raises(OLMoConfigurationError, match="Unknown PDFA"):
+        merged_stage.build(
+            "--recipe.visual_data=stage1_v7",
+            "--recipe.pdfa_loss_shares.pdfa_missing_page=0.02",
+            "--recipe.pdfa_mean_loss_weights.pdfa_missing_page=400.0",
+        )
+
+
+@pytest.mark.parametrize("pre_norm", [False, True])
+@pytest.mark.parametrize("pooling_type", ["attention_meanq", "none"])
+def test_connector_group_overrides_cover_all_connector_params_disjointly(pre_norm, pooling_type):
+    """Connector optimizer groups match every connector parameter disjointly under strict=True."""
+    from olmo_core.nn.transformer import TransformerConfig
+    from olmo_core.nn.vision.connector import ImagePoolingType
+    from olmo_core.optim.multimodal_optimizer import MultimodalOLMoDDPOptimizerConfig
+
+    vision = VisionEncoderConfig(
+        image_default_input_size=(28, 28),
+        image_patch_size=14,
+        image_emb_dim=32,
+        image_num_heads=2,
+        image_num_key_value_heads=2,
+        image_num_layers=1,
+        image_head_dim=16,
+        image_mlp_dim=64,
+        image_num_pos=5,
+    )
+    lm = TransformerConfig.olmo2_1M(vocab_size=64)
+    connector_cfg = VisionConnectorConfig.from_vision_encoder(
+        vision,
+        output_dim=lm.d_model,
+        mlp_hidden_size=32,
+        pre_norm=pre_norm,
+        pooling_type=ImagePoolingType(pooling_type),
+    )
+    model = MultimodalLMConfig(
+        lm=lm, vision=vision, connector=connector_cfg, image_patch_token_id=1
+    ).build(init_device="cpu")
+    optim_cfg = MultimodalOLMoDDPOptimizerConfig(
+        lr=1e-4,
+        weight_decay=0.1,
+        group_overrides=vision_alignment.connector_group_overrides(connector_cfg, 1e-4),
+    )
+    groups = optim_cfg.build_groups([model], strict=True)
+    connector_groups = [g for g in groups if g.get("scheduler_name") == "connector"]
+    matched = [name for g in connector_groups for name in g["named_params"]]
+    expected = {f"connector.{name}" for name, _ in model.connector.named_parameters()}
+    assert len(matched) == len(set(matched))  # strictly disjoint
+    assert set(matched) == expected  # exhaustive
+    by_wd = {g["weight_decay"]: set(g["named_params"]) for g in connector_groups}
+    assert all(name.endswith(".weight") and "norm" not in name for name in by_wd[0.01])
+    if 0.0 in by_wd:
+        assert all(name.endswith(".bias") or "norm" in name for name in by_wd[0.0])
+    else:
+        assert not pre_norm and pooling_type == "none"
+
+
+def test_extra_loss_shares_wiring_and_layout(merged_stage, monkeypatch):
+    """Extended stage-1 visual sources wire into stage1_v7, honor annotation_layout and
+    high_res_share, and reject invalid/missing means or unknown names."""
+    from olmo_core.internal.vision_alignment_data import (
+        STAGE1_EXTRA_SOURCES,
+        build_stage1_extra_sources,
+    )
+
+    extras = build_stage1_extra_sources(65536)
+    assert tuple(extras) == STAGE1_EXTRA_SOURCES
+    assert extras["doclingmatix"].independent_turns is True
+    assert extras["doclingmatix"].image_label_prefix == "Page "
+    assert extras["pubtables_full_docs"].independent_turns is True
+    assert extras["pubtables_full_docs"].image_label_prefix == "Page "
+    assert extras["pubtables_full_docs"].style is None
+    assert extras["lvis_points"].n_easy_samples == 2
+    assert extras["localized_narratives"].style == "localized_narrative"
+    assert extras["pixmo_multi_points_v2"].filter_audit is True
+    assert extras["cosyn_derender"].branches_column == "branches"
+    assert extras["datikz_v4"].branches_column == "branches"
+    assert extras["chartnet_core"].branches_column == "branches"
+    assert extras["chartnet_core"].dataset_path.endswith("chartnet/core_permissive_1m")
+    assert extras["chartnet_multichart"].branches_column == "branches"
+    assert "chartnet_human" not in extras
+    assert extras["omniscience_captions"].keep_rows_path is not None
+    assert extras["inaturalist"].strip_text_tags is False
+
+    _stub_stage1_v3_sources(monkeypatch)
+    extras_spec = {
+        "doclingmatix": (0.01, 420.0),
+        "pubtables_full_docs": (0.02, 1800.0),
+        "cosyn_derender": (0.03, 550.0),
+        "lvis_points": (0.03, 180.0),
+        "olmocr_synthmix": (0.01, 620.0),
+    }
+    high_res = ("cosyn_derender", "lvis_points", "olmocr_synthmix")
+    overrides = [
+        "--recipe.visual_data=stage1_v7",
+        "--recipe.annotation_layout=branched",
+        *(
+            flag
+            for name, (share, mean) in extras_spec.items()
+            for flag in (
+                f"--recipe.extra_loss_shares.{name}={share}",
+                f"--recipe.extra_mean_loss_weights.{name}={mean}",
+            )
+        ),
+        *(f"--recipe.high_res_share.{name}=0.3" for name in high_res),
+    ]
+    config = merged_stage.build(*overrides)
+    for name in ("doclingmatix", "pubtables_full_docs", "cosyn_derender", "lvis_points"):
+        assert config.dataset.sources[name].annotation_sampling == "all"
+    for name in high_res:
+        assert config.dataset.sources[name].p_high_res == pytest.approx(0.3)
+    assert config.dataset.mean_loss_weight["cosyn_derender"] == pytest.approx(550.0)
+    assert config.dataset.target_loss_mass["lvis_points"] == pytest.approx(0.1 * 0.03)
+
+    for bad_overrides, match in (
+        (
+            [
+                "--recipe.extra_loss_shares.no_such_source=0.01",
+                "--recipe.extra_mean_loss_weights.no_such_source=100.0",
+            ],
+            "Unknown Extra visual sources",
+        ),
+        (["--recipe.extra_loss_shares.cosyn_derender=0.01"], "extra_mean_loss_weights is missing"),
+        (
+            ["--recipe.extra_mean_loss_weights.cosyn_derender=550.0"],
+            "extra_loss_shares does not have",
+        ),
+        (
+            [
+                "--recipe.extra_loss_shares.cosyn_derender=0.01",
+                "--recipe.extra_mean_loss_weights.cosyn_derender=0.0",
+            ],
+            "must be positive",
+        ),
+    ):
+        with pytest.raises(OLMoConfigurationError, match=match):
+            merged_stage.build("--recipe.visual_data=stage1_v7", *bad_overrides)
+
+
+def test_stage1_v6_hero_run_options(merged_stage, mixed_recipe, monkeypatch, tmp_path):
+    """``stage1_v6`` retains v6 pointing defaults and calibrated means while supporting both
+    v8 layout/infra options and legacy v6 hero overrides."""
+    from olmo_core.internal.vision_alignment_data import (
+        STAGE1_V3_DOCUMENTS_FILTERED_POINTING_MEAN_LOSS_WEIGHTS,
+        STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS,
+        STAGE1_V3_FILTERED_POINTING_MEAN_LOSS_WEIGHTS,
+        STAGE1_V3_MEAN_LOSS_WEIGHTS,
+        STAGE1_V3_SOURCES,
+        STAGE1_V6_LOSS_TARGETS,
+        build_stage1_v3_sources,
+    )
+
+    from .conftest import write_caption_manifest
+
+    write_caption_manifest(tmp_path)
+    monkeypatch.setattr(vision_midtraining, "build_stage1_v3_sources", build_stage1_v3_sources)
+
+    v6 = merged_stage.build(
+        "--recipe.visual_data=stage1_v6",
+        f"--recipe.alignment_artifact_root={tmp_path}",
+    )
+    visual = {k: v for k, v in v6.dataset.sources.items() if k != "text_midtraining"}
+    assert set(visual) == set(STAGE1_V3_SOURCES)
+    pts = visual["pixmo_points_v2"]
+    assert (pts.filter_audit, pts.n_easy_samples, pts.p_paired_negatives, pts.audit_style) == (
+        False,
+        2,
+        0.25,
+        ("aux_point_count", "aux_pointing"),
+    )
+    assert pts.annotation_sampling == "documents"
+    assert v6.model.splice_before_embedding_norm is False
+    assert v6.dataset.target_loss_mass["text_midtraining"] == pytest.approx(0.9)
+    for name, share in STAGE1_V6_LOSS_TARGETS.items():
+        assert v6.dataset.target_loss_mass[name] == pytest.approx(0.1 * share)
+    assert {k: v for k, v in v6.dataset.mean_loss_weight.items() if k != "text_midtraining"} == (
+        STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS
+    )
+    # stage1_v6 retains legacy 2x connector LR / 0.0 WD out of the box.
+    v6_lm_lr = v6.train_module.optim.lr
+    v6_conn = [
+        g
+        for g in v6.train_module.optim.group_overrides
+        if g.opts.get("scheduler_name") == "connector"
+    ]
+    assert len(v6_conn) == 1 and v6_conn[0].params == ["*connector.*"]
+    assert v6_conn[0].opts == {
+        "lr": pytest.approx(2.0 * v6_lm_lr),
+        "weight_decay": 0.0,
+        "scheduler_name": "connector",
+    }
+
+    # stage1_v6 also supports branched layout, opt-in pointing audit filtering, and v8 connector
+    # / model / optimizer overrides.
+    v6_override = merged_stage.build(
+        "--recipe.visual_data=stage1_v6",
+        f"--recipe.alignment_artifact_root={tmp_path}",
+        "--recipe.annotation_layout=branched",
+        "--recipe.filter_pointing_audit=true",
+        "--recipe.connector_lr_scale=1.0",
+        "--recipe.connector_weight_decay=0.01",
+        "--model.bidirectional_image_attention=false",
+        "--model.splice_before_embedding_norm=false",
+        "--train_module.optim.skip_spike_steps=true",
+    )
+    assert v6_override.dataset.sources["pixmo_points_v2"].annotation_sampling == "all"
+    assert v6_override.dataset.sources["pixmo_points_v2"].filter_audit is True
+    assert {
+        k: v for k, v in v6_override.dataset.mean_loss_weight.items() if k != "text_midtraining"
+    } == {
+        **STAGE1_V3_DOCUMENTS_MEAN_LOSS_WEIGHTS,
+        **STAGE1_V3_DOCUMENTS_FILTERED_POINTING_MEAN_LOSS_WEIGHTS,
+    }
+    # One-annotation stage1_v3 with filter_pointing_audit=true installs filtered one-annotation
+    # pointing means; dropping a pointing source via visual_loss_share_scale removes its mean.
+    v3_filtered = merged_stage.build(
+        "--recipe.visual_data=stage1_v3",
+        f"--recipe.alignment_artifact_root={tmp_path}",
+        "--recipe.filter_pointing_audit=true",
+    )
+    assert {
+        k: v for k, v in v3_filtered.dataset.mean_loss_weight.items() if k != "text_midtraining"
+    } == {
+        **STAGE1_V3_MEAN_LOSS_WEIGHTS,
+        **STAGE1_V3_FILTERED_POINTING_MEAN_LOSS_WEIGHTS,
+    }
+    v3_pruned = merged_stage.build(
+        "--recipe.visual_data=stage1_v3",
+        f"--recipe.alignment_artifact_root={tmp_path}",
+        "--recipe.filter_pointing_audit=true",
+        "--recipe.visual_loss_share_scale.pixmo_points_v2=0.0",
+    )
+    assert "pixmo_points_v2" not in v3_pruned.dataset.sources
+    assert "pixmo_points_v2" not in v3_pruned.dataset.mean_loss_weight
+    assert v6_override.model.bidirectional_image_attention is False
+    assert v6_override.model.splice_before_embedding_norm is False
+    assert v6_override.train_module.optim.skip_spike_steps is True
+    override_groups = {
+        tuple(g.params): g.opts
+        for g in v6_override.train_module.optim.group_overrides
+        if g.opts.get("scheduler_name") == "connector"
+    }
+    assert override_groups[("*connector.pooling.*.weight", "*connector.projector.*")] == {
+        "lr": pytest.approx(v6_lm_lr),
+        "weight_decay": 0.01,
+        "scheduler_name": "connector",
+    }
+    assert override_groups[("*connector.pooling.*.bias",)] == {
+        "lr": pytest.approx(v6_lm_lr),
+        "weight_decay": 0.0,
+        "scheduler_name": "connector",
+    }
+
+    # stage1_v7 defaults filter_pointing_audit=True and v8 connector settings (1x LR, 0.01 WD).
+    v7 = merged_stage.build(
+        "--recipe.visual_data=stage1_v7",
+        f"--recipe.alignment_artifact_root={tmp_path}",
+    )
+    assert v7.dataset.sources["pixmo_points_v2"].filter_audit is True
+    v7_lm_lr = v7.train_module.optim.lr
+    v7_groups = {
+        tuple(g.params): g.opts
+        for g in v7.train_module.optim.group_overrides
+        if g.opts.get("scheduler_name") == "connector"
+    }
+    assert v7_groups[("*connector.pooling.*.weight", "*connector.projector.*")] == {
+        "lr": pytest.approx(v7_lm_lr),
+        "weight_decay": 0.01,
+        "scheduler_name": "connector",
+    }
+    assert v7_groups[("*connector.pooling.*.bias",)] == {
+        "lr": pytest.approx(v7_lm_lr),
+        "weight_decay": 0.0,
+        "scheduler_name": "connector",
+    }
+
+    for override, match in (
+        ("--recipe.connector_lr_scale=-1.0", "finite and nonnegative"),
+        ("--recipe.connector_lr_scale=true", "numeric"),
+        ("--recipe.connector_weight_decay=-0.01", "finite and nonnegative"),
+        ("--recipe.connector_weight_decay=false", "numeric"),
+        ("--recipe.filter_pointing_audit=true", "stage1_v3 to stage1_v7"),
+    ):
+        with pytest.raises(OLMoConfigurationError, match=match):
+            mixed_recipe.build(override)
+
+
+def test_parent_pre_norm_without_splice_field_requires_explicit_override(mixed_recipe, tmp_path):
+    """A pre-field v8 alignment parent (connector.pre_norm=True, splice_before_embedding_norm
+    absent) refuses to silently default to post-norm splicing unless overridden explicitly."""
+    parent_dir = tmp_path / "legacy-v8-parent" / "step3500"
+    parent_dir.mkdir(parents=True)
+    cfg = json.loads((mixed_recipe.parent / "config.json").read_text())
+    cfg["model"]["connector"]["pre_norm"] = True
+    cfg["model"].pop("splice_before_embedding_norm", None)
+    (parent_dir / "config.json").write_text(json.dumps(cfg))
+
+    with pytest.raises(OLMoConfigurationError, match="splice_before_embedding_norm"):
+        mixed_recipe.build(f"--recipe.parent_checkpoint={parent_dir}")
+
+    pre_norm = mixed_recipe.build(
+        f"--recipe.parent_checkpoint={parent_dir}",
+        "--model.splice_before_embedding_norm=true",
+    )
+    assert pre_norm.model.splice_before_embedding_norm is True
+
+    post_norm = mixed_recipe.build(
+        f"--recipe.parent_checkpoint={parent_dir}",
+        "--model.splice_before_embedding_norm=false",
+    )
+    assert post_norm.model.splice_before_embedding_norm is False
+
+
+def test_combined_added_visual_source_groups_preserve_requested_shares(merged_stage, monkeypatch):
+    """Combining PDFA, SA-1B, shard, and extra visual source families preserves every family's
+    requested visual loss share verbatim, scales the base mixture once, and rejects over-budget or
+    colliding combinations."""
+    _stub_stage1_v3_sources(monkeypatch)
+    base = merged_stage.build("--recipe.visual_data=stage1_v7")
+    combined = merged_stage.build(
+        "--recipe.visual_data=stage1_v7",
+        "--recipe.pdfa_loss_shares.pdfa_page_ocr=0.10",
+        "--recipe.pdfa_mean_loss_weights.pdfa_page_ocr=500.0",
+        "--recipe.sa1b_points_loss_share=0.05",
+        "--recipe.sa1b_points_mean_loss_weight=120.0",
+        "--recipe.shard_sources.docgenome_eq=/data/docgenome",
+        "--recipe.shard_loss_shares.docgenome_eq=0.10",
+        "--recipe.shard_mean_loss_weights.docgenome_eq=45.0",
+        "--recipe.extra_loss_shares.docci=0.15",
+        "--recipe.extra_mean_loss_weights.docci=300.0",
+    )
+    mass, base_mass = combined.dataset.target_loss_mass, base.dataset.target_loss_mass
+    visual = 1.0 - mass["text_midtraining"]
+    assert mass["text_midtraining"] == pytest.approx(base_mass["text_midtraining"])
+    assert mass["pdfa_page_ocr"] == pytest.approx(0.10 * visual)
+    assert mass["sa1b_points"] == pytest.approx(0.05 * visual)
+    assert mass["docgenome_eq"] == pytest.approx(0.10 * visual)
+    assert mass["docci"] == pytest.approx(0.15 * visual)
+    # Base sources scale once by 1 - (0.10 + 0.05 + 0.10 + 0.15) = 0.60.
+    for name, share in base_mass.items():
+        if name != "text_midtraining":
+            assert mass[name] == pytest.approx(0.60 * share)
+    assert sum(mass.values()) == pytest.approx(1.0)
+
+    # Combined added shares >= 1.0 across families are rejected.
+    with pytest.raises(OLMoConfigurationError, match="less than one"):
+        merged_stage.build(
+            "--recipe.visual_data=stage1_v7",
+            "--recipe.pdfa_loss_shares.pdfa_page_ocr=0.60",
+            "--recipe.pdfa_mean_loss_weights.pdfa_page_ocr=500.0",
+            "--recipe.extra_loss_shares.docci=0.50",
+            "--recipe.extra_mean_loss_weights.docci=300.0",
+        )
+
+    # Cross-family name collisions (e.g. a shard reusing a PDFA or extra source name) are rejected.
+    for colliding, match in (
+        (
+            [
+                "--recipe.pdfa_loss_shares.pdfa_page_ocr=0.05",
+                "--recipe.pdfa_mean_loss_weights.pdfa_page_ocr=500.0",
+                "--recipe.shard_sources.pdfa_page_ocr=/data/shards",
+                "--recipe.shard_loss_shares.pdfa_page_ocr=0.05",
+                "--recipe.shard_mean_loss_weights.pdfa_page_ocr=45.0",
+            ],
+            "already sources",
+        ),
+        (
+            [
+                "--recipe.shard_sources.docci=/data/shards",
+                "--recipe.shard_loss_shares.docci=0.05",
+                "--recipe.shard_mean_loss_weights.docci=45.0",
+                "--recipe.extra_loss_shares.docci=0.05",
+                "--recipe.extra_mean_loss_weights.docci=300.0",
+            ],
+            "already in the recipe",
+        ),
+    ):
+        with pytest.raises(OLMoConfigurationError, match=match):
+            merged_stage.build("--recipe.visual_data=stage1_v7", *colliding)
+
+
+def test_merged_stage_nemotron_keep_rows_requires_recalibration(merged_stage, monkeypatch):
+    """``--recipe.nemotron_keep_rows.<source>=<path>`` requires explicit updated
+    ``dataset.mean_loss_weight.<source>`` for kept filtered sources."""
+    names = _stub_stage1_v3_sources(monkeypatch)
+    keep_path = "/data/nemotron_babyvision.keep_rows.json"
+
+    # Filtering without supplying an updated mean is refused.
+    with pytest.raises(OLMoConfigurationError, match="Supply calibrated dataset.mean_loss_weight"):
+        merged_stage.build(
+            "--recipe.visual_data=stage1_v7",
+            f"--recipe.nemotron_keep_rows.nemotron_babyvision={keep_path}",
+        )
+
+    # Supplying the calibrated mean succeeds and wires keep_rows_path.
+    cfg = merged_stage.build(
+        "--recipe.visual_data=stage1_v7",
+        f"--recipe.nemotron_keep_rows.nemotron_babyvision={keep_path}",
+        "--dataset.mean_loss_weight.nemotron_babyvision=412.5",
+    )
+    assert cfg.dataset.sources["nemotron_babyvision"].keep_rows_path == keep_path
+    assert cfg.dataset.mean_loss_weight["nemotron_babyvision"] == pytest.approx(412.5)
+
+    # Pruning the filtered source (scale=0) or clearing keep_rows_path back to None needs no mean.
+    pruned = merged_stage.build(
+        "--recipe.visual_data=stage1_v7",
+        f"--recipe.nemotron_keep_rows.nemotron_babyvision={keep_path}",
+        "--recipe.visual_loss_share_scale.nemotron_babyvision=0.0",
+    )
+    assert "nemotron_babyvision" not in pruned.dataset.sources
+    cleared = merged_stage.build(
+        "--recipe.visual_data=stage1_v7",
+        f"--recipe.nemotron_keep_rows.nemotron_babyvision={keep_path}",
+        "--dataset.sources.nemotron_babyvision.keep_rows_path=null",
+    )
+    assert cleared.dataset.sources["nemotron_babyvision"].keep_rows_path is None
+
+    # Invalid source names, non-Nemotron sources, empty paths, and non-stage1_v7 data fail.
+    for overrides, match in (
+        (
+            [
+                "--recipe.visual_data=stage1_v7",
+                f"--recipe.nemotron_keep_rows.no_such={keep_path}",
+            ],
+            "no Nemotron source 'no_such'",
+        ),
+        (
+            [
+                "--recipe.visual_data=stage1_v7",
+                f"--recipe.nemotron_keep_rows.{names[0]}={keep_path}",
+            ],
+            f"no Nemotron source '{names[0]}'",
+        ),
+        (
+            ["--recipe.visual_data=stage1_v7", "--recipe.nemotron_keep_rows.nemotron_babyvision="],
+            "non-empty file path",
+        ),
+        (
+            [
+                "--recipe.visual_data=stage1_v6",
+                f"--recipe.nemotron_keep_rows.nemotron_babyvision={keep_path}",
+            ],
+            "no Nemotron source",
+        ),
+    ):
+        with pytest.raises(OLMoConfigurationError, match=match):
+            merged_stage.build(*overrides)
+
+
+def test_midtraining_connector_cli_overrides_reconcile_optimizer_groups(merged_stage, monkeypatch):
+    """Component CLI overrides on ``model.connector`` rebuild connector optimizer groups on
+    ``stage1_v7``, and ``connector_lr_scale=0`` uses ``ConstantScheduler`` safely."""
+    from olmo_core.optim import ConstantScheduler
+
+    _stub_stage1_v3_sources(monkeypatch)
+    cfg = merged_stage.build(
+        "--recipe.visual_data=stage1_v7",
+        "--model.connector.pooling_type=none",
+        "--model.connector.pre_norm=true",
+    )
+    conn_groups = [
+        (g.params, g.opts)
+        for g in cfg.train_module.optim.group_overrides
+        if g.opts.get("scheduler_name") == "connector"
+    ]
+    assert [params for params, _ in conn_groups] == [
+        ["*connector.projector.*"],
+        ["*connector.input_norm.*"],
+    ]
+
+    zero_conn = merged_stage.build(
+        "--recipe.visual_data=stage1_v7",
+        "--recipe.connector_lr_scale=0",
+    )
+    assert isinstance(zero_conn.train_module.scheduler.schedulers["connector"], ConstantScheduler)
+    assert zero_conn.train_module.scheduler.schedulers["connector"].get_lr(0.0, 0, 1000) == 0.0

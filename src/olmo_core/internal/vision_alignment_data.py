@@ -610,6 +610,25 @@ revision), measured 2026-10-20. Documents per draw: PixMo-Points 15.5, PlotQA 20
 DVQA 11.4, CoSyn QA 6.3-9.5, CoSyn point 4.5, text-rich captions 3. Remeasured 2026-11-02 with
 ``tokenizer.json``'s split (up to 6.1% lower than with the earlier split)."""
 
+STAGE1_V3_FILTERED_POINTING_MEAN_LOSS_WEIGHTS: dict[str, float] = {
+    "pixmo_points_v2": 26.3125,
+    "pixmo_count_v2": 36.984375,
+    "cosyn_point_v2": 21.4140625,
+}
+"""Calibration of the three pointing sources under ``filter_pointing_audit=True`` with one
+annotation per example (``annotation_sampling="one"``; identical at 8,192 and 65,536 tokens).
+Same probe (128 rows per source, seed 0, dolma2 at the pinned revision)."""
+
+STAGE1_V3_DOCUMENTS_FILTERED_POINTING_MEAN_LOSS_WEIGHTS: dict[str, float] = {
+    "pixmo_points_v2": 254.40625,
+    "pixmo_count_v2": 36.984375,
+    "cosyn_point_v2": 82.703125,
+}
+"""Calibration of the three pointing sources under ``filter_pointing_audit=True`` in documents mode
+(``annotation_sampling="documents"``, 65,536 tokens; audit-failed annotations filtered and
+PixMo-Points v2 negative sampling halved). Same probe (128 rows per source, seed 0, dolma2 at the
+pinned revision)."""
+
 STAGE1_V5_POINTING_SCALE: float = 32.64 / 39.39
 """PixMo-Points v2 tokens per unit of loss with one annotation per example (32.64: the v3 merged
 stage's logged draws, 4,181 steps) over every annotation as a document (39.39: the documents
