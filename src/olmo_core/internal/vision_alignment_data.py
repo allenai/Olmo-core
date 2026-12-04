@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from math import isfinite
 from pathlib import Path
 from typing import Any, Callable, Collection, Sequence
 
@@ -262,6 +263,45 @@ def _stage1_document_common(sequence_length: int) -> dict[str, Any]:
     }
 
 
+def _build_stage1_caption_sources(
+    sequence_length: int,
+    artifact_root: str = DEFAULT_ALIGNMENT_ARTIFACT_ROOT,
+    *,
+    split: str = "train",
+    seed: int = _STAGE1_V3_SEED,
+    output_names: tuple[str, str] = ("pixmo_caption", "pixmo_transcript"),
+) -> dict[str, Config]:
+    import json
+
+    from olmo_core.data.multimodal.alignment import MultimodalSourceConfig
+
+    common = _stage1_document_common(sequence_length)
+    root = Path(artifact_root)
+    selection_root = root / "perception-provenance-v2"
+    with (selection_root / "vision-alignment-perception-provenance.json").open() as stream:
+        manifest = json.load(stream)
+    specs: tuple[tuple[str, str, dict[str, Any]], ...] = (
+        (output_names[0], "pixmo_caption", {"mode": "caption"}),
+        (output_names[1], "pixmo_transcript", {"mode": "transcript", "require_transcript": True}),
+    )
+    out: dict[str, Config] = {}
+    for out_name, source_name, kwargs in specs:
+        selection = manifest["sources"][source_name][split]
+        out[out_name] = MultimodalSourceConfig(
+            dataset=PixMoCapDatasetConfig(
+                dataset_path=str(root / "pixmo-cap-content-disjoint-v1/dataset"),
+                split=selection["physical_split"],
+                require_split=True,
+                style_tag=True,
+                seed=seed,
+                **kwargs,
+                **common,
+            ),
+            selection_path=str(selection_root / selection["selection"]["path"]),
+        )
+    return out
+
+
 def build_stage1_v3_sources(
     phase: str,
     sequence_length: int,
@@ -297,10 +337,7 @@ def build_stage1_v3_sources(
         v2 negative sampling rates.
     :returns: Dataset configs keyed by source name, in :data:`STAGE1_V3_SOURCES` order.
     """
-    import json
-
     from olmo_core.data.multimodal.academic_dataset import Stage1AcademicDatasetConfig
-    from olmo_core.data.multimodal.alignment import MultimodalSourceConfig
     from olmo_core.data.multimodal.mixtures.ocr import (
         OCR_TAR_SOURCES,
         OLMOCR_MIX_SOURCES,
@@ -326,33 +363,9 @@ def build_stage1_v3_sources(
     if phase not in ("perception", "joint"):
         raise ValueError(f"Stage-1 v3 data is for the perception and joint phases, not {phase!r}")
     common = _stage1_document_common(sequence_length)
-    root = Path(artifact_root)
-    # The caption sources read the prepared caption selection, as the alignment sources do.
-    selection_root = root / "perception-provenance-v2"
-    with (selection_root / "vision-alignment-perception-provenance.json").open() as stream:
-        manifest = json.load(stream)
-
-    def caption_source(name: str, **kwargs: Any) -> Config:
-        selection = manifest["sources"][name]["train"]
-        return MultimodalSourceConfig(
-            dataset=PixMoCapDatasetConfig(
-                dataset_path=str(root / "pixmo-cap-content-disjoint-v1/dataset"),
-                split=selection["physical_split"],
-                require_split=True,
-                style_tag=True,
-                seed=_STAGE1_V3_SEED,
-                **kwargs,
-                **common,
-            ),
-            selection_path=str(selection_root / selection["selection"]["path"]),
-        )
-
     pointing_audit_style = None if filter_pointing_audit else ("aux_point_count", "aux_pointing")
     sources: dict[str, Config] = {
-        "pixmo_caption": caption_source("pixmo_caption", mode="caption"),
-        "pixmo_transcript": caption_source(
-            "pixmo_transcript", mode="transcript", require_transcript=True
-        ),
+        **_build_stage1_caption_sources(sequence_length, artifact_root),
         "pixmo_points_v2": PixMoPointsV2DatasetConfig(
             p_paired_negatives=0.125 if filter_pointing_audit else 0.25,
             n_easy_samples=1 if filter_pointing_audit else 2,
@@ -403,36 +416,13 @@ def build_stage1_v3_validation_sources(
     :param sequence_length: Maximum serialized example length.
     :param artifact_root: Directory with the prepared alignment caption dataset and selections.
     """
-    import json
-
-    from olmo_core.data.multimodal.alignment import MultimodalSourceConfig
-
-    root = Path(artifact_root)
-    selection_root = root / "perception-provenance-v2"
-    with (selection_root / "vision-alignment-perception-provenance.json").open() as stream:
-        manifest = json.load(stream)
-    out: dict[str, Config] = {}
-    for name, source, kwargs in (
-        ("v3_long_caption", "pixmo_caption", {"mode": "caption"}),
-        ("v3_transcript", "pixmo_transcript", {"mode": "transcript", "require_transcript": True}),
-    ):
-        selection = manifest["sources"][source]["validation"]
-        out[name] = MultimodalSourceConfig(
-            dataset=PixMoCapDatasetConfig(
-                dataset_path=str(root / "pixmo-cap-content-disjoint-v1/dataset"),
-                split=selection["physical_split"],
-                require_split=True,
-                style_tag=True,
-                max_crops=8,
-                max_sequence_length=sequence_length,
-                loss_token_weighting="none",
-                message_format="document",
-                seed=0,
-                **kwargs,
-            ),
-            selection_path=str(selection_root / selection["selection"]["path"]),
-        )
-    return out
+    return _build_stage1_caption_sources(
+        sequence_length,
+        artifact_root,
+        split="validation",
+        seed=0,
+        output_names=("v3_long_caption", "v3_transcript"),
+    )
 
 
 STAGE1_V3_EXAMPLE_RATES: dict[str, float] = {
@@ -1560,3 +1550,264 @@ def scale_visual_loss_shares(
     if total <= 0:
         raise ValueError("Scaling removed every visual source")
     return {name: share / total for name, share in scaled.items()}
+
+
+# ---------------------------------------------------------------------------------------------
+# Shared visual-source mutation helpers
+# ---------------------------------------------------------------------------------------------
+
+_UNSET = object()
+
+
+def parse_shard_kinds(kinds: str | Sequence[str] | None) -> tuple[str, ...] | None:
+    """Parse shard row kinds from a comma-separated string or sequence of non-empty names."""
+    if kinds is None:
+        return None
+    if isinstance(kinds, str):
+        parsed = tuple(kind.strip() for kind in kinds.split(","))
+    elif isinstance(kinds, Sequence) and not isinstance(kinds, (bytes, bytearray)):
+        if not all(isinstance(kind, str) for kind in kinds):
+            raise ValueError("kinds must contain only strings")
+        parsed = tuple(kind.strip() for kind in kinds)
+    else:
+        raise ValueError("kinds must be a comma-separated string or sequence of kind names")
+    if not parsed or not all(parsed):
+        raise ValueError("kinds must be a non-empty comma-separated list of kinds")
+    return parsed
+
+
+def set_annotation_sampling(
+    sources: dict[str, Any],
+    sampling: str,
+    *,
+    only_current: str | None = None,
+    max_turns_per_doc: Any = _UNSET,
+) -> None:
+    """Set ``annotation_sampling`` (and optionally ``max_turns_per_doc``) on multi-annotation
+    sources in ``sources``."""
+    for source in sources.values():
+        config = getattr(source, "dataset", source)  # unwrap MultimodalSourceConfig
+        if not hasattr(config, "annotation_sampling"):
+            continue
+        if only_current is not None and getattr(config, "annotation_sampling") != only_current:
+            continue
+        setattr(config, "annotation_sampling", sampling)
+        if max_turns_per_doc is not _UNSET and hasattr(config, "max_turns_per_doc"):
+            setattr(config, "max_turns_per_doc", max_turns_per_doc)
+
+
+def apply_nemotron_caption_overrides(
+    sources: dict[str, Any],
+    overrides: dict[str, str],
+    *,
+    verify_files: bool = False,
+    error_cls: type[Exception] = ValueError,
+    prefix: str = "nemotron_caption_overrides",
+) -> None:
+    """Apply recaption override paths to named Nemotron sources in ``sources``."""
+    for name, path in overrides.items():
+        if name not in sources:
+            raise error_cls(f"{prefix}: no Nemotron source {name!r}")
+        config = getattr(sources[name], "dataset", sources[name])
+        if not hasattr(config, "caption_overrides"):
+            raise error_cls(f"{prefix}: no Nemotron source {name!r}")
+        if not isinstance(path, str) or not path:
+            raise error_cls(f"{prefix}.{name}: {path!r} is not a file")
+        if verify_files and not Path(path).is_file():
+            raise error_cls(f"{prefix}.{name}: {path!r} is not a file")
+        setattr(config, "caption_overrides", path)
+
+
+def apply_high_res_share(
+    sources: dict[str, Any],
+    high_res_share: dict[str, float],
+    high_res_max_crops: int,
+    *,
+    error_cls: type[Exception] = ValueError,
+    prefix: str = "high_res_share",
+) -> None:
+    """Set per-source ``p_high_res`` and ``high_res_max_crops`` on named visual sources."""
+    if (
+        isinstance(high_res_max_crops, bool)
+        or not isinstance(high_res_max_crops, int)
+        or high_res_max_crops < 1
+    ):
+        raise error_cls(f"high_res_max_crops must be a positive integer, got {high_res_max_crops}")
+    for name, share in high_res_share.items():
+        if name not in sources:
+            raise error_cls(f"{prefix}: no visual source {name!r} in this recipe")
+        config = getattr(sources[name], "dataset", sources[name])
+        if not hasattr(config, "p_high_res") or not hasattr(config, "high_res_max_crops"):
+            raise error_cls(f"{prefix}: source {name!r} has no high-resolution option")
+        if isinstance(share, bool) or not isinstance(share, (int, float)):
+            raise error_cls(f"{prefix}.{name} must be numeric, got {share!r}")
+        share_f = float(share)
+        if not isfinite(share_f) or not 0.0 <= share_f <= 1.0:
+            raise error_cls(f"{prefix}.{name} must be in [0, 1], got {share}")
+        setattr(config, "p_high_res", share_f)
+        setattr(config, "high_res_max_crops", high_res_max_crops)
+
+
+# ---------------------------------------------------------------------------------------------
+# Stage-1 v8 vision alignment data (``--recipe.data=stage1_v8``)
+# ---------------------------------------------------------------------------------------------
+
+STAGE1_V8_BRIDGE_SOURCES: tuple[str, ...] = (
+    "pixmo_caption",
+    "pixmo_transcript",
+)
+"""Caption and transcript sources for the v8 alignment bridge, using ``long_caption:`` /
+``transcript:`` prompts and ``loss_token_weighting="none"``."""
+
+STAGE1_V8_BRIDGE_LOSS_TARGETS: dict[str, float] = {
+    "pixmo_caption": 0.70,
+    "pixmo_transcript": 0.30,
+}
+"""Default per-source loss-mass shares for the v8 alignment bridge."""
+
+STAGE1_V8_ALIGN_DROPPED_V7_BASE: tuple[str, ...] = (
+    "dv_qa",
+    "figure_qa",
+    "plot_qa",
+    "cosyn_chemical_exp",
+    "cosyn_music_exp",
+    "nemotron_cc3m",
+    "nemotron_ecd",
+    "nemotron_raven",
+    "nemotron_textcaps",
+    "nemotron_babyvision",
+    "nemotron_deepvision",
+    "nemotron_fintabnet",
+    "nemotron_hopchain",
+)
+"""Stage-1 v7 base sources excluded from v8 vision alignment."""
+
+STAGE1_V8_ALIGN_EXTRA_SOURCES: tuple[str, ...] = (
+    "lvis_points",
+    "pixmo_multi_points_v2",
+    "localized_narratives",
+    "docci",
+    "cosyn_derender",
+    "datikz_v4",
+    "chartnet_core",
+    "omniscience_captions",
+    "arxivcap_clean",
+    "inaturalist",
+    "gldv2",
+    "olmocr_synthmix",
+    "nemotron_wiki_en",
+    "nemotron_sparsetables",
+)
+"""Extended visual sources included in v8 joint alignment."""
+
+STAGE1_V8_ALIGN_PDFA_SOURCES: tuple[str, ...] = ("pdfa_page_ocr",)
+"""Single-page PDFA OCR source included in v8 joint alignment."""
+
+
+def build_stage1_v8_bridge_sources(
+    sequence_length: int,
+    artifact_root: str = DEFAULT_ALIGNMENT_ARTIFACT_ROOT,
+    *,
+    split: str = "train",
+) -> dict[str, Config]:
+    """Configure v8 bridge caption sources with ``style_tag=True`` and
+    ``loss_token_weighting="none"``.
+
+    :param sequence_length: Maximum serialized example length.
+    :param artifact_root: Directory with the prepared alignment caption selections.
+    :param split: ``"train"`` or ``"validation"``.
+    """
+    if sequence_length <= 0:
+        raise ValueError("sequence_length must be positive")
+    if split == "validation":
+        return build_stage1_v8_validation_sources(sequence_length, artifact_root)
+    if split != "train":
+        raise ValueError(f"Unknown alignment split {split!r}")
+    return _build_stage1_caption_sources(sequence_length, artifact_root)
+
+
+def build_stage1_v8_joint_sources(
+    sequence_length: int,
+    artifact_root: str = DEFAULT_ALIGNMENT_ARTIFACT_ROOT,
+    *,
+    sa1b_points_dir: str | None = None,
+    extra_data_root: str | None = None,
+    shard_sources: dict[str, dict[str, Any]] | None = None,
+    nemotron_caption_overrides: dict[str, str] | None = None,
+    high_res_share: dict[str, float] | None = None,
+    high_res_max_crops: int = 24,
+    annotation_sampling: str = "all",
+) -> dict[str, Config]:
+    """Configure visual sources for v8 joint alignment.
+
+    Combines retained stage-1 v7 base sources, single-page PDFA OCR, SA-1B concept points,
+    extended visual sources (:data:`STAGE1_V8_ALIGN_EXTRA_SOURCES`), and optional image-text
+    shard sources. Multi-annotation sources use ``annotation_sampling`` (``"all"`` by default).
+    """
+    if sequence_length <= 0:
+        raise ValueError("sequence_length must be positive")
+    if annotation_sampling not in ("all", "one", "documents", "sequence"):
+        raise ValueError(f"Unsupported annotation_sampling: {annotation_sampling!r}")
+
+    dropped = set(STAGE1_V8_ALIGN_DROPPED_V7_BASE)
+    sources: dict[str, Config] = {
+        name: src
+        for name, src in build_stage1_v3_sources(
+            "joint", sequence_length, artifact_root, filter_pointing_audit=True
+        ).items()
+        if name not in dropped
+    }
+    for name, src in build_stage1_nemotron_sources(sequence_length).items():
+        if name not in dropped:
+            sources[name] = src
+    sources["gui_syn"] = build_stage1_gui_syn_source(sequence_length)
+
+    pdfa = build_stage1_pdfa_sources(sequence_length)
+    for name in STAGE1_V8_ALIGN_PDFA_SOURCES:
+        sources[name] = pdfa[name]
+
+    sources[SA1B_POINTS_SOURCE_NAME] = build_stage1_sa1b_points_source(
+        sequence_length, dataset_path=sa1b_points_dir
+    )
+
+    extra = build_stage1_extra_sources(sequence_length, extra_data_root=extra_data_root)
+    for name in STAGE1_V8_ALIGN_EXTRA_SOURCES:
+        sources[name] = extra[name]
+
+    allowed_shard_keys = frozenset({"dataset", "keep_column", "kinds", "max_crops", "style"})
+    for name, spec in (shard_sources or {}).items():
+        if name == "native_text_replay" or name in sources:
+            raise ValueError(f"Duplicate or reserved shard source name: {name!r}")
+        if not isinstance(spec, dict):
+            raise ValueError(f"shard_sources.{name} must be a mapping, got {type(spec).__name__}")
+        unknown_keys = sorted(set(spec) - allowed_shard_keys)
+        if unknown_keys:
+            raise ValueError(f"shard_sources.{name} has unknown keys: {unknown_keys}")
+        dataset_path = spec.get("dataset")
+        if not isinstance(dataset_path, str) or not dataset_path:
+            raise ValueError(f"shard_sources.{name} must specify a non-empty 'dataset' path")
+        max_crops = spec.get("max_crops", 8)
+        if isinstance(max_crops, bool) or not isinstance(max_crops, int) or max_crops < 1:
+            raise ValueError(f"shard_sources.{name}.max_crops must be a positive integer")
+        sources[name] = build_stage1_shard_source(
+            sequence_length,
+            dataset_path,
+            keep_column=spec.get("keep_column"),
+            kinds=parse_shard_kinds(spec.get("kinds")),
+            max_crops=max_crops,
+            style=spec.get("style"),
+        )
+
+    apply_nemotron_caption_overrides(sources, nemotron_caption_overrides or {})
+    set_annotation_sampling(sources, annotation_sampling)
+    apply_high_res_share(sources, high_res_share or {}, high_res_max_crops)
+
+    return dict(sorted(sources.items()))
+
+
+def build_stage1_v8_validation_sources(
+    sequence_length: int, artifact_root: str = DEFAULT_ALIGNMENT_ARTIFACT_ROOT
+) -> dict[str, Config]:
+    """Validation sources for v8 alignment (``long_caption:`` / ``transcript:`` prompts with
+    ``loss_token_weighting="none"``)."""
+    return build_stage1_v3_validation_sources(sequence_length, artifact_root)

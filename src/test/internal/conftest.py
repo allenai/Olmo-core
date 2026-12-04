@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -25,6 +26,23 @@ from olmo_core.nn.vision import (
     VisionConnectorConfig,
     VisionEncoderConfig,
 )
+
+
+def write_caption_manifest(root: Path) -> None:
+    """Write a minimal perception-provenance caption selection manifest under ``root``."""
+    folder = root / "perception-provenance-v2"
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def entry(split: str):
+        return {"physical_split": split, "selection": {"path": f"selections/{split}.indices"}}
+
+    sources = {
+        name: {"train": entry("train"), "validation": entry("validation")}
+        for name in ("pixmo_caption", "pixmo_transcript")
+    }
+    (folder / "vision-alignment-perception-provenance.json").write_text(
+        json.dumps({"sources": sources})
+    )
 
 
 @pytest.fixture
