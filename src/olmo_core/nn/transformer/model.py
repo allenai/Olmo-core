@@ -495,6 +495,25 @@ class Transformer(nn.Module):
         # they come from the EOS tokens.
         emo_segment_ids: Optional[torch.Tensor] = kwargs.pop("emo_segment_ids", None)
         router_token_mask: Optional[torch.Tensor] = kwargs.pop("router_token_mask", None)
+        or_mask: Optional[torch.Tensor] = kwargs.pop("or_mask", None)
+        and_mask: Optional[torch.Tensor] = kwargs.pop("and_mask", None)
+        flex_attn_block_mask = kwargs.pop("flex_attn_block_mask", None)
+        position_ids: Optional[torch.Tensor] = kwargs.pop("position_ids", None)
+        image_span_ids: Optional[torch.Tensor] = kwargs.pop("image_span_ids", None)
+        pos_sin: Optional[torch.Tensor] = kwargs.pop("pos_sin", None)
+        pos_cos: Optional[torch.Tensor] = kwargs.pop("pos_cos", None)
+
+        if self._cp_load_balancer is not None:
+            for name, val in (
+                ("`or_mask`", or_mask),
+                ("`and_mask`", and_mask),
+                ("`flex_attn_block_mask`", flex_attn_block_mask),
+                ("`image_span_ids`", image_span_ids),
+                ("Explicit `position_ids`", position_ids),
+                ("External `pos_sin`/`pos_cos`", pos_sin if pos_sin is not None else pos_cos),
+            ):
+                if val is not None:
+                    raise RuntimeError(f"{name} is not supported with context parallelism.")
         cp_original_seq_len = kwargs.pop("cp_original_seq_len", None)
         if cp_original_seq_len is not None:
             cp_original_seq_len = int(cp_original_seq_len)
@@ -697,6 +716,20 @@ class Transformer(nn.Module):
             for block_idx in emo_blocks:
                 per_block_kwargs[block_idx]["segment_ids"] = segment_ids
 
+        # Optional attention masks and explicit position/RoPE tensors forwarded to every block.
+        if flex_attn_block_mask is not None:
+            all_block_kwargs["flex_attn_block_mask"] = flex_attn_block_mask
+        for key, tensor in (
+            ("or_mask", or_mask),
+            ("and_mask", and_mask),
+            ("position_ids", position_ids),
+            ("image_span_ids", image_span_ids),
+            ("pos_sin", pos_sin),
+            ("pos_cos", pos_cos),
+        ):
+            if tensor is not None:
+                all_block_kwargs[key] = move_to_device(tensor, self.device)
+
         if router_token_mask is not None:
             if router_token_mask.shape != input_ids.shape[:2]:
                 raise OLMoConfigurationError(
@@ -737,9 +770,7 @@ class Transformer(nn.Module):
         and_mask: Optional[torch.Tensor] = None,
         drop_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
-        flex_attn_is_image: Optional[torch.Tensor] = None,
-        flex_attn_subsegment_ids: Optional[torch.Tensor] = None,
-        flex_attn_example_ids: Optional[torch.Tensor] = None,
+        image_span_ids: Optional[torch.Tensor] = None,
         flex_attn_block_mask: Optional[torch.Tensor] = None,
         pos_sin: Optional[torch.Tensor] = None,
         pos_cos: Optional[torch.Tensor] = None,
@@ -774,21 +805,6 @@ class Transformer(nn.Module):
                 "shards `input_ids`/`labels`/RoPE while `input_embeddings` stays full-size, which "
                 "would misalign the hidden states."
             )
-        if or_mask is not None and self._cp_load_balancer is not None:
-            raise RuntimeError(
-                "`or_mask` is not supported with context parallelism: the full-size "
-                "(seq, seq) mask would misalign with the sequence-sharded hidden states."
-            )
-        if and_mask is not None and self._cp_load_balancer is not None:
-            raise RuntimeError(
-                "`and_mask` is not supported with context parallelism: the full-size "
-                "(seq, seq) mask would misalign with the sequence-sharded hidden states."
-            )
-        if position_ids is not None and self._cp_load_balancer is not None:
-            raise RuntimeError(
-                "Explicit `position_ids` are not supported with context parallelism, "
-                "which shards/derives its own RoPE positions."
-            )
 
         (
             input_ids,
@@ -807,54 +823,15 @@ class Transformer(nn.Module):
             logits_to_keep=logits_to_keep,
             response_logits_only=response_logits_only,
             response_mask=response_mask,
+            or_mask=or_mask,
+            and_mask=and_mask,
+            flex_attn_block_mask=flex_attn_block_mask,
+            position_ids=position_ids,
+            image_span_ids=image_span_ids,
+            pos_sin=pos_sin,
+            pos_cos=pos_cos,
             **kwargs,
         )
-
-        # Bidirectional / custom attention allow-mask (e.g. for image tokens),
-        # OR'd onto the causal base inside each block's attention. Passed through
-        # to every block; only the dense SDPA backend honors it.
-        if or_mask is not None:
-            all_block_kwargs["or_mask"] = move_to_device(or_mask, self.device)
-
-        # Restrictive (AND) attention mask, e.g. subsegment / branch isolation in packed
-        # multi-annotation multimodal data. AND'd onto the (causal | or_mask) base inside
-        # each block's attention; only the dense SDPA backend honors it.
-        if and_mask is not None:
-            all_block_kwargs["and_mask"] = move_to_device(and_mask, self.device)
-
-        if flex_attn_is_image is not None:
-            all_block_kwargs["flex_attn_is_image"] = move_to_device(flex_attn_is_image, self.device)
-        if flex_attn_subsegment_ids is not None:
-            all_block_kwargs["flex_attn_subsegment_ids"] = move_to_device(
-                flex_attn_subsegment_ids, self.device
-            )
-        if flex_attn_example_ids is not None:
-            all_block_kwargs["flex_attn_example_ids"] = move_to_device(
-                flex_attn_example_ids, self.device
-            )
-        if flex_attn_block_mask is not None:
-            all_block_kwargs["flex_attn_block_mask"] = flex_attn_block_mask
-
-        # Explicit per-token RoPE positions (e.g. parallel branches that share an
-        # overlapping position range). Passed through to every attention block.
-        if position_ids is not None:
-            all_block_kwargs["position_ids"] = move_to_device(position_ids, self.device)
-
-        # Externally-provided RoPE buffers (e.g. M-RoPE / multimodal 3D rotary). When
-        # supplied, every attention block uses these instead of computing 1D RoPE from
-        # sequential positions. Sequence-mixers that ignore RoPE (e.g. GatedDeltaNet)
-        # simply drop these via ``**kwargs``. Not supported with context parallelism,
-        # which shards/derives its own RoPE buffers.
-        if pos_sin is not None or pos_cos is not None:
-            if self._cp_load_balancer is not None:
-                raise RuntimeError(
-                    "External `pos_sin`/`pos_cos` (e.g. M-RoPE) are not supported with "
-                    "context parallelism."
-                )
-            if pos_sin is not None:
-                all_block_kwargs["pos_sin"] = move_to_device(pos_sin, self.device)
-            if pos_cos is not None:
-                all_block_kwargs["pos_cos"] = move_to_device(pos_cos, self.device)
 
         # Get embeddings but pass-through for non-existent layers to allow easy
         # pipeline parallel configuration.
