@@ -10,8 +10,9 @@ buffers as ``model_buffer.<name>``. This script writes the model's state dict as
 ``model.safetensors`` next to ``olmo_core_config.json`` (a copy of the checkpoint's
 ``config.json``), the consolidated layout olmo-eval's ``olmo_core_vlm`` provider loads.
 
-The default dtype is bfloat16, the dtype the OLMoDDP train module runs the model in, so the
-export holds exactly the weights the training forward used. ``--verify`` also loads the
+The default dtype is bfloat16, the dtype the OLMoDDP train module runs the model in (the KDA
+decay parameters stay FP32 there and here), so the export holds exactly the weights the training
+forward used. ``--verify`` also loads the
 checkpoint through the train module's own eval-only loader into a CPU model and checks that
 every exported tensor matches it bit for bit.
 
@@ -24,12 +25,13 @@ import json
 import logging
 import shutil
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Set
 
 import click
 import torch
 
 from olmo_core.distributed.checkpoint import get_checkpoint_metadata, load_keys
+from olmo_core.nn.ddp.model import fp32_decay_parameters
 from olmo_core.nn.vision.multimodal import MultimodalLM, MultimodalLMConfig
 from olmo_core.utils import prepare_cli_environment
 
@@ -84,21 +86,28 @@ def build_model(config: dict, device: str) -> MultimodalLM:
     return model_config.build(init_device=device)
 
 
+def fp32_names(model: torch.nn.Module) -> Set[str]:
+    """Names of the parameters training keeps in FP32 whatever the model dtype."""
+    decay = {id(param) for param in fp32_decay_parameters(model)}
+    return {name for name, param in model.named_parameters() if id(param) in decay}
+
+
 def export_state_dict(step_dir: Path, dtype: torch.dtype) -> Dict[str, torch.Tensor]:
     """
     Read the model state dict out of a multimodal OLMoDDP checkpoint.
 
     :param step_dir: The checkpoint step directory (holding ``config.json`` and
         ``model_and_optim/``).
-    :param dtype: The dtype of the exported tensors.
+    :param dtype: The dtype of the exported tensors, except the KDA decay parameters, which
+        stay FP32 as in training.
     """
     config = json.loads((step_dir / "config.json").read_text())
     dcp_dir = str(step_dir / "model_and_optim")
     checkpoint_keys = set(get_checkpoint_metadata(dcp_dir).state_dict_metadata)
 
-    shapes = {
-        name: tensor.shape for name, tensor in build_model(config, "meta").state_dict().items()
-    }
+    model = build_model(config, "meta")
+    keep_fp32 = fp32_names(model)
+    shapes = {name: tensor.shape for name, tensor in model.state_dict().items()}
     names: List[str] = list(shapes)
     keys = [checkpoint_key(name, checkpoint_keys) for name in names]
     log.info(
@@ -115,7 +124,7 @@ def export_state_dict(step_dir: Path, dtype: torch.dtype) -> Dict[str, torch.Ten
             tensor = tensor.view(shapes[name])
         elif tensor.shape != shapes[name]:
             raise ValueError(f"'{key}' has shape {tuple(tensor.shape)}, expected {shapes[name]}")
-        state_dict[name] = tensor.to(dtype).contiguous()
+        state_dict[name] = tensor.to(torch.float32 if name in keep_fp32 else dtype).contiguous()
     return state_dict
 
 
@@ -134,6 +143,8 @@ def verify_against_train_module(
 
     config = json.loads((step_dir / "config.json").read_text())
     model = build_model(config, "cpu").to(dtype)
+    for param in fp32_decay_parameters(model):
+        param.data = param.data.float()
     # Only the key resolution and the load itself are needed, not a parallelized train module.
     train_module = object.__new__(MultimodalOLMoDDPTrainModule)
     train_module.model_parts = [model]

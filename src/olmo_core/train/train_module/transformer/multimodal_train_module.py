@@ -33,6 +33,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint.state_dict as dist_cp_sd
 from torch.distributed.checkpoint.metadata import Metadata
+from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.optim import Optimizer
 
 from olmo_core.aliases import PathOrStr
@@ -697,11 +698,11 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
     * held-out response-loss evaluation for multimodal batches, with the ordinary full-logits
       path kept for text-only downstream evaluators.
 
-    Limitations of this layer: frozen expert weights under expert parallelism cannot be
-    checkpointed (saving raises ``NotImplementedError``; the alignment recipe runs the experts
-    trainable or with ``ep_config=None``), and the router token mask is not carried, so router
-    statistics include padding tokens (see
-    :class:`~olmo_core.nn.vision.MultimodalOLMoDDPModel`).
+    Frozen expert weights under expert parallelism are checkpointed with their full shape, so the
+    entry loads at any expert-parallel degree.
+
+    Limitations of this layer: the router token mask is not carried, so router statistics include
+    padding tokens (see :class:`~olmo_core.nn.vision.MultimodalOLMoDDPModel`).
     """
 
     _FROZEN_MODEL_PARAM_KEY_PREFIX: ClassVar[str] = "frozen_model."
@@ -1416,6 +1417,31 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
 
     # -- checkpoints --------------------------------------------------------------------------
 
+    def _ep_checkpoint_view(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
+        """
+        View a frozen parameter's local tensor as the checkpoint should see it. Under expert
+        parallelism each rank holds only its slice of the routed experts, so those are wrapped as
+        a :class:`~torch.distributed.tensor.DTensor` sharded over ``ep_mp`` with the full shape:
+        the checkpoint entry is then the same as one written without expert parallelism and loads
+        at any degree. Every other tensor is returned unchanged.
+
+        :param name: The parameter name.
+        :param tensor: The local parameter data, or its flat view for a ``.main`` entry.
+        """
+        if not (self.ep_enabled and ".routed_experts." in name):
+            return tensor
+        moe_mesh = self.world_mesh["moe"]
+        assert moe_mesh is not None
+        shape = (tensor.shape[0] * moe_mesh["ep_mp"].size(), *tensor.shape[1:])
+        return DTensor.from_local(
+            tensor.detach(),
+            device_mesh=moe_mesh["ep_dp", "ep_mp"],
+            placements=[Replicate(), Shard(0)],
+            shape=torch.Size(shape),
+            stride=self._contiguous_stride(shape),
+            run_check=False,
+        )
+
     def _frozen_model_param_state_dict(self) -> Dict[str, torch.Tensor]:
         """Map every frozen parameter to its stable ``frozen_model.<name>`` checkpoint key."""
         frozen_state: Dict[str, torch.Tensor] = {}
@@ -1423,18 +1449,13 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
             for name, param in model_part.named_parameters():
                 if param.requires_grad:
                     continue
-                if self.ep_enabled and ".routed_experts." in name:
-                    raise NotImplementedError(
-                        "Checkpointing frozen expert-parallel expert weights is not supported; "
-                        "train the experts or disable expert parallelism"
-                    )
                 key = self._FROZEN_MODEL_PARAM_KEY_PREFIX + self._strip_wrapper_prefixes(name)
                 if key in frozen_state:
                     raise RuntimeError(
                         f"Duplicate frozen parameter checkpoint key '{key}'; parameter names "
                         "collide across model parts."
                     )
-                frozen_state[key] = param.data
+                frozen_state[key] = self._ep_checkpoint_view(name, param.data)
         return frozen_state
 
     def load_state_dict_direct(self, dir: PathOrStr, **kwargs):
@@ -1504,8 +1525,8 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
 
     def _frozen_checkpoint_model_param_state_dict_for_load(
         self, checkpoint_keys: Collection[str]
-    ) -> Dict[str, torch.nn.Parameter]:
-        """Map the checkpoint keys that load straight into model parameters.
+    ) -> Dict[str, Tuple[str, torch.nn.Parameter]]:
+        """Map the checkpoint keys that load straight into named model parameters.
 
         A parameter that was frozen when a multimodal checkpoint was written is stored as
         ``frozen_model.<name>`` and is read from there whether or not it is trainable now (the
@@ -1513,7 +1534,7 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
         but was trained by a native text run is stored only as a flattened FP32 optimizer main
         parameter, so it is read from that ``.main`` entry instead.
         """
-        state: Dict[str, torch.nn.Parameter] = {}
+        state: Dict[str, Tuple[str, torch.nn.Parameter]] = {}
         for model_part in self.model_parts:
             for name, param in model_part.named_parameters():
                 stable_key = self._FROZEN_MODEL_PARAM_KEY_PREFIX + self._strip_wrapper_prefixes(
@@ -1528,19 +1549,20 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
                     continue
                 if key in state:
                     raise RuntimeError(f"Multiple frozen parameters map to checkpoint key '{key}'")
-                state[key] = param
+                state[key] = (name, param)
         return state
 
     def _frozen_checkpoint_param_state_dict_for_load(
         self, checkpoint_keys: Collection[str]
     ) -> Dict[str, torch.Tensor]:
         """Map checkpointed frozen parameters onto the tensors that receive them in place."""
-        return {
-            key: param.data.view(-1) if key.endswith(".main") else param
-            for key, param in self._frozen_checkpoint_model_param_state_dict_for_load(
-                checkpoint_keys
-            ).items()
-        }
+        state: Dict[str, torch.Tensor] = {}
+        for key, (name, param) in self._frozen_checkpoint_model_param_state_dict_for_load(
+            checkpoint_keys
+        ).items():
+            tensor = param.data.view(-1) if key.endswith(".main") else param
+            state[key] = self._ep_checkpoint_view(name, tensor)
+        return state
 
     def _optimizer_state_dict_for_load(
         self, state_dict: Dict[str, Any], checkpoint_keys: Set[str]

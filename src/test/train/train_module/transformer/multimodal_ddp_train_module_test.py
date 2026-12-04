@@ -231,6 +231,7 @@ def test_multimodal_checkpoint_frozen_params_can_become_trainable():
     model.vision = torch.nn.Linear(2, 2, bias=False)
     object.__setattr__(train_module, "model_parts", [model])
 
+    train_module._ep_config = None
     checkpoint_keys = {"lm.weight.main", "frozen_model.vision.weight"}
     frozen_params = train_module._frozen_checkpoint_param_state_dict_for_load(checkpoint_keys)
     assert model.vision.weight.requires_grad
@@ -682,10 +683,18 @@ def _run_native_checkpoint_into_multimodal(native_dir, hybrid_dir):
     assert all(
         not param.requires_grad for param in frozen_blocks.multimodal_model.lm.blocks.parameters()
     )
-    with pytest.raises(NotImplementedError, match="frozen expert-parallel"):
-        frozen_blocks._frozen_model_param_state_dict()
-    with pytest.raises(NotImplementedError, match="frozen expert-parallel"):
-        frozen_blocks.save_state_dict_direct(hybrid_dir)
+    # Frozen expert shards load from the native text masters, save, and load again.
+    frozen_dir = f"{hybrid_dir}_frozen_blocks"
+    frozen_blocks.load_state_dict_direct(native_dir, load_optim_state=False)
+    for name, param in frozen_blocks.multimodal_model.lm.named_parameters():
+        torch.testing.assert_close(param, expected_lm[name], rtol=0, atol=0)
+    frozen_blocks.save_state_dict_direct(frozen_dir)
+    with torch.no_grad():
+        for param in frozen_blocks.multimodal_model.lm.parameters():
+            param.zero_()
+    frozen_blocks.load_state_dict_direct(frozen_dir, load_optim_state=False)
+    for name, param in frozen_blocks.multimodal_model.lm.named_parameters():
+        torch.testing.assert_close(param, expected_lm[name], rtol=0, atol=0)
     del frozen_blocks
 
     hybrid = _build_multimodal_ddp_train_module_for_checkpoint(freeze_lm_head=True)

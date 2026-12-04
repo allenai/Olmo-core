@@ -76,6 +76,19 @@ def _fp32_post_grad_acc_hook(param: torch.Tensor):
     param.grad = None
 
 
+def fp32_decay_parameters(root: torch.nn.Module) -> Iterator[torch.nn.Parameter]:
+    """
+    The parameters under ``root`` that stay FP32 whatever the training dtype: the KDA decay
+    parameters ``A_log`` and ``dt_bias``.
+
+    :param root: The module to search.
+    """
+    for module in root.modules():
+        if isinstance(module, KimiDeltaAttention):
+            yield module.A_log
+            yield module.dt_bias
+
+
 class OLMoDDPModel(olmo_core.nn.transformer.Transformer):
     """
     An MoE transformer implementation, to be used with one of the
@@ -736,12 +749,10 @@ class OLMoDDPModel(olmo_core.nn.transformer.Transformer):
         """
         root = self if root_module is None else root_module
         fp32_tensors = set()
-        for module in root.modules():
-            if isinstance(module, KimiDeltaAttention):
-                for param in (module.A_log, module.dt_bias):
-                    fp32_tensors.add(id(param))
-                    if param.grad is not None:
-                        fp32_tensors.add(id(param.grad))
+        for param in fp32_decay_parameters(root):
+            fp32_tensors.add(id(param))
+            if param.grad is not None:
+                fp32_tensors.add(id(param.grad))
 
         def cast_tensor(tensor: torch.Tensor) -> torch.Tensor:
             if id(tensor) in fp32_tensors:

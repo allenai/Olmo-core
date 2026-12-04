@@ -8,8 +8,10 @@ stubbed; only the key bookkeeping is under test.
 
 from types import SimpleNamespace
 
-import pytest
 import torch
+import torch.distributed as dist
+import torch.distributed.checkpoint as dist_cp
+from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.checkpoint.metadata import (
     Metadata,
     TensorProperties,
@@ -17,6 +19,7 @@ from torch.distributed.checkpoint.metadata import (
 )
 
 from olmo_core.optim.multimodal_optimizer import MultimodalOLMoDDPOptimizer
+from olmo_core.testing import run_distributed_test
 from olmo_core.train.train_module.transformer.multimodal_train_module import (
     MultimodalOLMoDDPTrainModule,
 )
@@ -134,15 +137,54 @@ def test_parameters_frozen_at_save_time_are_reloaded_and_resynchronized():
     assert set(after) == {"module.lm.blocks.0.w.main", "module.lm.blocks.1.w.main"}
 
 
-def test_frozen_parameters_are_saved_under_stable_keys_and_ep_experts_are_rejected():
+def test_frozen_parameters_are_saved_under_stable_keys():
     module, named, _, _ = _module({"module.lm.blocks.0.w": True, "module.lm.lm_head.w": False})
     frozen = module._frozen_model_param_state_dict()
     assert list(frozen) == ["frozen_model.lm.lm_head.w"]
     assert frozen["frozen_model.lm.lm_head.w"].data_ptr() == named["module.lm.lm_head.w"].data_ptr()
 
-    module, _, _, _ = _module({"module.lm.blocks.0.routed_experts.w": False}, ep=True)
-    with pytest.raises(NotImplementedError, match="frozen expert-parallel"):
-        module._frozen_model_param_state_dict()
+
+def _run_frozen_expert_roundtrip(checkpoint_dir: str, flat_dir: str):
+    rank = dist.get_rank()
+    name = "module.lm.blocks.0.routed_experts.w"
+    module, named, _, _ = _module({name: False}, ep=True)
+    module.world_mesh = {"moe": init_device_mesh("cpu", (1, 2), mesh_dim_names=("ep_dp", "ep_mp"))}
+    param = named[name]
+    # Two local experts per rank; expert i of the full tensor holds the value i.
+    full = torch.arange(4.0).reshape(4, 1, 1).expand(4, 2, 3).contiguous()
+    local = full[2 * rank : 2 * rank + 2].clone()
+    param.data = local.clone()
+    key = "frozen_model.lm.blocks.0.routed_experts.w"
+
+    dist_cp.save(module._frozen_model_param_state_dict(), checkpoint_id=checkpoint_dir)
+
+    # The entry has the full shape, as a save without expert parallelism would.
+    unsharded = {key: torch.zeros_like(full)}
+    dist_cp.load(unsharded, checkpoint_id=checkpoint_dir)
+    torch.testing.assert_close(unsharded[key], full)
+
+    param.data.zero_()
+    dist_cp.load(
+        module._frozen_checkpoint_param_state_dict_for_load({key}), checkpoint_id=checkpoint_dir
+    )
+    torch.testing.assert_close(param.data, local)
+
+    # A flat optimizer master of a native text run also loads into the frozen shard.
+    main_key = f"{name}.main"
+    dist_cp.save({main_key: full.reshape(-1).clone()}, checkpoint_id=flat_dir)
+    param.data.zero_()
+    dist_cp.load(
+        module._frozen_checkpoint_param_state_dict_for_load({main_key}), checkpoint_id=flat_dir
+    )
+    torch.testing.assert_close(param.data, local)
+
+
+def test_frozen_expert_shards_checkpoint_with_the_full_shape(tmp_path):
+    run_distributed_test(
+        _run_frozen_expert_roundtrip,
+        backend="gloo",
+        func_args=(str(tmp_path / "frozen"), str(tmp_path / "flat")),
+    )
 
 
 def test_model_checkpoint_keys_resolve_with_and_without_the_lm_prefix():
