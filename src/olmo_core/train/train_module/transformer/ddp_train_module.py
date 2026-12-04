@@ -380,7 +380,7 @@ class OLMoDDPTrainModule(TrainModule):
             self.optim = optim.build(
                 self.model_parts,
                 self,
-                strict=False,  # group_overrides might only be matched in one group, strict=False allows it to not match in one group (could match in some other group),
+                strict=not self.pp_enabled,
             )
 
             # MultiGroupDDP owns normal-parameter reduction. Keep the optimizer's
@@ -2306,6 +2306,15 @@ class OLMoDDPTrainModule(TrainModule):
 
         if isinstance(optim, OLMoDDPOptimizer):
             self.record_metric("step skipped", optim.step_skipped, namespace="optim")
+            self.record_metric(
+                "step skipped (nonfinite)", optim.step_skipped_nonfinite, namespace="optim"
+            )
+            self.record_metric(
+                "step skipped (loss spike)", optim.step_skipped_loss_spike, namespace="optim"
+            )
+            self.record_metric(
+                "step skipped (grad spike)", optim.step_skipped_grad_spike, namespace="optim"
+            )
 
         for model in self.model_parts:
             model.post_optim_step()

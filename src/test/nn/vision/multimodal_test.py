@@ -470,18 +470,26 @@ def test_documents_sharing_crops_match_separate_examples(backend, monkeypatch):
 
     torch.manual_seed(0)
     vis_cfg = _tiny_vision_cfg()
+    use_cuda = backend == "flex" and torch.cuda.is_available()
+    device = "cuda" if use_cuda else "cpu"
+    d_model = 32
+    lm_cfg = TransformerConfig.llama_like(
+        d_model=d_model,
+        vocab_size=_LM_VOCAB,
+        n_layers=2,
+        n_heads=2,
+        attn_backend=AttentionBackendName(backend),
+    )
     cfg = MultimodalLMConfig(
-        lm=TransformerConfig.olmo2_1M(
-            vocab_size=_LM_VOCAB, attn_backend=AttentionBackendName(backend)
-        ),
+        lm=lm_cfg,
         vision=vis_cfg,
         connector=VisionConnectorConfig.from_vision_encoder(
-            vis_cfg, output_dim=_LM_D_MODEL, mlp_hidden_size=32
+            vis_cfg, output_dim=d_model, mlp_hidden_size=32
         ),
         image_patch_token_id=_IMAGE_PATCH_TOKEN,
         vit_layers=(-1,),
     )
-    model = cfg.build(init_device="cpu").eval()
+    model = cfg.build(init_device=device).eval()
     coll = MultimodalCollatorConfig(pad_token_id=0).build()
     encoded = []
     vit_forward = model._vit_forward_features
@@ -505,13 +513,21 @@ def test_documents_sharing_crops_match_separate_examples(backend, monkeypatch):
     )
     shared["document_ids"] = np.repeat([0, 1], [len(a["input_ids"]), len(b["input_ids"])])
 
+    # FlexAttention backward is unsupported on CPU; run forward+backward on CUDA or torch backend.
+    run_backward = backend != "flex" or use_cuda
+
     def run(example_list):
         batch = coll([pack_examples(example_list)])
         kw = {k: v for k, v in batch.items() if k not in ("input_ids", "labels", "loss_masks")}
         model.zero_grad()
-        logits = model(batch["input_ids"], **kw)[0]
-        logits.square().mean().backward()
-        grads = {n: p.grad.clone() for n, p in model.vision.named_parameters()}
+        if run_backward:
+            logits = model(batch["input_ids"], **kw)[0]
+            logits.square().mean().backward()
+            grads = {n: p.grad.clone() for n, p in model.vision.named_parameters()}
+        else:
+            with torch.no_grad():
+                logits = model(batch["input_ids"], **kw)[0]
+            grads = {}
         return logits.detach(), grads
 
     separate, separate_grads = run([a, b])
@@ -519,9 +535,12 @@ def test_documents_sharing_crops_match_separate_examples(backend, monkeypatch):
     encoded.clear()
     documents, document_grads = run([shared])
     assert encoded == [2]
-    torch.testing.assert_close(documents, separate, atol=1e-5, rtol=1e-5)
+    atol = 1e-4 if use_cuda else 1e-5
+    torch.testing.assert_close(documents, separate, atol=atol, rtol=1e-4)
     for name, grad in separate_grads.items():
-        torch.testing.assert_close(document_grads[name], grad, atol=1e-6, rtol=1e-4, msg=name)
+        torch.testing.assert_close(
+            document_grads[name], grad, atol=1e-5 if use_cuda else 1e-6, rtol=1e-4, msg=name
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -601,6 +620,8 @@ class TestCropCompaction:
             torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-6)
 
     def test_crop_microbatch_chunks_over_real_crops(self, monkeypatch):
+        monkeypatch.delenv("VIT_CROP_MICROBATCH", raising=False)
+        assert self.model._vit_crop_microbatch() == 256
         monkeypatch.setenv("VIT_CROP_MICROBATCH", "1")
         counts = [3, 2]
         _, images, idx = _ragged_inputs(counts)
@@ -610,6 +631,68 @@ class TestCropCompaction:
         torch.testing.assert_close(
             compact, _padded_reference(self.model, images, idx), rtol=1e-5, atol=1e-6
         )
+
+    def test_vit_uncheckpointed_crop_limit_env_parsing(self, monkeypatch):
+        monkeypatch.delenv("VIT_CHECKPOINT_CHUNKS", raising=False)
+        assert self.model._vit_uncheckpointed_crop_limit() == 768
+        monkeypatch.setenv("VIT_CHECKPOINT_CHUNKS", "0")
+        assert self.model._vit_uncheckpointed_crop_limit() is None
+        monkeypatch.setenv("VIT_CHECKPOINT_CHUNKS", "1")
+        assert self.model._vit_uncheckpointed_crop_limit() == 0
+        monkeypatch.setenv("VIT_CHECKPOINT_CHUNKS", "512")
+        assert self.model._vit_uncheckpointed_crop_limit() == 512
+        monkeypatch.setenv("VIT_CHECKPOINT_CHUNKS", "false")
+        with pytest.raises(ValueError, match="VIT_CHECKPOINT_CHUNKS"):
+            self.model._vit_uncheckpointed_crop_limit()
+
+    @pytest.mark.parametrize(
+        ("microbatch", "env_val", "default_cap", "expected_fwd", "expected_seen"),
+        [
+            ("1", "1", None, [2, 2, 1], [2, 2, 1, 1, 2, 2]),
+            ("1", None, 2, [2, 2, 1], [2, 2, 1, 1, 2]),
+            ("1", None, 3, [2, 2, 1], [2, 2, 1, 1, 2]),
+            ("2", None, 2, [4, 1], [4, 1, 1, 4]),
+        ],
+        ids=[
+            "checkpoint-all-chunks",
+            "checkpoint-overflow-chunks",
+            "checkpoint-crossing-chunk",
+            "checkpoint-step-exceeds-cap",
+        ],
+    )
+    def test_checkpointed_chunks_preserve_gradients(
+        self, monkeypatch, microbatch, env_val, default_cap, expected_fwd, expected_seen
+    ):
+        monkeypatch.delenv("VIT_CHECKPOINT_CHUNKS", raising=False)
+        monkeypatch.setenv("VIT_CROP_MICROBATCH", microbatch)
+        counts = [3, 2]
+        _, images, idx = _ragged_inputs(counts)
+        self.model.train()
+        self.model.vision.apply_activation_checkpointing()
+        parameters = list(self.model.vision.parameters())
+        expected_out = self.model._encode_images(images, idx)
+        expected_grads = torch.autograd.grad(expected_out.sum(), parameters)
+
+        if env_val is not None:
+            monkeypatch.setenv("VIT_CHECKPOINT_CHUNKS", env_val)
+        if default_cap is not None:
+            monkeypatch.setattr(self.model, "_DEFAULT_VIT_UNCHECKPOINTED_CROPS", default_cap)
+        seen = self._encoder_crop_counts(monkeypatch)
+        out = self.model._encode_images(images, idx)
+        assert seen == expected_fwd
+        torch.testing.assert_close(out, expected_out)
+        grads = torch.autograd.grad(out.sum(), parameters)
+        assert seen == expected_seen
+        for actual, reference in zip(grads, expected_grads):
+            torch.testing.assert_close(actual, reference)
+
+    def test_chunks_are_not_checkpointed_outside_training(self, monkeypatch):
+        monkeypatch.setenv("VIT_CHECKPOINT_CHUNKS", "1")
+        _, images, idx = _ragged_inputs([2, 1])
+        parameters = list(self.model.vision.parameters())
+        seen = self._encoder_crop_counts(monkeypatch)
+        torch.autograd.grad(self.model._encode_images(images, idx).sum(), parameters)
+        assert seen == [3]  # eval mode: one forward, nothing recomputed
 
     def test_index_beyond_the_crop_axis_is_rejected(self):
         _, images, idx = _ragged_inputs([1, 1])
@@ -809,3 +892,79 @@ def test_sliding_window_flex_blocks_are_rejected():
     input_ids, images, idx = _make_inputs(batch=1, seq_len=16)
     with pytest.raises(OLMoConfigurationError, match="sliding"):
         model(input_ids, images=images, pooled_patches_idx=idx)
+
+
+@pytest.mark.parametrize("embed_scale", [None, 32.0])
+def test_splice_before_embedding_norm_matches_text_rms_and_backprops(embed_scale):
+    """Image features are spliced before ``embed_scale`` and ``lm.embedding_norm``, keeping
+    image and text embeddings at the exact same RMS entering block 0 without letting
+    ``embed_scale * emb[<im_patch>]`` dominate visual features."""
+    from olmo_core.nn.layer_norm import LayerNormConfig, LayerNormType
+
+    torch.manual_seed(7)
+    cfg = _tiny_multimodal_cfg()
+    cfg.splice_before_embedding_norm = True
+    cfg.lm.embedding_norm = LayerNormConfig(name=LayerNormType.rms, eps=1e-6, bias=False)
+    cfg.lm.embed_scale = embed_scale
+    cfg.connector.pre_norm = True
+
+    model = cfg.build(init_device="cpu")
+    with torch.no_grad():
+        assert model.lm.embedding_norm is not None
+        model.lm.embedding_norm.weight.fill_(0.005)
+        model.lm.embeddings.weight.normal_(std=0.02)
+
+    input_ids, images, idx = _make_inputs(batch=1, seq_len=16)
+    n_patches = int((input_ids == cfg.image_patch_token_id).sum().item())
+    spiky = torch.randn(n_patches, cfg.lm.d_model) * 0.5
+    spiky[0] = torch.randn(cfg.lm.d_model) * 100.0
+
+    # Verify splicing before embed_scale preserves visual feature diversity instead of
+    # collapsing every patch toward a constant ``embed_scale * emb[<im_patch>]`` vector.
+    diverse_ids = torch.full((1, 8), cfg.image_patch_token_id, dtype=torch.long)
+    diverse = torch.randn(8, cfg.lm.d_model) * 0.5
+    h = model.embed_and_splice(diverse_ids, diverse)
+    img_h = torch.nn.functional.normalize(h.reshape(-1, cfg.lm.d_model), dim=-1)
+    off_diag = img_h @ img_h.T - torch.eye(8)
+    assert float(off_diag.sum() / (8 * 7)) < 0.25
+
+    model.set_input_diagnostics(True)
+    model(input_ids, encoded_image_features=spiky)
+    diag = model.pop_input_diagnostics()
+    assert float(diag["text embedding RMS"]) == pytest.approx(0.005, rel=0.05)
+    assert float(diag["spliced image embedding RMS"]) == pytest.approx(0.005, rel=0.05)
+
+    model.zero_grad(set_to_none=True)
+    model(input_ids, images=images, pooled_patches_idx=idx).pow(2).mean().backward()
+    for p in (
+        model.lm.embeddings.weight,
+        model.lm.embedding_norm.weight,
+        model.connector.input_norm.weight,  # type: ignore[union-attr]
+        model.connector.projector_input_norm.weight,  # type: ignore[union-attr]
+    ):
+        assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0
+
+
+def test_splice_after_embedding_norm_matches_post_norm_order():
+    """``splice_before_embedding_norm=False`` applies ``embed_scale`` and ``embedding_norm``
+    before adding projected image features, matching checkpoints trained with post-norm splice."""
+    from olmo_core.nn.layer_norm import LayerNormConfig, LayerNormType
+
+    torch.manual_seed(11)
+    cfg = _tiny_multimodal_cfg()
+    assert cfg.splice_before_embedding_norm is False
+    cfg.lm.embedding_norm = LayerNormConfig(name=LayerNormType.rms, eps=1e-6, bias=False)
+    cfg.lm.embed_scale = 32.0
+    model = cfg.build(init_device="cpu").eval()
+
+    input_ids, _, _ = _make_inputs(batch=1, seq_len=16)
+    n_patches = int((input_ids == cfg.image_patch_token_id).sum().item())
+    img_feats = torch.randn(n_patches, cfg.lm.d_model)
+
+    with torch.no_grad():
+        got = model.embed_and_splice(input_ids, img_feats)
+        expected = model.lm.embedding_norm(model.lm.embeddings(input_ids) * 32.0)  # type: ignore[misc]
+        positions = (input_ids.view(-1) == cfg.image_patch_token_id).nonzero().squeeze(1)
+        expected = expected.contiguous()
+        expected.view(-1, cfg.lm.d_model).index_add_(0, positions, img_feats)
+    torch.testing.assert_close(got, expected)

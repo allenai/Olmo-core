@@ -61,10 +61,12 @@ class MultimodalOLMoDDPOptimizer(OLMoDDPOptimizer):
         clip_grad_norm_by_scheduler_group: bool = False,
         foreach_chunk_size: int = 600_000_000,
         skip_nonfinite_grad_steps: bool = False,
+        skip_spike_steps: bool = False,
         **kwargs,
     ):
         if foreach_chunk_size <= 0:
             raise ValueError("foreach_chunk_size must be positive")
+        kwargs["skip_spike_steps"] = skip_spike_steps
         super().__init__(*args, **kwargs)
         if (
             clip_grad_norm_by_scheduler_group
@@ -235,7 +237,9 @@ class MultimodalOLMoDDPOptimizer(OLMoDDPOptimizer):
         so they do not affect the statistics later steps are compared against.
         """
         if not self.skip_nonfinite_grad_steps or not self._losses:
-            return super().get_step_factor()
+            step_factor = super().get_step_factor()
+            self._step_skipped_nonfinite = torch.zeros_like(step_factor)
+            return step_factor
         finite = torch.isfinite(self._losses[-1])
         for history in (self._losses, self._grad_norms):
             if not history:
@@ -246,6 +250,7 @@ class MultimodalOLMoDDPOptimizer(OLMoDDPOptimizer):
                 torch.stack(history[:-1]).mean() if len(history) > 1 else torch.zeros_like(latest)
             )
             history[-1] = torch.where(torch.isfinite(latest), latest, replacement)
+        self._step_skipped_nonfinite = (~finite).float()
         return super().get_step_factor() * finite.float()
 
     @torch.no_grad()
@@ -389,6 +394,10 @@ class MultimodalOLMoDDPOptimizerConfig(OLMoDDPOptimizerConfig):
     Skip, instead of aborting on, a step whose total gradient norm is non-finite; see
     :class:`MultimodalOLMoDDPOptimizer`.
     """
+
+    skip_spike_steps: bool = False
+    """Disabled by default for heterogeneous multimodal batches; use
+    :attr:`skip_nonfinite_grad_steps` for NaN/Inf skipping."""
 
     @classmethod
     def optimizer(cls):

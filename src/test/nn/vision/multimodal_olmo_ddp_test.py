@@ -30,7 +30,7 @@ from olmo_core.nn.vision import (
     VisionEncoderConfig,
     VisionEncoderType,
 )
-from olmo_core.testing import run_distributed_test
+from olmo_core.testing import requires_gpu, run_distributed_test
 
 _D_MODEL = 16
 _VOCAB = 64
@@ -97,9 +97,11 @@ def _config() -> MultimodalLMConfig:
     )
 
 
-def _model() -> MultimodalOLMoDDPModel:
+def _model(*, loss_chunk_size: int = 4096) -> MultimodalOLMoDDPModel:
     torch.manual_seed(0)
-    model = _config().build(init_device="cpu")
+    cfg = _config()
+    cfg.loss_chunk_size = loss_chunk_size
+    model = cfg.build(init_device="cpu")
     assert isinstance(model, MultimodalOLMoDDPModel)
     model.init_weights(max_seq_len=8, device=torch.device("cpu"))
     return model.eval()
@@ -574,3 +576,228 @@ def test_crops_are_balanced_only_in_training_forwards():
     assert model.eval()._active_crop_balance_group() is None
     model.set_crop_balance_group(None)
     assert model.train()._active_crop_balance_group() is None
+
+
+@requires_gpu
+def test_router_token_mask_reaches_routed_blocks_and_masks_padding():
+    from olmo_core.nn.moe.v2.routed_experts import RoutedExpertsConfig
+    from olmo_core.nn.moe.v2.router import MoERouterConfigV2
+
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    cfg = _config()
+    cfg.lm.block.routed_experts = RoutedExpertsConfig(
+        d_model=_D_MODEL, hidden_size=32, num_experts=4, bias=False, dtype=DType.bfloat16
+    )
+    cfg.lm.block.routed_experts_router = MoERouterConfigV2(
+        d_model=_D_MODEL,
+        num_experts=4,
+        top_k=2,
+        lb_loss_weight=0.1,
+        z_loss_weight=0.01,
+        dtype=DType.bfloat16,
+    )
+    model = (
+        MultimodalOLMoDDPModel(cfg, init_device="cuda")
+        .to(dtype=torch.bfloat16, device=device)
+        .train()
+    )
+
+    input_ids, labels, loss_masks = (t.to(device) for t in _text_batch())
+    token_mask = torch.ones_like(input_ids, dtype=torch.bool)
+    token_mask[:, -3:] = False
+    valid_count = float(token_mask.sum().item())
+
+    out = model(
+        input_ids,
+        labels=labels,
+        loss_masks=loss_masks,
+        loss_reduction="sum",
+        loss_weight_div_factor=loss_masks.sum(),
+        router_loss_div_factor=torch.tensor(valid_count, device=device),
+        router_token_mask=token_mask,
+    )
+    out.loss.backward()
+
+    for block in model.lm.routed_blocks():
+        router = block.routed_experts_router
+        assert router is not None
+        assert router.batch_size_per_expert.sum().item() == valid_count * 2
+        assert router.load_balancing_loss is not None
+        assert float(router.load_balancing_loss) > 0.0
+
+
+@pytest.mark.parametrize(
+    "lb_cls",
+    ["zigzag", "ulysses"],
+)
+@pytest.mark.parametrize("cp_rank", [0, 1])
+def test_cp_prepare_inputs_shards_router_token_mask(lb_cls: str, cp_rank: int):
+    from copy import deepcopy
+
+    from olmo_core.exceptions import OLMoConfigurationError
+    from olmo_core.nn.attention.ring import (
+        RingAttentionZigZagLoadBalancer,
+        UlyssesLoadBalancer,
+    )
+    from olmo_core.nn.moe.v2.routed_experts import RoutedExpertsConfig
+    from olmo_core.nn.moe.v2.router import MoERouterConfigV2
+
+    lm_cfg = _lm_config()
+    routed_block = deepcopy(lm_cfg.block)
+    routed_block.routed_experts = RoutedExpertsConfig(
+        d_model=_D_MODEL, hidden_size=32, num_experts=4, bias=False, dtype=DType.float32
+    )
+    routed_block.routed_experts_router = MoERouterConfigV2(
+        d_model=_D_MODEL, num_experts=4, top_k=2, dtype=DType.float32
+    )
+    lm_cfg.block_overrides = {1: routed_block}
+    model = lm_cfg.build(init_device="cpu")
+
+    lb = (
+        RingAttentionZigZagLoadBalancer(cp_rank=cp_rank, cp_world_size=2)
+        if lb_cls == "zigzag"
+        else UlyssesLoadBalancer(cp_rank=cp_rank, cp_world_size=2)
+    )
+    model._cp_load_balancer = lb
+
+    # Non-document sharding with odd sequence length (triggers CP padding -> False).
+    input_ids = torch.arange(14, dtype=torch.long).view(2, 7)
+    labels = input_ids + 100
+    token_mask = torch.tensor(
+        [
+            [True, True, True, True, True, False, False],
+            [True, True, True, False, False, False, False],
+        ],
+        dtype=torch.bool,
+    )
+    sharded_ids, sharded_labels, all_block_kwargs, per_block_kwargs, _ = model._prepare_inputs(
+        input_ids, labels, router_token_mask=token_mask
+    )
+    assert "router_token_mask" not in all_block_kwargs
+    assert "router_token_mask" not in per_block_kwargs[0]
+    sharded_mask = per_block_kwargs[1]["router_token_mask"]
+    expected_mask = lb.batch_shard(inputs=[token_mask], seq_dims=[1], pad_values=[0])[0]
+    assert sharded_mask.dtype == torch.bool
+    assert sharded_mask.shape == sharded_ids.shape[:2]
+    torch.testing.assert_close(sharded_mask, expected_mask)
+
+    # Pre-sharded inputs keep router_token_mask as-is and validate against local shard shape.
+    _, _, all_pre, per_pre, _ = model._prepare_inputs(
+        sharded_ids,
+        sharded_labels,
+        router_token_mask=sharded_mask,
+        cp_already_sharded=True,
+        cp_original_seq_len=7,
+    )
+    assert "router_token_mask" not in all_pre
+    torch.testing.assert_close(per_pre[1]["router_token_mask"], sharded_mask)
+
+    # Document-sharded CP path pads intra-doc and tail slots with False.
+    doc_ids = torch.arange(10, dtype=torch.long).view(1, 10)
+    doc_labels = doc_ids + 100
+    doc_mask = torch.tensor([[True, True, False, True, True, True, True, True, False, False]])
+    doc_lens = torch.tensor([[3, 7]], dtype=torch.int32)
+    cu_doc_lens = torch.tensor([0, 3, 10], dtype=torch.int32)
+    sharded_doc_ids, _, all_doc, per_doc, _ = model._prepare_inputs(
+        doc_ids,
+        doc_labels,
+        doc_lens=doc_lens,
+        max_doc_lens=[7],
+        router_token_mask=doc_mask,
+    )
+    assert "router_token_mask" not in all_doc
+    expected_doc_mask = lb.batch_shard_by_document(
+        inputs=[doc_mask],
+        seq_dims=[1],
+        cu_doc_lens=cu_doc_lens,
+        pad_values=[0],
+        length_multiple=16,
+    )[0][0]
+    assert per_doc[1]["router_token_mask"].dtype == torch.bool
+    assert per_doc[1]["router_token_mask"].shape == sharded_doc_ids.shape[:2]
+    torch.testing.assert_close(per_doc[1]["router_token_mask"], expected_doc_mask)
+
+    # Shape mismatch raises OLMoConfigurationError rather than an assertion inside batch_shard.
+    with pytest.raises(OLMoConfigurationError, match="router_token_mask shape"):
+        model._prepare_inputs(input_ids, labels, router_token_mask=token_mask[:, :-1])
+
+
+@requires_gpu
+def test_prenorm_splice_and_normed_connector_olmo_ddp_cuda_bf16():
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    cfg = _config()
+    cfg.lm.embedding_norm = LayerNormConfig(name=LayerNormType.rms, eps=1e-6, bias=False)
+    cfg.lm.embed_scale = float(_D_MODEL) ** 0.5
+    cfg.connector.pre_norm = True
+    cfg.splice_before_embedding_norm = True
+    model = (
+        MultimodalOLMoDDPModel(cfg, init_device="cuda")
+        .to(dtype=torch.bfloat16, device=device)
+        .train()
+    )
+    with torch.no_grad():
+        assert model.lm.embedding_norm is not None
+        model.lm.embedding_norm.weight.fill_(0.005)
+
+    input_ids, labels, loss_masks = (t.to(device) for t in _text_batch())
+    _, images, pooled_1 = _image_batch()
+    images = images.to(device=device, dtype=torch.bfloat16)
+    pooled_idx = pooled_1.repeat(1, 2, 1).to(device)
+    input_ids[:, 1:3] = _IMAGE_PATCH_TOKEN
+    loss_masks[:, 1:3] = 0.0
+
+    model.set_input_diagnostics(True)
+    out = model(
+        input_ids,
+        images=images,
+        pooled_patches_idx=pooled_idx,
+        labels=labels,
+        loss_masks=loss_masks,
+        loss_reduction="sum",
+        loss_weight_div_factor=loss_masks.sum(),
+    )
+    diag = model.pop_input_diagnostics()
+    assert float(diag["text embedding RMS"]) == pytest.approx(0.005, rel=0.1)
+    assert float(diag["spliced image embedding RMS"]) == pytest.approx(0.005, rel=0.1)
+
+    out.loss.backward()
+    for name, p in model.connector.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), name
+    assert model.lm.embedding_norm.weight.grad is not None
+    assert torch.isfinite(model.lm.embedding_norm.weight.grad).all()
+
+
+@pytest.mark.parametrize("chunk_size", [0, 4])
+def test_ignored_labels_skip_lm_head_and_keep_zero_loss(monkeypatch, chunk_size):
+    model = _model(loss_chunk_size=chunk_size).train()
+
+    input_ids, _, _ = _text_batch()
+    labels = torch.full_like(input_ids, -100)
+    loss_masks = torch.ones_like(input_ids, dtype=torch.float32)
+
+    calls = 0
+    orig_fwd_chunk = chunked_loss._forward_chunk
+
+    def counting_fwd_chunk(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_fwd_chunk(*args, **kwargs)
+
+    monkeypatch.setattr(chunked_loss, "_forward_chunk", counting_fwd_chunk)
+
+    out = model(
+        input_ids,
+        labels=labels,
+        loss_masks=loss_masks,
+        loss_reduction="sum",
+        z_loss_multiplier=1e-4,
+        loss_weight_div_factor=loss_masks.sum(),
+    )
+    assert out.ce_loss.item() == 0.0
+    assert out.z_loss is not None and out.z_loss.item() == 0.0
+    assert calls == 0
+    out.loss.backward()
+    assert model.lm.lm_head.w_out.weight.grad is not None
+    assert torch.all(model.lm.lm_head.w_out.weight.grad == 0)

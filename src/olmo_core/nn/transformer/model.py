@@ -494,6 +494,7 @@ class Transformer(nn.Module):
         # documents aren't EOS-delimited (packed multimodal examples, chunked text); by default
         # they come from the EOS tokens.
         emo_segment_ids: Optional[torch.Tensor] = kwargs.pop("emo_segment_ids", None)
+        router_token_mask: Optional[torch.Tensor] = kwargs.pop("router_token_mask", None)
         cp_original_seq_len = kwargs.pop("cp_original_seq_len", None)
         if cp_original_seq_len is not None:
             cp_original_seq_len = int(cp_original_seq_len)
@@ -590,6 +591,17 @@ class Transformer(nn.Module):
                 pad_values.append(ignore_index)
                 keys.append("labels")
 
+            if router_token_mask is not None and not cp_already_sharded:
+                if router_token_mask.shape != (B, S):
+                    raise OLMoConfigurationError(
+                        f"router_token_mask shape {tuple(router_token_mask.shape)} must match "
+                        f"input_ids shape {(B, S)}"
+                    )
+                inputs.append(router_token_mask.to(torch.bool))
+                seq_dims.append(1)
+                pad_values.append(0)
+                keys.append("router_token_mask")
+
             if cache_leftpad is not None:
                 raise NotImplementedError("cache_leftpad is not supported with context parallelism")
 
@@ -633,6 +645,7 @@ class Transformer(nn.Module):
             if not cp_already_sharded:
                 input_ids = all_block_kwargs.pop("input_ids")
                 labels = all_block_kwargs.pop("labels", None)
+                router_token_mask = all_block_kwargs.pop("router_token_mask", None)
         else:
             if cp_already_sharded:
                 raise OLMoConfigurationError(
@@ -683,6 +696,17 @@ class Transformer(nn.Module):
                 segment_ids = moe_ops.segment_ids_from_eos(input_ids, emo_eos_token_ids.pop())
             for block_idx in emo_blocks:
                 per_block_kwargs[block_idx]["segment_ids"] = segment_ids
+
+        if router_token_mask is not None:
+            if router_token_mask.shape != input_ids.shape[:2]:
+                raise OLMoConfigurationError(
+                    f"router_token_mask shape {tuple(router_token_mask.shape)} must match "
+                    f"input_ids shape {tuple(input_ids.shape[:2])}"
+                )
+            router_mask_dev = move_to_device(router_token_mask, self.device).to(torch.bool)
+            for block_idx, block in self.blocks.items():
+                if getattr(block, "routed_experts_router", None) is not None:
+                    per_block_kwargs[int(block_idx)]["router_token_mask"] = router_mask_dev
 
         if "cu_doc_lens" in all_block_kwargs:
             mark_dynamic(all_block_kwargs["cu_doc_lens"], 0, strict=False)  # type: ignore[arg-type]

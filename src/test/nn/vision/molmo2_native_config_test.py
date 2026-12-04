@@ -116,6 +116,10 @@ def test_molmo2_vision_stack_wraps_an_external_lm_with_the_4b_vision_and_connect
     assert cfg.image_patch_token_id == 100278
     assert cfg.connector.output_dim == 4096
     assert cfg.connector.mlp_hidden_size == reference.connector.mlp_hidden_size == 9728
+    assert cfg.connector.pre_norm is True
+    assert cfg.splice_before_embedding_norm is True
+    assert reference.connector.pre_norm is False
+    assert reference.splice_before_embedding_norm is False
     for field in (
         "image_emb_dim",
         "image_num_heads",
@@ -127,3 +131,12 @@ def test_molmo2_vision_stack_wraps_an_external_lm_with_the_4b_vision_and_connect
         "projector_type",
     ):
         assert getattr(cfg.connector, field) == getattr(reference.connector, field), field
+
+    overridden = MultimodalLMConfig.molmo2_vision_stack(
+        lm,
+        image_patch_token_id=100278,
+        connector_pre_norm=False,
+        splice_before_embedding_norm=False,
+    )
+    assert overridden.connector.pre_norm is False
+    assert overridden.splice_before_embedding_norm is False

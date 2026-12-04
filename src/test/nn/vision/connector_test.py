@@ -345,3 +345,50 @@ def test_connector_matches_the_generic_gather_and_attention(pooling_attention_ma
         torch.autograd.grad(ref.square().sum(), params),
     ):
         torch.testing.assert_close(a, b)
+
+
+def test_connector_pre_norm_bounds_outlier_and_backprops():
+    """``pre_norm=True`` bounds large outlier patches before pooling and SwiGLU, stays finite
+    on zero dummy crops, and leaves default (``pre_norm=False``) state_dict intact."""
+    torch.manual_seed(42)
+    base_cfg = _small_cfg(num_input_layers=2, pooling_attention_mask=True)
+    norm_cfg = base_cfg.replace(pre_norm=True)
+
+    base, normed = base_cfg.build(), norm_cfg.build()
+    assert not any("norm" in k for k in base.state_dict())
+    assert {"input_norm.weight", "projector_input_norm.weight"} <= set(normed.state_dict())
+    normed.load_state_dict(base.state_dict(), strict=False)
+
+    x = torch.randn(1, 16, 128) * 1.5
+    x[0, 5] = torch.randn(128) * 62.0  # large outlier patch
+    idx = _row_major_pooled_idx(1, 4, 4)
+
+    base_rms = base(x, idx).pow(2).mean(dim=-1).sqrt()[0]
+    norm_rms = normed(x, idx).pow(2).mean(dim=-1).sqrt()[0]
+    assert (base_rms.max() / base_rms.median()).item() > 20.0
+    assert (norm_rms.max() / norm_rms.median()).item() < 2.5
+
+    x_grad = x.clone().requires_grad_()
+    normed(x_grad, idx).pow(2).mean().backward()
+    assert x_grad.grad is not None and torch.isfinite(x_grad.grad).all()
+    for name, p in normed.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.abs().sum() > 0, name
+
+    # All-zero dummy crop lockstep path stays finite in backward.
+    normed.zero_grad(set_to_none=True)
+    zero_x = torch.zeros(1, 16, 128, requires_grad=True)
+    (0.0 * normed(zero_x, idx).sum()).backward()
+    assert zero_x.grad is not None and torch.isfinite(zero_x.grad).all()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in normed.parameters())
+
+    # reset_parameters restores norm weights even after activation checkpointing.
+    with torch.no_grad():
+        assert normed.input_norm is not None and normed.projector_input_norm is not None
+        normed.input_norm.weight.fill_(7.0)
+        normed.projector_input_norm.weight.fill_(7.0)
+    normed.apply_activation_checkpointing()
+    normed.reset_parameters()
+    torch.testing.assert_close(normed.input_norm.weight, torch.ones_like(normed.input_norm.weight))
+    torch.testing.assert_close(
+        normed.projector_input_norm.weight, torch.ones_like(normed.projector_input_norm.weight)
+    )
