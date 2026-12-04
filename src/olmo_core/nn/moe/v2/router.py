@@ -1,5 +1,15 @@
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Dict, Literal, Optional, Tuple, Union, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Literal,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Union,
+    cast,
+)
 
 import torch
 import torch.distributed as dist
@@ -26,6 +36,7 @@ from ...output_discard_checkpoint import OutputDiscardCheckpoint
 from ..emo import EmoRouterConfig
 from ..loss import MoELoadBalancingLossGranularity, load_balancing_loss, router_z_loss
 from ..router import MoERouterGatingFunction, _uniform_expert_assignment
+from .checkpointing import is_checkpoint_recomputing
 
 if TYPE_CHECKING:
     from olmo_core.train.common import ReduceType
@@ -33,6 +44,27 @@ if TYPE_CHECKING:
 
 def _cast_to_fp32(x: torch.Tensor) -> torch.Tensor:
     return x.float()
+
+
+class RouterAuxLossInfo(NamedTuple):
+    scores: torch.Tensor
+    logits: torch.Tensor
+    batch_size_per_expert: torch.Tensor
+    batched_batch_size_per_expert: torch.Tensor
+    loss_div_factor: Optional[Union[torch.Tensor, float]]
+    token_mask: Optional[torch.Tensor] = None
+
+
+def pop_router_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """Pop router-only kwargs from block ``kwargs`` and map them to router forward parameters."""
+    out: Dict[str, Any] = {}
+    if (segment_ids := kwargs.pop("segment_ids", None)) is not None:
+        out["segment_ids"] = segment_ids
+    if (branch_prefix_end := kwargs.pop("emo_branch_prefix_end", None)) is not None:
+        out["branch_prefix_end"] = branch_prefix_end
+    if (token_mask := kwargs.pop("router_token_mask", None)) is not None:
+        out["token_mask"] = token_mask
+    return out
 
 
 @dataclass
@@ -199,6 +231,13 @@ class MoERouterV2(nn.Module):
         self.sigmoid_stability_epsilon = sigmoid_stability_epsilon
         self.global_load_balancing = global_load_balancing
         self.lb_process_group: Optional[dist.ProcessGroup] = None
+        # Single-slot (local_counts, reduced_counts) from the most recent no-EP forward for
+        # checkpoint recompute; overwritten on each forward so an orphaned forward self-heals.
+        self._forward_global_counts: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self._cache_global_counts_for_recompute: bool = True
+        self._recompute_reused_counts = False
+        # In-flight (counts, work) from start_global_count_reduce on the no-EP path.
+        self._pending_global_counts: Optional[Tuple[torch.Tensor, dist.Work]] = None
 
         if self.lb_loss_count_source not in ("executed", "router_selected"):
             raise OLMoConfigurationError(
@@ -286,6 +325,7 @@ class MoERouterV2(nn.Module):
             torch.zeros(self.num_experts, device=init_device)
         )
         self._global_batch_size_per_expert: Optional[_HiddenTensor] = None
+        self._recompute_count_mismatches: Optional[_HiddenTensor] = None
         self._score_bias_batch_size_per_expert: Optional[_HiddenTensor] = None
         self._load_balancing_loss: Optional[_HiddenTensor] = None
         self._z_loss: Optional[_HiddenTensor] = None
@@ -301,7 +341,6 @@ class MoERouterV2(nn.Module):
         )
         self.reset_parameters()
 
-        self._debug_index = None
         self._recompute_cache = None
         self.use_recompute_cache = False
 
@@ -374,6 +413,15 @@ class MoERouterV2(nn.Module):
     @batch_size_per_expert.setter
     def batch_size_per_expert(self, value: torch.Tensor):
         self._batch_size_per_expert = hide_from_torch(value)
+
+    @property
+    def recompute_count_mismatches(self) -> torch.Tensor:
+        """Number of checkpoint recomputes whose local expert counts differed from the forward pass."""
+        if self._recompute_count_mismatches is None:
+            self._recompute_count_mismatches = hide_from_torch(torch.zeros([], device=self.device))
+        elif self._recompute_count_mismatches.device != self.device:
+            self._recompute_count_mismatches = self._recompute_count_mismatches.to(self.device)
+        return unhide_from_torch(self._recompute_count_mismatches)
 
     @property
     def global_batch_size_per_expert(self) -> Optional[torch.Tensor]:
@@ -547,6 +595,11 @@ class MoERouterV2(nn.Module):
                 # All DP ranks accumulate the same globally reduced counts.
                 ReduceType.mean,
             )
+            if self._recompute_reused_counts:
+                out["recompute count mismatches"] = (
+                    self.recompute_count_mismatches.clone(),
+                    ReduceType.sum,
+                )
 
         # record the number of tokens routed to each routed expert.
         if self.record_routing_batch_size:
@@ -592,6 +645,8 @@ class MoERouterV2(nn.Module):
             bz_per_expert.zero_()
         if (global_bz_per_expert := self.global_batch_size_per_expert) is not None:
             global_bz_per_expert.zero_()
+        if self._recompute_count_mismatches is not None:
+            self.recompute_count_mismatches.zero_()
         if (lb_loss := self.load_balancing_loss) is not None:
             lb_loss.zero_()
         if (z_loss := self.z_loss) is not None:
@@ -614,6 +669,41 @@ class MoERouterV2(nn.Module):
         logits = torch.round(logits.float() * q) / q
         return logits
 
+    @staticmethod
+    def _masked_expert_counts(
+        expert_indices: torch.Tensor,
+        num_experts: int,
+        token_mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Count routed tokens per expert over ``token_mask`` positions only.
+
+        Uses a direct ``scatter_add_`` into a ``(B, num_experts)`` buffer rather than
+        allocating a ``(B, S, num_experts)`` intermediate.
+        """
+        bsz = expert_indices.shape[0]
+        flat_indices = expert_indices.reshape(bsz, -1)
+        flat_weights = (
+            token_mask.to(device=expert_indices.device, dtype=expert_indices.dtype)
+            .unsqueeze(-1)
+            .expand_as(expert_indices)
+            .reshape(bsz, -1)
+        )
+        batched = torch.zeros(
+            (bsz, num_experts), dtype=expert_indices.dtype, device=expert_indices.device
+        )
+        batched.scatter_add_(1, flat_indices, flat_weights)
+        return batched.sum(dim=0), batched
+
+    def _expert_counts(
+        self,
+        expert_indices: torch.Tensor,
+        token_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if token_mask is not None:
+            return self._masked_expert_counts(expert_indices, self.num_experts, token_mask)
+        batched = ops.batched_histc(expert_indices, self.num_experts).sum(dim=1)
+        return batched.sum(dim=0), batched
+
     @nvtx.annotate("MoERouter.forward", color="blue")
     def forward(
         self,
@@ -622,18 +712,29 @@ class MoERouterV2(nn.Module):
         *,
         loss_div_factor: Optional[Union[torch.Tensor, float]] = None,
         segment_ids: Optional[torch.Tensor] = None,
+        token_mask: Optional[torch.Tensor] = None,
+        branch_prefix_end: Optional[torch.Tensor] = None,
     ) -> Tuple[
-        torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]
+        torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[RouterAuxLossInfo]
     ]:
         """
         Given the input ``x`` of shape ``(B, S, d_model)``, compute the experts assignment.
 
+        :param token_mask: Optional boolean mask of shape ``(B, S)`` marking valid tokens.
+            Returned dispatch counts include all tokens; auxiliary losses and metrics exclude
+            masked positions.
+
         :returns: The expert weights of shape ``(B, S, top_k)``,
             the expert indices of shape ``(B, S, top_k)``,
             the total number of items routed to each expert, with shape ``(num_experts,)``,
-            and optionally the auxiliary losses.
+            and optionally the auxiliary loss inputs.
         """
-        del segment_ids
+        del segment_ids, branch_prefix_end
+        if token_mask is not None and token_mask.shape != x.shape[:2]:
+            raise OLMoConfigurationError(
+                f"token_mask shape {tuple(token_mask.shape)} must match token shape "
+                f"{tuple(x.shape[:2])}"
+            )
 
         # shape: (batch_size, seq_len, d_model)
         x = self.jitter(x)
@@ -762,47 +863,134 @@ class MoERouterV2(nn.Module):
             expert_weights = expert_weights * (self.original_top_k / self.top_k) ** 0.5
 
         with torch.no_grad():
-            # Histogram the expert ids to identify the number of items/tokens routed to each expert.
-            # shape: (batch_size, seq_len, num_experts)
-            batched_batch_size_per_expert = ops.batched_histc(expert_indices, self.num_experts)
-            # shape: (batch_size, num_experts)
-            batched_batch_size_per_expert = batched_batch_size_per_expert.sum(dim=1)
-            # shape: (num_experts,)
-            batch_size_per_expert = batched_batch_size_per_expert.sum(dim=0)
+            # Dispatch counts include all tokens so permute/grouped_mm/EP split sizes match B*S*top_k.
+            batch_size_per_expert, batched_batch_size_per_expert = self._expert_counts(
+                expert_indices
+            )
+            aux_counts, aux_batched_counts = (
+                self._expert_counts(expert_indices, token_mask)
+                if token_mask is not None
+                else (batch_size_per_expert, batched_batch_size_per_expert)
+            )
 
-        # with torch.no_grad():
-        #     if self._debug_index is None: # first forward
-        #         self._debug_index = expert_indices.detach().cpu()
-        #     else: # recompute
-        #         recomputed = expert_indices.detach().cpu()
-        #         if not (self._debug_index == recomputed).all():
-        #             print("Debug expert indices mismatch!")
-        #             with open(f"/workspace/{dist.get_rank()}_ori_index.pt", "wb") as f:
-        #                 torch.save(self._debug_index, f)
-        #             with open(f"/workspace/{dist.get_rank()}_recomputed_index.pt", "wb") as f:
-        #                 torch.save(recomputed, f)
-        #             debug_info = {
-        #                 'scores': scores.detach().cpu(),
-        #                 'expert_weights': expert_weights.detach().cpu(),
-        #                 'logits': logits.detach().cpu(),
-        #                 'weight': self.weight.data.detach().cpu(),
-        #                 'x': x.detach().cpu(),
-        #             }
-        #             with open(f"/workspace/{dist.get_rank()}_debug_info.pt", "wb") as f:
-        #                 torch.save(debug_info, f)
-
-        #             raise ValueError("Debug expert indices mismatch!")
-        #         else:
-        #             self._debug_index = None #
-
-        aux_loss_info = (
-            scores,
-            logits,
-            batch_size_per_expert,
-            batched_batch_size_per_expert,
-            loss_div_factor,
+        aux_loss_info = RouterAuxLossInfo(
+            scores=scores,
+            logits=logits,
+            batch_size_per_expert=aux_counts,
+            batched_batch_size_per_expert=aux_batched_counts,
+            loss_div_factor=loss_div_factor,
+            token_mask=token_mask,
         )
         return expert_weights, expert_indices, batch_size_per_expert, aux_loss_info
+
+    def _require_lb_process_group(self) -> dist.ProcessGroup:
+        if self.lb_process_group is None:
+            raise RuntimeError(
+                "global_load_balancing requires a load-balancing process group; "
+                "apply data parallelism before training"
+            )
+        return self.lb_process_group
+
+    def _launch_global_count_reduce(
+        self, batch_size_per_expert: torch.Tensor
+    ) -> Tuple[torch.Tensor, dist.Work]:
+        counts = batch_size_per_expert.float().clone()
+        work = dist.all_reduce(
+            counts, op=dist.ReduceOp.SUM, group=self._require_lb_process_group(), async_op=True
+        )
+        assert work is not None
+        return counts, work
+
+    @torch.compiler.disable
+    def start_global_count_reduce(self, batch_size_per_expert: torch.Tensor) -> bool:
+        """
+        Launch an asynchronous sum all-reduce of ``batch_size_per_expert`` over the load-balancing
+        process group so communication overlaps with expert compute.
+
+        Used on the no-EP forward path (``combined_forward_no_ep``); EP forwards reduce inline so
+        single-slot pending/cached state is not shared across TBO's interleaved microbatches and
+        concurrent EP collectives stay isolated.
+
+        :param batch_size_per_expert: Rank-local token counts per expert, shape ``(num_experts,)``.
+
+        :returns: ``True`` if an all-reduce was launched; ``False`` when global load balancing is
+            inactive or when checkpoint recomputation will reuse cached forward counts.
+        """
+        if not (self.global_load_balancing and self.training and torch.is_grad_enabled()):
+            return False
+        recomputing = is_checkpoint_recomputing()
+        if recomputing and self._forward_global_counts is not None:
+            return False
+        if not recomputing:
+            self._forward_global_counts = None
+        self._pending_global_counts = self._launch_global_count_reduce(batch_size_per_expert)
+        return True
+
+    @torch.compiler.disable
+    def _reduced_global_counts(
+        self,
+        batch_size_per_expert: torch.Tensor,
+        recomputing: Optional[bool] = None,
+    ) -> torch.Tensor:
+        """
+        Return expert counts averaged over the load-balancing group on the no-EP path, reusing
+        cached forward counts during recompute or completing the pending async all-reduce.
+        """
+        if recomputing is None:
+            recomputing = is_checkpoint_recomputing()
+        if recomputing and self._forward_global_counts is not None:
+            # Reuse forward's reduced counts during recompute and track any count drift.
+            # Collective participation depends only on lockstep slot presence, never on per-rank
+            # tensor equality, so FP nondeterminism cannot cause ranks to diverge on all_reduce.
+            local, counts = self._forward_global_counts
+            self._forward_global_counts = None
+            self._recompute_reused_counts = True
+            self.recompute_count_mismatches.add_((local != batch_size_per_expert).any())
+            return counts
+        pending, self._pending_global_counts = self._pending_global_counts, None
+        if pending is None:
+            pending = self._launch_global_count_reduce(batch_size_per_expert)
+        counts, work = pending
+        work.wait()
+        counts.div_(dist.get_world_size(self._require_lb_process_group()))
+        if not recomputing:
+            self._forward_global_counts = (
+                (batch_size_per_expert.detach(), counts)
+                if self._cache_global_counts_for_recompute
+                else None
+            )
+        return counts
+
+    @torch.compiler.disable
+    def _accumulate_aux_loss_metrics(
+        self,
+        *,
+        batch_size_per_expert: torch.Tensor,
+        global_batch_size_per_expert: Optional[torch.Tensor],
+        lb_loss: Optional[torch.Tensor],
+        z_loss: Optional[torch.Tensor],
+        orth_loss: Optional[torch.Tensor],
+    ) -> None:
+        if is_checkpoint_recomputing():
+            return
+        if lb_loss is not None:
+            assert self.load_balancing_loss is not None
+            # NOTE: under TP the loss is a replicated-scalar DTensor; the metric accumulator is a
+            # plain tensor, so accumulate its local value to avoid a plain-tensor += DTensor error.
+            self.load_balancing_loss += get_local_tensor(lb_loss)
+        if z_loss is not None:
+            assert self.z_loss is not None
+            self.z_loss += get_local_tensor(z_loss)
+        if orth_loss is not None:
+            assert self.orth_loss is not None
+            self.orth_loss += get_local_tensor(orth_loss)
+        self.batch_size_per_expert += batch_size_per_expert
+        if global_batch_size_per_expert is not None:
+            assert self.global_batch_size_per_expert is not None
+            self.global_batch_size_per_expert += global_batch_size_per_expert
+        if self.bias_gamma is not None:
+            assert self.score_bias_batch_size_per_expert is not None
+            self.score_bias_batch_size_per_expert += batch_size_per_expert
 
     @nvtx.annotate("MoERouter.compute_aux_loss")
     def compute_aux_loss(
@@ -812,37 +1000,51 @@ class MoERouterV2(nn.Module):
         batch_size_per_expert,
         batched_batch_size_per_expert,
         loss_div_factor,
+        token_mask: Optional[torch.Tensor] = None,
         *,
-        accumulate_metrics: bool = True,
+        accumulate_metrics: Optional[bool] = True,
+        recomputing: Optional[bool] = None,
+        overlapped_global_counts: bool = False,
     ) -> Optional[torch.Tensor]:
+        """
+        Compute auxiliary router losses and optionally accumulate router metrics.
+
+        :param accumulate_metrics: ``True`` to accumulate inline, ``False`` to skip (keeping
+            ``fullgraph=True`` tracing free of graph breaks), or ``None`` to skip during
+            activation-checkpoint recompute outside ``torch.compile`` so forward and recompute
+            share one identical compiled graph and save the exact same tensors.
+        :param recomputing: Optional explicit recompute flag for ``overlapped_global_counts=True``;
+            when ``None``, resolved inside ``_reduced_global_counts``.
+        :param overlapped_global_counts: ``True`` on the no-EP path that launched
+            ``start_global_count_reduce``; ``False`` on EP paths so both forward and recompute
+            reduce counts inline in the compiled graph.
+        """
         # Maybe compute auxiliary losses and accumulate metrics.
         aux_loss: Optional[torch.Tensor] = None
         if self.training and torch.is_grad_enabled():
             global_batch_size_per_expert = None
             if self.global_load_balancing:
-                if self.lb_process_group is None:
-                    raise RuntimeError(
-                        "global_load_balancing requires a load-balancing process group; "
-                        "apply data parallelism before training"
+                if overlapped_global_counts:
+                    global_batch_size_per_expert = self._reduced_global_counts(
+                        batch_size_per_expert, recomputing
                     )
-                # DDP averages parameter gradients, and the training module supplies a
-                # loss_div_factor normalized by the DP world size. Average the global counts
-                # to preserve the single-rank-equivalent auxiliary-loss scale.
-                global_batch_size_per_expert = batch_size_per_expert.float().clone()
-                # TODO: This is a tiny but synchronous collective for every routed MoE layer
-                # and microbatch, so latency can dominate its bandwidth cost, especially across
-                # nodes. Consider coalescing count reductions across layers/microbatches or
-                # overlapping asynchronous reductions with other work.
-                dist.all_reduce(
-                    global_batch_size_per_expert,
-                    op=dist.ReduceOp.SUM,
-                    group=self.lb_process_group,
-                )
-                global_batch_size_per_expert.div_(dist.get_world_size(self.lb_process_group))
+                else:
+                    lb_group = self._require_lb_process_group()
+                    # DDP averages parameter gradients, and the training module supplies a
+                    # loss_div_factor normalized by the DP world size. Average the global counts
+                    # to preserve the single-rank-equivalent auxiliary-loss scale.
+                    global_batch_size_per_expert = batch_size_per_expert.float().clone()
+                    # Inline reduction when the block did not start an overlapped reduce via
+                    # start_global_count_reduce (EP paths and fullgraph torch.compile callers).
+                    dist.all_reduce(
+                        global_batch_size_per_expert,
+                        op=dist.ReduceOp.SUM,
+                        group=lb_group,
+                    )
+                    global_batch_size_per_expert.div_(dist.get_world_size(lb_group))
 
+            lb_loss: Optional[torch.Tensor] = None
             if self.lb_loss_weight is not None:
-                assert self.load_balancing_loss is not None
-
                 # Make sure scores are normalized, otherwise load balancing loss doesn't work well.
                 if self.gating_function == MoERouterGatingFunction.sigmoid:
                     scores = scores / scores.sum(dim=-1, keepdim=True)
@@ -859,10 +1061,10 @@ class MoERouterV2(nn.Module):
                     # router-local replay state that may have changed before recomputation.
                     with torch.no_grad():
                         current_indices = self.get_top_k(scores.detach())[1]
-                        lb_batched_batch_size_per_expert = ops.batched_histc(
-                            current_indices, self.num_experts
-                        ).sum(dim=1)
-                        lb_batch_size_per_expert = lb_batched_batch_size_per_expert.sum(dim=0)
+                        (
+                            lb_batch_size_per_expert,
+                            lb_batched_batch_size_per_expert,
+                        ) = self._expert_counts(current_indices, token_mask)
 
                 lb_loss = load_balancing_loss(
                     num_experts=self.num_experts,
@@ -874,8 +1076,10 @@ class MoERouterV2(nn.Module):
                     loss_div_factor=loss_div_factor,
                     tp_mesh=self.tp_mesh,
                     cp_mesh=self.cp_mesh,
+                    token_mask=token_mask,
                 )
-                if accumulate_metrics:
+                if accumulate_metrics is True:
+                    assert self.load_balancing_loss is not None
                     # NOTE: under TP the loss is a replicated-scalar DTensor; the metric
                     # accumulator is a plain tensor, so accumulate its local value to avoid
                     # a plain-tensor += DTensor in-place error. The training path below keeps
@@ -885,24 +1089,25 @@ class MoERouterV2(nn.Module):
                 scaled_lb_loss = self.lb_loss_weight * lb_loss
                 aux_loss = scaled_lb_loss
 
+            z_loss: Optional[torch.Tensor] = None
             if self.z_loss_weight is not None:
-                assert self.z_loss is not None
-
                 z_loss = router_z_loss(
                     expert_logits=logits,
                     loss_div_factor=loss_div_factor,
                     tp_mesh=self.tp_mesh,
                     cp_mesh=self.cp_mesh,
+                    token_mask=token_mask,
                 )
-                if accumulate_metrics:
+                if accumulate_metrics is True:
+                    assert self.z_loss is not None
                     self.z_loss += get_local_tensor(z_loss.detach())
 
                 scaled_z_loss = self.z_loss_weight * z_loss
                 aux_loss = scaled_z_loss if aux_loss is None else aux_loss + scaled_z_loss
 
+            orth_loss: Optional[torch.Tensor] = None
             if self.orth_loss_weight is not None:
                 # TODO: should only compute orthogonal loss on the last micro batch because the loss is only computed on the router weights.
-                assert self.orth_loss is not None
 
                 # NOTE: loss_div_factor is the total number of tokens in the global batch.
                 # orth_loss_div_factor  is approximately the number of micro batches in the global batch.
@@ -917,12 +1122,22 @@ class MoERouterV2(nn.Module):
 
                 orth_loss = self.compute_orthogonal_loss() * orth_loss_factor
 
-                if accumulate_metrics:
+                if accumulate_metrics is True:
+                    assert self.orth_loss is not None
                     self.orth_loss += get_local_tensor(orth_loss.detach())
 
                 scaled_orth_loss = self.orth_loss_weight * orth_loss
                 aux_loss = scaled_orth_loss if aux_loss is None else aux_loss + scaled_orth_loss
-            if accumulate_metrics:
+
+            if accumulate_metrics is None:
+                self._accumulate_aux_loss_metrics(
+                    batch_size_per_expert=batch_size_per_expert,
+                    global_batch_size_per_expert=global_batch_size_per_expert,
+                    lb_loss=None if lb_loss is None else lb_loss.detach(),
+                    z_loss=None if z_loss is None else z_loss.detach(),
+                    orth_loss=None if orth_loss is None else orth_loss.detach(),
+                )
+            elif accumulate_metrics:
                 self.batch_size_per_expert += batch_size_per_expert
                 if global_batch_size_per_expert is not None:
                     assert self.global_batch_size_per_expert is not None

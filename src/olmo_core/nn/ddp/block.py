@@ -34,10 +34,7 @@ from ..moe.v2.activation_debug import (
     EP_NO_SYNC_SAVED_ACTIVATIONS_DEBUG_ENABLED,
     maybe_dump_ep_no_sync_saved_activations,
 )
-from ..moe.v2.checkpointing import (
-    get_rowwise_checkpoint_state,
-    is_checkpoint_recomputing,
-)
+from ..moe.v2.checkpointing import get_rowwise_checkpoint_state
 from ..moe.v2.ep_config import ExpertParallelConfig, ExpertParallelPath
 from ..moe.v2.ep_no_sync_1d import (
     combined_forward_ep_no_sync_1d as _combined_forward_ep_no_sync_1d,
@@ -68,7 +65,7 @@ from ..moe.v2.fp8 import refresh_rowwise_fp8_cache as _refresh_rowwise_fp8_cache
 from ..moe.v2.fp8 import shared_experts_forward_rowwise_fp8
 from ..moe.v2.no_ep import combined_forward_no_ep as _combined_forward_no_ep
 from ..moe.v2.routed_experts import RoutedExperts, RoutedExpertsConfig
-from ..moe.v2.router import MoERouterConfigV2, MoERouterV2
+from ..moe.v2.router import MoERouterConfigV2, MoERouterV2, pop_router_kwargs
 from ..moe.v2.shared_experts import SharedExperts, SharedExpertsConfig
 
 # Process-local cache for the EP->group "0" symmetric-memory alias.
@@ -1197,15 +1194,15 @@ class OLMoDDPTransformerBlock(olmo_core.nn.transformer.block.TransformerBlockBas
         routed_expert_router_aux_loss_info: Optional[Tuple[object, ...]],
         *,
         accumulate_metrics: Optional[bool] = None,
+        overlapped_global_counts: bool = False,
     ) -> torch.Tensor:
         if routed_expert_router_aux_loss_info is None:
             return x
         assert self.routed_experts_router is not None
-        if accumulate_metrics is None:
-            accumulate_metrics = not is_checkpoint_recomputing()
         routed_expert_router_aux_loss = self.routed_experts_router.compute_aux_loss(
             *routed_expert_router_aux_loss_info,
             accumulate_metrics=accumulate_metrics,
+            overlapped_global_counts=overlapped_global_counts,
         )
         if routed_expert_router_aux_loss is None:
             return x
@@ -1235,6 +1232,7 @@ class OLMoDDPTransformerBlock(olmo_core.nn.transformer.block.TransformerBlockBas
         block_inp = x
         del x
 
+        pop_router_kwargs(kwargs)
         attn_res_out = self._checkpointed_res_norm_attn(block_inp, **kwargs)
         kwargs.pop("max_doc_len", None)
         kwargs.pop("cu_doc_lens", None)

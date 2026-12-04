@@ -225,6 +225,8 @@ class MultimodalOLMoDDPOptimizer(OLMoDDPOptimizer):
             self.latest_clip_group_coefficients[group_name] = clip_coefficient
         return total_grad_norm
 
+    # Match base class: tracing guards on len(self._losses) and recompiles every step.
+    @torch._dynamo.disable()
     def get_step_factor(self) -> torch.Tensor:
         """
         The skip-step factor of :class:`~olmo_core.optim.moe_optimizer.OLMoDDPOptimizer`, and, with

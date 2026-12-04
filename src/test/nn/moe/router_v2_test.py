@@ -379,3 +379,296 @@ def test_router_tp_accumulates_aux_losses_cpu():
         func_args=(torch.device("cpu"),),
         start_method="spawn",
     )
+
+
+class _FakeWork:
+    """Stands in for the pending all-reduce: ``wait`` applies the other rank's counts."""
+
+    def __init__(self, counts: torch.Tensor, other: torch.Tensor):
+        self.counts, self.other, self.waited = counts, other, False
+
+    def wait(self):
+        self.waited = True
+        self.counts.add_(self.other)
+
+
+def _router_with_fake_group(monkeypatch: pytest.MonkeyPatch, other_counts: torch.Tensor):
+    router = _build(top_k=1, num_experts=2, lb_loss_weight=1.0, global_load_balancing=True)
+    router.lb_process_group = object()  # type: ignore[assignment]
+    calls = {"async": 0, "sync": 0}
+
+    def fake_all_reduce(counts, *, op, group, async_op=False):
+        assert op == dist.ReduceOp.SUM and group is router.lb_process_group
+        if async_op:
+            calls["async"] += 1
+            return _FakeWork(counts, other_counts)
+        calls["sync"] += 1
+        counts.add_(other_counts)
+
+    monkeypatch.setattr(router_v2.dist, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(router_v2.dist, "get_world_size", lambda group: 2)
+    return router, calls
+
+
+def _aux_loss_with_counts(router, local_counts, **kwargs):
+    scores = torch.full((1, 8, 2), 0.5, requires_grad=True)
+    loss = router.compute_aux_loss(
+        scores, scores.log(), local_counts, local_counts[None], 8.0, **kwargs
+    )
+    assert loss is not None
+    return loss
+
+
+def test_pending_count_reduce_waited_and_reused_in_recompute(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    router, calls = _router_with_fake_group(monkeypatch, torch.tensor([0.0, 8.0]))
+    local_counts = torch.tensor([8, 0])
+
+    assert router.start_global_count_reduce(local_counts) and calls == {"async": 1, "sync": 0}
+    assert router._pending_global_counts is not None
+    counts, work = router._pending_global_counts
+    assert not work.waited
+    loss = _aux_loss_with_counts(router, local_counts, overlapped_global_counts=True)
+    assert work.waited and router._pending_global_counts is None
+    assert router._forward_global_counts is not None
+    torch.testing.assert_close(counts, torch.tensor([4.0, 4.0]))
+    torch.testing.assert_close(router.global_batch_size_per_expert, torch.tensor([4.0, 4.0]))
+
+    # Recompute on the overlapped no-EP path reuses forward counts without another collective.
+    recomputed = _aux_loss_with_counts(
+        router,
+        local_counts.clone(),
+        accumulate_metrics=False,
+        recomputing=True,
+        overlapped_global_counts=True,
+    )
+    assert calls == {"async": 1, "sync": 0}
+    assert router._forward_global_counts is None
+    torch.testing.assert_close(recomputed, loss)
+    torch.testing.assert_close(router.global_batch_size_per_expert, torch.tensor([4.0, 4.0]))
+    metrics = router.compute_metrics(reset=False)
+    torch.testing.assert_close(metrics["recompute count mismatches"][0], torch.tensor(0.0))
+
+    # Inline (EP) recompute reduces synchronously inline, matching its forward pass.
+    inline_recomputed = _aux_loss_with_counts(
+        router,
+        local_counts,
+        accumulate_metrics=False,
+        recomputing=True,
+        overlapped_global_counts=False,
+    )
+    assert calls == {"async": 1, "sync": 1}
+    torch.testing.assert_close(inline_recomputed, loss)
+
+    # Empty-cache overlapped recompute falls back to reducing; mismatched recompute counts increment.
+    _aux_loss_with_counts(
+        router,
+        local_counts,
+        accumulate_metrics=False,
+        recomputing=True,
+        overlapped_global_counts=True,
+    )
+    assert calls == {"async": 2, "sync": 1}
+    assert router.start_global_count_reduce(local_counts)
+    _aux_loss_with_counts(router, local_counts, overlapped_global_counts=True)
+    _aux_loss_with_counts(
+        router,
+        torch.tensor([7, 1]),
+        accumulate_metrics=False,
+        recomputing=True,
+        overlapped_global_counts=True,
+    )
+    metrics = router.compute_metrics()
+    torch.testing.assert_close(metrics["recompute count mismatches"][0], torch.tensor(1.0))
+    torch.testing.assert_close(router.recompute_count_mismatches, torch.tensor(0.0))
+
+
+def test_orphaned_forward_self_heals_single_slot_cache(monkeypatch: pytest.MonkeyPatch):
+    router, calls = _router_with_fake_group(monkeypatch, torch.tensor([0.0, 8.0]))
+
+    # Orphaned training forward (no recompute/backward ever follows).
+    assert router.start_global_count_reduce(torch.tensor([8, 0]))
+    _aux_loss_with_counts(router, torch.tensor([8, 0]), overlapped_global_counts=True)
+    assert router._forward_global_counts is not None
+    assert calls == {"async": 1, "sync": 0}
+
+    # Subsequent normal forward/recompute pairs overwrite the single slot and stay in sync.
+    for local_counts in (torch.tensor([5, 3]), torch.tensor([2, 6])):
+        assert router.start_global_count_reduce(local_counts)
+        loss = _aux_loss_with_counts(router, local_counts, overlapped_global_counts=True)
+        recomputed = _aux_loss_with_counts(
+            router,
+            local_counts.clone(),
+            accumulate_metrics=False,
+            recomputing=True,
+            overlapped_global_counts=True,
+        )
+        assert router._forward_global_counts is None
+        torch.testing.assert_close(recomputed, loss)
+
+    assert calls == {"async": 3, "sync": 0}
+    metrics = router.compute_metrics()
+    torch.testing.assert_close(metrics["recompute count mismatches"][0], torch.tensor(0.0))
+
+
+def test_start_global_count_reduce_guards(monkeypatch: pytest.MonkeyPatch):
+    router, calls = _router_with_fake_group(monkeypatch, torch.tensor([0.0, 8.0]))
+    router.eval()
+    assert not router.start_global_count_reduce(torch.tensor([8, 0]))
+    router.train()
+    with torch.no_grad():
+        assert not router.start_global_count_reduce(torch.tensor([8, 0]))
+    local = _build(top_k=1, num_experts=2, lb_loss_weight=1.0)
+    assert not local.start_global_count_reduce(torch.tensor([8, 0]))
+    assert calls == {"async": 0, "sync": 0}
+    router.lb_process_group = None
+    with pytest.raises(RuntimeError, match="process group"):
+        router.start_global_count_reduce(torch.tensor([8, 0]))
+
+
+def _run_overlapped_count_reduce_matches_synchronous():
+    group = dist.group.WORLD
+    rank = get_rank()
+    torch.manual_seed(11 + rank)
+    x = torch.randn(1, 8, 4)
+    losses, grads = [], []
+    for overlapped in (False, True):
+        torch.manual_seed(3)
+        router = _build(
+            d_model=4, num_experts=4, top_k=1, lb_loss_weight=1.0, global_load_balancing=True
+        )
+        router.set_load_balancing_process_group(group)
+        _, _, counts, aux = router(x, False, loss_div_factor=8.0)
+        assert aux is not None
+        started = router.start_global_count_reduce(counts) if overlapped else False
+        assert started == overlapped
+        loss = router.compute_aux_loss(*aux, overlapped_global_counts=overlapped)
+        assert loss is not None
+        loss.backward()
+        assert router.weight.grad is not None
+        losses.append(loss.detach().clone())
+        grads.append(router.weight.grad.clone())
+        if overlapped:
+            # The recompute of this micro-batch reuses the reduced counts: same loss again.
+            _, _, _, aux_again = router(x, False, loss_div_factor=8.0)
+            assert aux_again is not None
+            again = router.compute_aux_loss(
+                *aux_again,
+                accumulate_metrics=False,
+                recomputing=True,
+                overlapped_global_counts=True,
+            )
+            assert again is not None
+            torch.testing.assert_close(again, loss)
+            torch.testing.assert_close(router.recompute_count_mismatches, torch.tensor(0.0))
+    torch.testing.assert_close(losses[1], losses[0])
+    torch.testing.assert_close(grads[1], grads[0])
+
+
+def test_overlapped_count_reduce_matches_synchronous_cpu():
+    run_distributed_test(
+        _run_overlapped_count_reduce_matches_synchronous,
+        world_size=2,
+        backend="gloo",
+        start_method="spawn",
+    )
+
+
+@pytest.mark.parametrize(
+    "granularity",
+    [MoELoadBalancingLossGranularity.local_batch, MoELoadBalancingLossGranularity.instance],
+)
+def test_router_token_mask_excludes_padding_from_aux_loss_and_metrics(granularity):
+    torch.manual_seed(42)
+    router = _build(
+        d_model=8,
+        num_experts=4,
+        top_k=2,
+        lb_loss_weight=0.05,
+        z_loss_weight=0.01,
+        lb_loss_granularity=granularity,
+    )
+    router.train()
+
+    x_valid = torch.randn(2, 6, 8, requires_grad=True)
+    x_pad = torch.randn(2, 4, 8) * 10.0
+    x_full = torch.cat([x_valid.detach(), x_pad], dim=1).requires_grad_(True)
+    token_mask = torch.cat(
+        [torch.ones((2, 6), dtype=torch.bool), torch.zeros((2, 4), dtype=torch.bool)], dim=1
+    )
+
+    _, _, _, ref_aux = router(x_valid, False, loss_div_factor=12.0)
+    assert ref_aux is not None
+    ref_loss = router.compute_aux_loss(*ref_aux)
+    assert ref_loss is not None
+    ref_loss.backward()
+    ref_lb = router.load_balancing_loss.clone()
+    ref_z = router.z_loss.clone()
+    ref_hist = router.batch_size_per_expert.clone()
+    ref_w_grad = router.weight.grad.clone()
+    ref_x_grad = x_valid.grad.clone()
+
+    router.reset_metrics()
+    router.zero_grad()
+
+    _, _, dispatch_counts, masked_aux = router(
+        x_full, False, loss_div_factor=12.0, token_mask=token_mask
+    )
+    assert dispatch_counts.sum().item() == 2 * 10 * 2
+    assert masked_aux is not None
+    assert masked_aux.batch_size_per_expert.sum().item() == 2 * 6 * 2
+    masked_loss = router.compute_aux_loss(*masked_aux)
+    assert masked_loss is not None
+    masked_loss.backward()
+
+    torch.testing.assert_close(masked_loss, ref_loss)
+    torch.testing.assert_close(router.load_balancing_loss, ref_lb)
+    torch.testing.assert_close(router.z_loss, ref_z)
+    torch.testing.assert_close(router.batch_size_per_expert, ref_hist)
+    torch.testing.assert_close(router.weight.grad, ref_w_grad)
+    torch.testing.assert_close(x_full.grad[:, :6], ref_x_grad)
+    torch.testing.assert_close(x_full.grad[:, 6:], torch.zeros_like(x_full.grad[:, 6:]))
+
+
+@pytest.mark.parametrize(
+    "granularity",
+    [MoELoadBalancingLossGranularity.local_batch, MoELoadBalancingLossGranularity.instance],
+)
+def test_router_token_mask_edge_cases(granularity):
+    torch.manual_seed(7)
+    router = _build(
+        d_model=8,
+        num_experts=4,
+        top_k=2,
+        lb_loss_weight=0.1,
+        z_loss_weight=0.01,
+        lb_loss_granularity=granularity,
+    )
+    x = torch.randn(2, 5, 8)
+    _, _, c1, aux1 = router(x, False, loss_div_factor=10.0)
+    l1 = router.compute_aux_loss(*aux1, accumulate_metrics=False)
+    _, _, c2, aux2 = router(
+        x, False, loss_div_factor=10.0, token_mask=torch.ones((2, 5), dtype=torch.bool)
+    )
+    l2 = router.compute_aux_loss(*aux2, accumulate_metrics=False)
+    torch.testing.assert_close(c1, c2, rtol=0, atol=0)
+    torch.testing.assert_close(l1, l2, rtol=0, atol=0)
+
+    # Without explicit loss_div_factor, divisor falls back to valid token count.
+    _, _, _, aux_unmasked_none = router(x[:, :3], False, loss_div_factor=None)
+    l_unmasked_none = router.compute_aux_loss(*aux_unmasked_none, accumulate_metrics=False)
+    partial_mask = torch.cat(
+        [torch.ones((2, 3), dtype=torch.bool), torch.zeros((2, 2), dtype=torch.bool)], dim=1
+    )
+    _, _, _, aux_masked_none = router(x, False, loss_div_factor=None, token_mask=partial_mask)
+    l_masked_none = router.compute_aux_loss(*aux_masked_none, accumulate_metrics=False)
+    torch.testing.assert_close(l_masked_none, l_unmasked_none)
+
+    # All-False mask produces finite zero auxiliary loss.
+    _, _, _, aux_empty = router(
+        x, False, loss_div_factor=None, token_mask=torch.zeros((2, 5), dtype=torch.bool)
+    )
+    l_empty = router.compute_aux_loss(*aux_empty, accumulate_metrics=False)
+    assert l_empty is not None and torch.isfinite(l_empty)
+    torch.testing.assert_close(l_empty, torch.zeros_like(l_empty))

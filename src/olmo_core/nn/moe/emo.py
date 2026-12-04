@@ -20,6 +20,11 @@ class EmoRouterConfig(Config):
     inference: a document's first token keeps its own top experts and the pool tightens as the
     document goes on. The last token's pool equals the whole-document pool.
     """
+    reuse_routing_in_recompute: bool = True
+    """
+    Reuse the forward pass's selected expert indices during activation-checkpoint recomputation
+    to skip redundant document-pool selection (prefix sum, sort, and top-k).
+    """
 
     def validate_for_router(self, *, num_experts: int, top_k: int) -> None:
         if not 0 < self.min_document_expert_pool <= self.max_document_expert_pool:

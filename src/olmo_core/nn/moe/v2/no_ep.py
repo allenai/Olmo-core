@@ -15,6 +15,7 @@ from ...moe.utils import (
 from ..utils import moe_permute_no_compile, moe_unpermute_no_compile
 from .fp8 import shared_experts_forward_rowwise_fp8
 from .routed_experts import requires_host_side_split_sizes
+from .router import pop_router_kwargs
 
 if TYPE_CHECKING:
     from olmo_core.nn.ddp.block import OLMoDDPTransformerBlock
@@ -65,7 +66,7 @@ def combined_forward_no_ep(
     block_inp = x
     del x
 
-    segment_ids = kwargs.pop("segment_ids", None)
+    router_kwargs = pop_router_kwargs(kwargs)
     attn_res_out = self._res_norm_attn(block_inp, **kwargs)
     kwargs.pop("max_doc_len", None)
     kwargs.pop("cu_doc_lens", None)
@@ -81,8 +82,13 @@ def combined_forward_no_ep(
         moe_inp,
         False,
         loss_div_factor=loss_div_factor,
-        **({"segment_ids": segment_ids} if segment_ids is not None else {}),
+        **router_kwargs,
     )
+    # Overlap global load-balancing count all-reduce with expert compute; compute_aux_loss waits on it.
+    if routed_expert_router_aux_loss_info is not None:
+        self.routed_experts_router.start_global_count_reduce(
+            routed_expert_router_aux_loss_info.batch_size_per_expert
+        )
 
     shared_rowwise_fp8_cfg = self.rowwise_fp8
     routed_rowwise_fp8_cfg = self.routed_experts.rowwise_fp8
@@ -212,4 +218,5 @@ def combined_forward_no_ep(
     return self._attach_routed_aux_loss(
         final_out,
         routed_expert_router_aux_loss_info,
+        overlapped_global_counts=True,
     )
