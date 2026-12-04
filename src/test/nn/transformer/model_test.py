@@ -24,6 +24,7 @@ from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.attention import (
     AttentionBackendName,
     AttentionConfig,
+    AttentionType,
     GatedDeltaNetConfig,
     KimiDeltaAttentionConfig,
     RingAttentionLoadBalancerType,
@@ -844,6 +845,43 @@ def test_gemma3_builder_configs_match_released_checkpoints(
 def test_gemma3_1B_num_params_matches_released_checkpoint():
     # Parameter count of google/gemma-3-1b-pt (tied embeddings), from the Hub API.
     assert TransformerConfig.gemma3_1B().num_params == 999_885_952
+
+
+@pytest.mark.parametrize(
+    "config_builder,expected_scale",
+    [
+        # `query_pre_attn_scalar` of the released checkpoints: 256 for 1B, 4B and 12B (the head
+        # dimension, so the default scale), 168 for 27B (not its head dimension of 128).
+        pytest.param(TransformerConfig.gemma3_1B, 256**-0.5, id="gemma3_1B"),
+        pytest.param(TransformerConfig.gemma3_4B, 256**-0.5, id="gemma3_4B"),
+        pytest.param(TransformerConfig.gemma3_12B, 256**-0.5, id="gemma3_12B"),
+        pytest.param(TransformerConfig.gemma3_27B, 168**-0.5, id="gemma3_27B"),
+    ],
+)
+def test_gemma3_attention_scale_matches_released_checkpoints(config_builder, expected_scale):
+    config = config_builder()
+    for layer_idx in (0, config.n_layers - 1):  # a local and a global layer
+        block = config.resolved_block_configs[layer_idx % len(config.resolved_block_configs)]
+        attention = block.sequence_mixer.build(
+            config.d_model, layer_idx=layer_idx, n_layers=config.n_layers, init_device="meta"
+        )
+        scale = attention.backend.scale  # type: ignore[attr-defined]
+        assert (scale if scale is not None else attention.head_dim**-0.5) == pytest.approx(
+            expected_scale
+        )
+
+
+def test_gemma3_27B_attention_scale_can_be_overridden():
+    config = TransformerConfig.gemma3_27B(softmax_scale=0.1)
+    for block in config.resolved_block_configs:
+        assert isinstance(block.sequence_mixer, AttentionConfig)
+        assert block.sequence_mixer.softmax_scale == 0.1
+
+
+def test_attention_config_softmax_scale():
+    config = AttentionConfig(name=AttentionType.default, n_heads=4, head_dim=16, softmax_scale=0.3)
+    attention = config.build(32, layer_idx=0, n_layers=1, init_device="meta")
+    assert attention.backend.scale == 0.3  # type: ignore[attr-defined]
 
 
 def test_gemma3_hybrid_local_global_attention():
