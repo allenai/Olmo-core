@@ -51,6 +51,10 @@ class MultimodalCollatorConfig(Config):
     example's crop axis to the batch maximum (see :class:`MultimodalCollator`). Consumed by the
     OLMoDDP multimodal train module; off by default."""
 
+    image_patch_token_id: int = IM_PATCH_ID
+    """Token ID of ``<im_patch>`` guarded against truncation when ``pad_sequence_length`` is set;
+    override to match non-default tokenizers."""
+
     def build(self) -> "MultimodalCollator":
         return MultimodalCollator(
             pad_token_id=self.pad_token_id,
@@ -59,6 +63,7 @@ class MultimodalCollatorConfig(Config):
             batch_metadata=self.batch_metadata,
             image_dtype=self.image_dtype.as_pt() if self.image_dtype is not None else None,
             compact_images=self.compact_images,
+            image_patch_token_id=self.image_patch_token_id,
         )
 
 
@@ -101,6 +106,7 @@ class MultimodalCollator:
         image_dtype: Optional[torch.dtype] = None,
         compact_images: bool = False,
         shared_memory_images: bool = False,
+        image_patch_token_id: int = IM_PATCH_ID,
     ):
         self.pad_token_id = pad_token_id
         self.label_ignore_index = label_ignore_index
@@ -109,6 +115,7 @@ class MultimodalCollator:
         self.image_dtype = image_dtype
         self.compact_images = compact_images
         self.shared_memory_images = shared_memory_images
+        self.image_patch_token_id = image_patch_token_id
 
     def _pad_1d(self, arrays: List[np.ndarray], value, max_len: int, dtype) -> torch.Tensor:
         out = np.full((len(arrays), max_len), value, dtype=dtype)
@@ -125,10 +132,11 @@ class MultimodalCollator:
             # pooled features than image tokens, which the model rejects, so refuse early.
             max_len = self.pad_sequence_length
             for ex in examples:
-                if np.any(ex["input_ids"][max_len:] == IM_PATCH_ID):
+                if np.any(ex["input_ids"][max_len:] == self.image_patch_token_id):
                     raise ValueError(
                         f"pad_sequence_length={max_len} would truncate <im_patch> tokens "
-                        "(the image block must fit entirely within the sequence)"
+                        f"(id={self.image_patch_token_id}; the image block must fit entirely "
+                        "within the sequence)"
                     )
         max_crops = max(ex["images"].shape[0] for ex in examples)
         max_pool = max(ex["pooled_patches_idx"].shape[0] for ex in examples)
@@ -153,17 +161,23 @@ class MultimodalCollator:
                 [ex["token_type_ids"] for ex in examples], 0, max_len, np.int64
             ),
         }
-        if self.batch_metadata:
+        if self.batch_metadata or any("router_token_mask" in ex for ex in examples):
             # Padding is attention-isolated below, but MoE routing needs the same boundary
-            # explicitly so padded tensor slots do not consume routed-expert capacity or
-            # contribute to router losses. Over-long examples are valid through the retained
-            # (tail-truncated) prefix.
+            # explicitly so padded tensor slots and explicitly masked tokens do not consume
+            # routed-expert capacity or contribute to router losses. Over-long examples are valid
+            # through the retained (tail-truncated) prefix.
             batch["router_token_mask"] = self._pad_1d(
-                [np.ones(min(len(ex["input_ids"]), max_len), dtype=np.bool_) for ex in examples],
+                [
+                    np.asarray(ex["router_token_mask"], dtype=np.bool_)[:max_len]
+                    if "router_token_mask" in ex
+                    else np.ones(min(len(ex["input_ids"]), max_len), dtype=np.bool_)
+                    for ex in examples
+                ],
                 False,
                 max_len,
                 np.bool_,
             )
+        if self.batch_metadata:
             # Diagnostic-only metadata (with padded images; compact images need the crop
             # counts). The train module records these before removing them from model kwargs.
             batch["pooled_token_counts"] = torch.tensor(

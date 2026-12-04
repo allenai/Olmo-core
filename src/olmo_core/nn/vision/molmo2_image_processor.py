@@ -61,7 +61,14 @@ def _resize_image(arr: np.ndarray, target_hw: list) -> np.ndarray:
 
 
 def _select_tiling(h: int, w: int, patch_size: int, max_crops: int) -> np.ndarray:
-    """Return ``(th, tw)`` tiling that best fits an image of size ``(h, w)``."""
+    """Return ``(th, tw)`` tiling that best fits an image of size ``(h, w)``.
+
+    Non-positive dimensions (e.g. narrow strips shorter than the overlap margin) are clamped
+    to ``1`` so they never produce negative scale ratios that collapse the other axis to
+    ``(1, 1)``.
+    """
+    h = max(int(h), 1)
+    w = max(int(w), 1)
     tilings = []
     for i in range(1, max_crops + 1):
         for j in range(1, max_crops + 1):
@@ -287,6 +294,23 @@ def _image_to_patches_and_grids(
 # ---------------------------------------------------------------------------
 
 
+def to_rgb_white_bg(pil_img: "PILImage.Image") -> "PILImage.Image":
+    """Convert ``pil_img`` to RGB, compositing any alpha channel onto a white canvas.
+
+    Avoids the black backgrounds produced when ``Image.convert("RGB")`` drops alpha directly
+    on transparent PNGs.
+    """
+    from PIL import Image
+
+    if pil_img.mode == "RGB":
+        return pil_img
+    if pil_img.mode in ("RGBA", "LA") or (pil_img.mode == "P" and "transparency" in pil_img.info):
+        rgba = pil_img.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(bg, rgba).convert("RGB")
+    return pil_img.convert("RGB")
+
+
 def preprocess_image_molmo2(
     pil_img: "PILImage.Image",
     dtype: torch.dtype,
@@ -332,7 +356,7 @@ def preprocess_image_molmo2(
     :returns image_grid: ``np.ndarray`` of shape ``(4,)`` with
                          ``[resized_h, resized_w, h, w]`` pooled-grid dimensions.
     """
-    rgb = pil_img.convert("RGB")
+    rgb = to_rgb_white_bg(pil_img)
     arr = np.array(rgb, dtype=np.float32) / 255.0  # (h, w, 3) float32 [0, 1]
 
     base_hw = [image_size, image_size]

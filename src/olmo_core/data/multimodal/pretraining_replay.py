@@ -32,6 +32,131 @@ __all__ = [
     "PretrainingReplayDataset",
 ]
 
+MAX_DOCUMENT_SEGMENTS = 8000
+"""Default per-instance cap on document segments so variable-length KDA kernels stay within
+CUDA's 65,535 grid-dimension limit."""
+
+
+def cap_segments(lengths: np.ndarray, max_segments: int) -> np.ndarray:
+    """Merge adjacent segments (shortest combined length first) until at most ``max_segments``
+    remain."""
+    if isinstance(max_segments, bool) or max_segments < 1:
+        raise ValueError(f"max_segments must be a positive integer, got {max_segments!r}")
+    if len(lengths) <= max_segments:
+        return lengths
+    values = lengths.tolist()
+    while len(values) > max_segments:
+        excess = len(values) - max_segments
+        pair_sums = np.add(values[:-1], values[1:])
+        merge_at = np.zeros(len(values), dtype=np.bool_)  # merge values[i] into values[i + 1]
+        taken = np.zeros(len(values), dtype=np.bool_)
+        merged = 0
+        for i in np.argsort(pair_sums, kind="stable"):
+            if merged == excess:
+                break
+            if taken[i] or taken[i + 1]:
+                continue
+            taken[i] = taken[i + 1] = True
+            merge_at[i] = True
+            merged += 1
+        out = []
+        carry = 0
+        for i, value in enumerate(values):
+            if merge_at[i]:
+                carry += value
+            else:
+                out.append(value + carry)
+                carry = 0
+        values = out
+    return np.asarray(values, dtype=lengths.dtype)
+
+
+def _validate_segment_options(chunk_length: int | None, max_document_segments: int | None) -> None:
+    if chunk_length is not None and (isinstance(chunk_length, bool) or chunk_length <= 0):
+        raise OLMoConfigurationError("chunk_length must be positive")
+    if max_document_segments is not None and (
+        isinstance(max_document_segments, bool) or max_document_segments <= 0
+    ):
+        raise OLMoConfigurationError("max_document_segments must be positive")
+
+
+def _document_position_ids(document_ids: np.ndarray) -> np.ndarray:
+    """0-based per-document token positions for nondecreasing ``document_ids``."""
+    n = len(document_ids)
+    if n == 0:
+        return np.empty(0, dtype=np.int64)
+    starts = np.empty(n, dtype=np.bool_)
+    starts[0] = True
+    if n > 1:
+        starts[1:] = document_ids[1:] != document_ids[:-1]
+    start_pos = np.maximum.accumulate(np.where(starts, np.arange(n, dtype=np.int64), 0))
+    return np.arange(n, dtype=np.int64) - start_pos
+
+
+def _document_ids_from_tokens(
+    tokens: np.ndarray,
+    is_target: np.ndarray,
+    eos_token_id: int,
+    *,
+    chunk: int | None = None,
+    max_document_segments: int | None = MAX_DOCUMENT_SEGMENTS,
+) -> np.ndarray:
+    """Per-token segment ids ending after every EOS (and optional chunk boundary); a run of
+    padding (EOS fed for PAD, not a target) stays one segment."""
+    n = len(tokens)
+    is_eos = tokens == eos_token_id
+    ends = np.zeros(n + 1, dtype=np.bool_)
+    ends[1:] = is_eos
+    if chunk is not None:
+        ends[np.arange(chunk, n, chunk)] = True
+    ends[0] = ends[n] = True
+    pad = is_eos & ~is_target
+    inside_pad_run = np.zeros(n + 1, dtype=np.bool_)
+    inside_pad_run[1:n] = pad[:-1] & pad[1:]
+    if chunk is not None:
+        inside_pad_run[np.arange(chunk, n, chunk)] = False
+    ends &= ~inside_pad_run
+    lengths = np.diff(np.flatnonzero(ends))
+    if max_document_segments is not None:
+        lengths = cap_segments(lengths, max_document_segments)
+    return np.repeat(np.arange(len(lengths), dtype=np.int64), lengths)
+
+
+def _finalize_text_replay_example(
+    tokens: np.ndarray,
+    labels: np.ndarray,
+    loss_masks: np.ndarray,
+    *,
+    valid_instance: bool,
+    metadata: dict[str, Any],
+    router_token_mask: np.ndarray | None = None,
+    doc_ids: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Apply instance-filter masking and wrap a text replay window as a multimodal example dict."""
+    if not valid_instance:
+        # Filtered rows contribute zero loss while keeping their L - 1 denominator weight.
+        labels.fill(-100)
+        loss_masks[:-1] = 1.0
+    out: dict[str, Any] = {
+        "input_ids": tokens,
+        "labels": labels,
+        "loss_masks": loss_masks,
+        "position_ids": (
+            _document_position_ids(doc_ids)
+            if doc_ids is not None
+            else np.arange(len(tokens), dtype=np.int64)
+        ),
+        "token_type_ids": np.zeros(len(tokens), dtype=np.int64),
+        "images": np.zeros((0, N_PATCHES_SQ, PATCH_DIM), dtype=np.float32),
+        "pooled_patches_idx": np.full((0, POOL_H * POOL_W), -1, dtype=np.int64),
+        "metadata": {**metadata, "instance_filter_valid": valid_instance},
+    }
+    if router_token_mask is not None:
+        out["router_token_mask"] = router_token_mask
+    if doc_ids is not None:
+        out["document_ids"] = doc_ids
+    return out
+
 
 def _checkpoint_dataset(checkpoint: str) -> tuple[dict[str, Any], str]:
     visited = set()
@@ -113,6 +238,25 @@ class PretrainingReplayConfig(Config):
 
     split_seed: int = 6198
     """Seed for the bounded validation sample; train and validation must use the same seed."""
+
+    document_masking: bool = False
+    """Emit per-token ``document_ids`` ending after every EOS (and optional :attr:`chunk_length`
+    boundaries) so recurrent and attention layers isolate packed documents."""
+
+    pad_as_eos: bool = False
+    """Replace ``pad_token_id`` inputs with ``eos_token_id`` and exclude them from targets,
+    loss masks, and ``router_token_mask``. When ``pad_token_id == eos_token_id``, padding cannot
+    be distinguished by token ID so this is a no-op (no ``router_token_mask`` is emitted and
+    padding still counts in router losses; loss exclusion comes only from ``label_mask`` when
+    supplied)."""
+
+    chunk_length: int | None = None
+    """Optional fixed chunk boundary (in tokens) added alongside EOS when
+    :attr:`document_masking` is enabled."""
+
+    max_document_segments: int | None = MAX_DOCUMENT_SEGMENTS
+    """Cap document segments per window via :func:`cap_segments` when :attr:`document_masking`
+    is enabled."""
 
     def resolve_dataset(self) -> NumpyFSLDatasetConfig:
         """Resolve the dataset and tokenizer without reading or preparing token arrays."""
@@ -201,6 +345,15 @@ class PretrainingReplayConfig(Config):
         :param tokenizer: Optional runtime tokenizer whose native EOS and padding IDs must agree.
         """
         config, saved_paths = self._resolve_dataset()
+        if self.document_masking and config.tokenizer.eos_token_id is None:
+            raise OLMoConfigurationError("document_masking requires tokenizer.eos_token_id")
+        if self.pad_as_eos and (
+            config.tokenizer.pad_token_id is None or config.tokenizer.eos_token_id is None
+        ):
+            raise OLMoConfigurationError(
+                "pad_as_eos requires both tokenizer.pad_token_id and tokenizer.eos_token_id"
+            )
+        _validate_segment_options(self.chunk_length, self.max_document_segments)
         if tokenizer is not None:
             for name in ("eos_token_id", "pad_token_id"):
                 if getattr(tokenizer, name, None) != getattr(config.tokenizer, name):
@@ -250,7 +403,16 @@ class PretrainingReplayConfig(Config):
             validation_indices = random.Random(self.split_seed).sample(
                 range(len(dataset)), self.validation_size
             )
-        return PretrainingReplayDataset(dataset, config, self.split, validation_indices)
+        return PretrainingReplayDataset(
+            dataset,
+            config,
+            self.split,
+            validation_indices,
+            document_masking=self.document_masking,
+            pad_as_eos=self.pad_as_eos,
+            chunk_length=self.chunk_length,
+            max_document_segments=self.max_document_segments,
+        )
 
 
 class PretrainingReplayDataset:
@@ -262,6 +424,11 @@ class PretrainingReplayDataset:
         config: NumpyFSLDatasetConfig,
         split: str = "all",
         validation_indices: Sequence[int] = (),
+        *,
+        document_masking: bool = False,
+        pad_as_eos: bool = False,
+        chunk_length: int | None = None,
+        max_document_segments: int | None = MAX_DOCUMENT_SEGMENTS,
     ):
         self.dataset = dataset
         self.config = config.copy()
@@ -271,6 +438,11 @@ class PretrainingReplayDataset:
         self._exclusion_offsets = tuple(
             index - i for i, index in enumerate(sorted(validation_indices))
         )
+        self.document_masking = document_masking
+        self.pad_as_eos = pad_as_eos
+        _validate_segment_options(chunk_length, max_document_segments)
+        self.chunk_length = chunk_length
+        self.max_document_segments = max_document_segments
 
     @property
     def fingerprint(self) -> str:
@@ -280,6 +452,10 @@ class PretrainingReplayDataset:
         )
         if self.split != "all":
             settings["replay_split"] = [self.split, self._validation_indices]
+        if self.document_masking:
+            settings["document_masking"] = [self.chunk_length, self.max_document_segments]
+        if self.pad_as_eos:
+            settings["pad_as_eos"] = True
         encoded = json.dumps([self.dataset.fingerprint, settings], sort_keys=True).encode()
         return hashlib.sha256(encoded).hexdigest()
 
@@ -312,75 +488,53 @@ class PretrainingReplayDataset:
             index += bisect_right(self._exclusion_offsets, index)
         item = self.dataset[index]
         tokens = np.asarray(item["input_ids"], dtype=np.int64)
+        if self.pad_as_eos:
+            tokens = tokens.copy()
+        token_is_target = (
+            np.asarray(item["label_mask"], dtype=np.bool_).copy()
+            if "label_mask" in item
+            else np.ones(len(tokens), dtype=np.bool_)
+        )
+        router_token_mask: np.ndarray | None = None
+        pad_replaced = False
+        if self.pad_as_eos:
+            pad_id = self.config.tokenizer.pad_token_id
+            eos_id = self.config.tokenizer.eos_token_id
+            assert pad_id is not None and eos_id is not None
+            if pad_id != eos_id:
+                is_pad = tokens == pad_id
+                if is_pad.any():
+                    tokens[is_pad] = eos_id
+                    token_is_target &= ~is_pad
+                    router_token_mask = ~is_pad
+                    pad_replaced = True
         labels = np.full(len(tokens), -100, dtype=np.int64)
         labels[:-1] = tokens[1:]
         loss_masks = np.ones(len(tokens), dtype=np.float32)
         loss_masks[-1] = 0.0
-        if "label_mask" in item:
-            loss_masks[:-1] = np.asarray(item["label_mask"], dtype=np.bool_)[1:]
+        if "label_mask" in item or pad_replaced:
+            loss_masks[:-1] = token_is_target[1:].astype(np.float32)
             labels[loss_masks == 0] = -100
-        valid_instance = bool(item.get("instance_mask", True))
-        if not valid_instance:
-            # Filtered rows contribute zero loss but retain their L-1 denominator weight,
-            # matching OLMoDDP training and the multimodal weighted-loss convention.
-            labels.fill(-100)
-            loss_masks[:-1] = 1.0
-        return {
-            "input_ids": tokens,
-            "labels": labels,
-            "loss_masks": loss_masks,
-            "position_ids": np.arange(len(tokens), dtype=np.int64),
-            "token_type_ids": np.zeros(len(tokens), dtype=np.int64),
-            "images": np.zeros((0, N_PATCHES_SQ, PATCH_DIM), dtype=np.float32),
-            "pooled_patches_idx": np.full((0, POOL_H * POOL_W), -1, dtype=np.int64),
-            "metadata": {**item.get("metadata", {}), "instance_filter_valid": valid_instance},
-        }
-
-
-MAX_DOCUMENT_SEGMENTS = 8000
-"""FLA's KDA forward (``chunk_gated_delta_rule_fwd_h``) launches a grid of (cdiv(V, BV), N * HV),
-with N the attention segments of the micro-batch and HV = 8 heads; CUDA caps that dimension at
-65,535, so more than 8,191 segments fail with "Triton Error [CUDA]: invalid argument" (both mixed
-256K runs at step 8,472). The text stage's cap, ``hero_mt_lc_256k.MAX_DOC_SEGMENTS``: 3 of its
-621,312 instances exceed it. The cap is per instance, so it holds per micro-batch only at one
-instance per micro-batch (the 256K stage)."""
-
-
-def cap_segments(lengths: np.ndarray, max_segments: int) -> np.ndarray:
-    """
-    Merge as few adjacent segments as possible so there are at most ``max_segments``.
-
-    The text stage's ``hero_mt_lc_256k._cap_segments``: rows within the cap are returned
-    unchanged; a row over it loses exactly ``len(lengths) - max_segments`` boundaries, each pass
-    merging disjoint adjacent pairs in order of their combined length (shortest first).
-    """
-    if len(lengths) <= max_segments:
-        return lengths
-    values = lengths.tolist()
-    while len(values) > max_segments:
-        excess = len(values) - max_segments
-        pair_sums = np.add(values[:-1], values[1:])
-        merge_at = np.zeros(len(values), dtype=np.bool_)  # merge values[i] into values[i + 1]
-        taken = np.zeros(len(values), dtype=np.bool_)
-        merged = 0
-        for i in np.argsort(pair_sums, kind="stable"):
-            if merged == excess:
-                break
-            if taken[i] or taken[i + 1]:
-                continue
-            taken[i] = taken[i + 1] = True
-            merge_at[i] = True
-            merged += 1
-        out = []
-        carry = 0
-        for i, value in enumerate(values):
-            if merge_at[i]:
-                carry += value
-            else:
-                out.append(value + carry)
-                carry = 0
-        values = out
-    return np.asarray(values, dtype=lengths.dtype)
+        doc_ids: np.ndarray | None = None
+        if self.document_masking:
+            eos_id = self.config.tokenizer.eos_token_id
+            assert eos_id is not None
+            doc_ids = _document_ids_from_tokens(
+                tokens,
+                token_is_target,
+                eos_id,
+                chunk=self.chunk_length,
+                max_document_segments=self.max_document_segments,
+            )
+        return _finalize_text_replay_example(
+            tokens,
+            labels,
+            loss_masks,
+            valid_instance=bool(item.get("instance_mask", True)),
+            metadata=item.get("metadata", {}),
+            router_token_mask=router_token_mask,
+            doc_ids=doc_ids,
+        )
 
 
 @dataclass
@@ -402,9 +556,12 @@ class ComposableTextReplayConfig(Config):
       instance). The denominator only counts positions, so the first that many non-target
       positions are counted with zero loss, which gives the same loss as the text run.
 
-    PAD tokens in the input are fed as EOS and never predicted when both ids are set: a model
-    that never saw PAD has a near-zero PAD embedding, and long PAD runs make the first gradient
-    non-finite (as the merged stage's own loader does).
+    PAD tokens in the input are fed as EOS and never predicted when both ids are set and
+    distinct: a model that never saw PAD has a near-zero PAD embedding, and long PAD runs make
+    the first gradient non-finite (as the merged stage's own loader does). When
+    ``pad_token_id == eos_token_id``, padding cannot be distinguished by token ID so no token
+    rewriting or ``router_token_mask`` is emitted (padding still counts in router losses, and is
+    excluded from the loss only where ``label_mask`` marks it).
     """
 
     source: InstanceSourceConfig
@@ -415,19 +572,17 @@ class ComposableTextReplayConfig(Config):
     eos_token_id: int | None = None
     denominator_extra_key: str = "loss_denominator_extra_tokens"
     document_masking: bool = False
-    """Split each instance into attention segments (``document_ids``) as the text team's 256K
-    stage does (scaling-ladders ``hero_mt_lc_256k._document_lengths``): a segment ends after every
-    EOS and, in instances of :attr:`chunked_source`, at every :attr:`chunk_length` boundary; a run
-    of padding (PAD fed as EOS, never a target) stays one segment. Needs ``eos_token_id``."""
+    """Split each instance into attention segments (``document_ids``) ending after every EOS and,
+    in instances of :attr:`chunked_source`, at every :attr:`chunk_length` boundary; contiguous
+    padding runs stay one segment. Requires ``eos_token_id``."""
     chunked_source: int | None = None
     """Child index, in an interleaved source with ``locate``, whose instances are concatenated
-    chunks (the MT side: 32 unrelated 8K chunks per 256K instance)."""
+    fixed-length chunks."""
     chunk_length: int | None = None
     """Length of those chunks."""
     max_document_segments: int | None = MAX_DOCUMENT_SEGMENTS
-    """With :attr:`document_masking`, the most segments an instance keeps: an instance over it has
-    its consecutive segments merged greedily (see :func:`cap_segments`), as the text stage's
-    ``hero_mt_lc_256k._cap_segments``. ``None`` keeps every segment."""
+    """Maximum segments per instance under :attr:`document_masking`; excess segments are merged
+    greedily via :func:`cap_segments`. ``None`` disables the cap."""
 
     def build(self, tokenizer=None) -> "ComposableTextReplayDataset":
         """Build the replay dataset (``tokenizer`` is accepted for the mixture interface)."""
@@ -467,6 +622,7 @@ class ComposableTextReplayDataset:
     ):
         if source.sequence_length != source.max_sequence_length:
             raise OLMoConfigurationError("Composable text replay requires fixed-length instances")
+        _validate_segment_options(chunk_length, max_document_segments)
         self.source = source
         self.sequence_length = source.sequence_length
         self.pad_token_id = pad_token_id
@@ -491,7 +647,12 @@ class ComposableTextReplayDataset:
             self.denominator_extra_key,
         ]
         if self.document_masking:
-            settings += ["document_masking", self.chunked_source, self.chunk_length]
+            settings += [
+                "document_masking",
+                self.chunked_source,
+                self.chunk_length,
+                self.max_document_segments,
+            ]
         return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
 
     def __len__(self) -> int:
@@ -541,62 +702,44 @@ class ComposableTextReplayDataset:
                 )
             counted_only[candidates[:extra]] = True
         token_is_target = is_target.copy()
-        if self.pad_token_id is not None:
+        router_token_mask: np.ndarray | None = None
+        if self.pad_token_id is not None and self.pad_token_id != self.eos_token_id:
             is_pad = tokens == self.pad_token_id
             if is_pad.any():
                 assert self.eos_token_id is not None
                 tokens[is_pad] = self.eos_token_id
                 targets &= ~is_pad[1:]
                 token_is_target &= ~is_pad
+                router_token_mask = ~is_pad
         labels = np.full(len(tokens), -100, dtype=np.int64)
         labels[:-1] = np.where(targets, tokens[1:], -100)
         loss_masks = np.zeros(len(tokens), dtype=np.float32)
         loss_masks[:-1] = (targets | counted_only).astype(np.float32)
-        valid_instance = bool(instance.get("instance_mask", True))
-        if not valid_instance:
-            # As PretrainingReplayDataset: no loss, but the L - 1 denominator weight stays.
-            labels.fill(-100)
-            loss_masks[:-1] = 1.0
-        return {
-            "input_ids": tokens,
-            "labels": labels,
-            "loss_masks": loss_masks,
-            "position_ids": np.arange(len(tokens), dtype=np.int64),
-            "token_type_ids": np.zeros(len(tokens), dtype=np.int64),
-            "images": np.zeros((0, N_PATCHES_SQ, PATCH_DIM), dtype=np.float32),
-            "pooled_patches_idx": np.full((0, POOL_H * POOL_W), -1, dtype=np.int64),
-            "metadata": {"instance_filter_valid": valid_instance},
-            **(
-                {"document_ids": self._document_ids(index, tokens, token_is_target)}
-                if self.document_masking
-                else {}
-            ),
-        }
+        doc_ids = (
+            self._document_ids(index, tokens, token_is_target) if self.document_masking else None
+        )
+        return _finalize_text_replay_example(
+            tokens,
+            labels,
+            loss_masks,
+            valid_instance=bool(instance.get("instance_mask", True)),
+            metadata={},
+            router_token_mask=router_token_mask,
+            doc_ids=doc_ids,
+        )
 
     def _document_ids(self, index: int, tokens: np.ndarray, is_target: np.ndarray) -> np.ndarray:
-        """Per-token segment ids, the segments of ``hero_mt_lc_256k._document_lengths``: ends
-        after every EOS and at every chunk boundary of a chunked instance; a run of padding (EOS
-        fed for PAD, not a target) is one segment, but chunk boundaries inside it stay."""
-        n = len(tokens)
+        """Return per-token document segment IDs split on EOS and optional chunk boundaries."""
         chunk = None
         if self.chunked_source is not None:
             source_index, _ = self.source.locate(index)  # type: ignore[attr-defined]
             if source_index == self.chunked_source:
                 chunk = self.chunk_length
-        is_eos = tokens == self.eos_token_id
-        ends = np.zeros(n + 1, dtype=np.bool_)
-        ends[1:] = is_eos
-        if chunk is not None:
-            ends[np.arange(chunk, n, chunk)] = True
-        ends[0] = ends[n] = True
-        # ``is_target`` is the token-level label mask (PAD excluded), as the text loader's.
-        pad = is_eos & ~is_target
-        inside_pad_run = np.zeros(n + 1, dtype=np.bool_)
-        inside_pad_run[1:n] = pad[:-1] & pad[1:]
-        if chunk is not None:
-            inside_pad_run[np.arange(chunk, n, chunk)] = False
-        ends &= ~inside_pad_run
-        lengths = np.diff(np.flatnonzero(ends))
-        if self.max_document_segments is not None:
-            lengths = cap_segments(lengths, self.max_document_segments)
-        return np.repeat(np.arange(len(lengths), dtype=np.int64), lengths)
+        assert self.eos_token_id is not None
+        return _document_ids_from_tokens(
+            tokens,
+            is_target,
+            self.eos_token_id,
+            chunk=chunk,
+            max_document_segments=self.max_document_segments,
+        )

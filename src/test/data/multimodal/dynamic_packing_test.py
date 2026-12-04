@@ -249,3 +249,19 @@ def test_mixture_loader_defaults_match_the_molmo2_scripts(tmp_path):
     config = MixtureDataLoaderConfig(global_batch_size=8, sequence_length=8, work_dir="x")
     assert (config.pack_buffer_size, config.pack_image_weight) == (48, 30.0)
     assert config.continuous_stream is False and config.batch_metadata is False
+
+
+@pytest.mark.parametrize("pack_fn", [iter_packs, iter_dynamic_packs], ids=["iter_packs", "dynamic"])
+def test_256k_quantized_packer_tops_off_unquantized_slack(pack_fn):
+    """Exact greedy top-off recovers token slack lost to ceil(n / (seq_len // 512)) rounding."""
+    seq_len = 262_144
+    max_crops = 2_048
+    stream = [_stream_example(i, length=600, crops=1) for i in range(400)]
+    packs = list(
+        pack_fn(
+            iter(stream), seq_len, max_crops_per_pack=max_crops, buffer_size=400, image_weight=1.0
+        )
+    )
+    assert len(packs) == 1
+    assert len(packs[0]["input_ids"]) == 400 * 600
+    assert packs[0]["images"].shape[0] == 400

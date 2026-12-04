@@ -816,8 +816,13 @@ def _two_branch_example(n_tail: int = 4):
     }
 
 
-def test_collator_refuses_to_truncate_image_tokens():
+def test_collator_refuses_to_truncate_image_tokens(tmp_path):
+    from types import SimpleNamespace
+    from typing import Any, cast
+
     from olmo_core.data.multimodal.collator import MultimodalCollator
+    from olmo_core.data.multimodal.mixture_data_loader import MixtureDataLoaderConfig
+    from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 
     ex = _two_branch_example()
     ex.update(
@@ -829,3 +834,303 @@ def test_collator_refuses_to_truncate_image_tokens():
     # Cutting only trailing text is fine.
     out = MultimodalCollator(pad_token_id=0, pad_sequence_length=6)([ex])
     assert out["input_ids"].shape == (1, 6)
+
+    # Non-default tokenizer image_patch_token_id (e.g. Dolma2 100280) is enforced and propagated.
+    dolma_patch_id = 100280
+    dolma_ex = {
+        **ex,
+        "input_ids": np.array([10, 11, dolma_patch_id, 12, 13], dtype=np.int64),
+        "labels": np.array([11, dolma_patch_id, 12, 13, -100], dtype=np.int64),
+        "loss_masks": np.array([0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float32),
+        "position_ids": np.arange(5, dtype=np.int64),
+        "token_type_ids": np.array([0, 0, 1, 0, 0], dtype=np.int64),
+    }
+    del dolma_ex["subsegment_ids"]
+    collator = MultimodalCollatorConfig(
+        pad_token_id=100257, pad_sequence_length=2, image_patch_token_id=dolma_patch_id
+    ).build()
+    with pytest.raises(ValueError, match="100280"):
+        collator([dolma_ex])
+    assert MultimodalCollator(
+        pad_token_id=100257, pad_sequence_length=4, image_patch_token_id=dolma_patch_id
+    )([dolma_ex])["input_ids"].shape == (1, 4)
+
+    fake_mixture = SimpleNamespace(
+        datasets=[[]],
+        weights=[1.0],
+        names=["src"],
+        tokenizer=SimpleNamespace(pad_token_id=100277, eos_token_id=100257),
+        token_ids=Molmo2TokenIds(
+            im_start_id=100278,
+            im_end_id=100279,
+            im_patch_id=dolma_patch_id,
+            im_col_id=100281,
+            low_res_im_start_id=100282,
+            image_placeholder_id=100283,
+            im_end_turn_id=100264,
+        ),
+    )
+    loader = MixtureDataLoaderConfig(
+        global_batch_size=8, sequence_length=8, work_dir=str(tmp_path)
+    ).build(cast(Any, fake_mixture))
+    assert loader.collator.image_patch_token_id == dolma_patch_id
+
+
+def test_narrow_strip_does_not_collapse_at_112px_boundary():
+    from PIL import Image
+
+    from olmo_core.nn.vision.molmo2_image_processor import (
+        _build_overlapping_crops,
+        _select_tiling,
+        preprocess_image_molmo2,
+    )
+
+    rng = np.random.RandomState(0)
+
+    def _preprocess(h: int, w: int):
+        img = Image.fromarray(rng.randint(0, 255, (h, w, 3), dtype=np.uint8))
+        return preprocess_image_molmo2(img, torch.float32, torch.device("cpu"), max_crops=8)
+
+    crops_111, _, grid_111 = _preprocess(111, 1600)
+    crops_112, _, grid_112 = _preprocess(112, 1600)
+    assert crops_111.shape == crops_112.shape and crops_111.shape[1] == 7
+    assert grid_111.tolist() == grid_112.tolist()
+    assert not torch.equal(crops_111[0, 0], crops_111[0, 1])
+
+    eq_crops, _, eq_grid = _preprocess(52, 852)
+    assert eq_crops.shape[1] == 4 and eq_grid[2] == 14 and eq_grid[3] > 14
+
+    tall_crops, _, tall_grid = _preprocess(1600, 80)
+    assert tall_crops.shape[1] == 7 and tall_grid[2] > 14 and tall_grid[3] == 14
+
+    wide = np.zeros((80, 3000, 3), dtype=np.float32)
+    c8, _ = _build_overlapping_crops(wide, 8, [4, 4], [378, 378], [0.5] * 3, [0.5] * 3, 14)
+    c24, _ = _build_overlapping_crops(wide, 24, [4, 4], [378, 378], [0.5] * 3, [0.5] * 3, 14)
+    assert c8.shape[0] == 8 and c24.shape[0] == 11
+    assert tuple(_select_tiling(-32, -12, 266, 8).tolist()) == (1, 1)
+
+
+def test_transparent_png_composited_on_white():
+    from PIL import Image
+
+    from olmo_core.nn.vision.molmo2_image_processor import (
+        preprocess_image_molmo2,
+        to_rgb_white_bg,
+    )
+
+    rgba = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    for x in range(16, 48):
+        for y in range(28, 36):
+            rgba.putpixel((x, y), (0, 0, 0, 255))
+
+    rgb = to_rgb_white_bg(rgba)
+    assert rgb.mode == "RGB"
+    assert rgb.getpixel((0, 0)) == (255, 255, 255)
+    assert rgb.getpixel((32, 32)) == (0, 0, 0)
+
+    pal = Image.new("P", (64, 64), 0)
+    pal.putpalette([0, 0, 0, 0, 0, 0] + [0] * (254 * 3))
+    pal.info["transparency"] = 0
+    for x in range(16, 48):
+        for y in range(28, 36):
+            pal.putpixel((x, y), 1)
+    pal_rgb = to_rgb_white_bg(pal)
+    assert pal_rgb.getpixel((0, 0)) == (255, 255, 255)
+    assert pal_rgb.getpixel((32, 32)) == (0, 0, 0)
+
+    crops, _, _ = preprocess_image_molmo2(rgba, torch.float32, torch.device("cpu"), max_crops=1)
+    assert crops.max().item() > 0.5 and crops.min().item() < -0.5
+
+
+@pytest.mark.parametrize(
+    ("name", "loader_kwargs", "seq_len", "n_steps"),
+    [
+        ("unpacked", dict(continuous_stream=False, pack=False, prefetch_workers=0), 4, 4),
+        (
+            "packed",
+            dict(
+                continuous_stream=True,
+                pack=True,
+                pack_buffer_size=4,
+                pack_max_crops=4,
+                prefetch_workers=2,
+            ),
+            8,
+            3,
+        ),
+    ],
+    ids=["unpacked", "packed"],
+)
+def test_row_substitution_counters_tracked_per_source(
+    tmp_path, name, loader_kwargs, seq_len, n_steps
+):
+    from olmo_core.data.multimodal.collator import MultimodalCollator
+    from olmo_core.data.multimodal.sft_common import get_example_with_skip
+
+    class _FlakySource:
+        def __init__(self, *, flaky: bool):
+            self._flaky = flaky
+            self._warned = 0
+
+        def __len__(self) -> int:
+            return 10
+
+        def _build(self, index: int):
+            if self._flaky and index % 2 == 0:
+                raise ValueError(f"bad row {index}")
+            return {
+                "input_ids": np.array([1, 2, 3, 4], dtype=np.int64),
+                "labels": np.array([2, 3, 4, -100], dtype=np.int64),
+                "loss_masks": np.array([0.0, 1.0, 1.0, 0.0], dtype=np.float32),
+                "position_ids": np.arange(4, dtype=np.int64),
+                "token_type_ids": np.zeros(4, dtype=np.int64),
+                "images": np.zeros((0, 4, 12), dtype=np.float32),
+                "pooled_patches_idx": np.full((0, 4), -1, dtype=np.int64),
+            }
+
+        def __getitem__(self, index: int):
+            return get_example_with_skip(self, index, 10)
+
+        def get(self, index: int, epoch: int = 0):
+            del epoch
+            return get_example_with_skip(self, index, 10)
+
+    flaky, clean = _FlakySource(flaky=True), _FlakySource(flaky=False)
+    loader = MixtureDataLoader(
+        datasets=[flaky, clean],
+        weights=[0.5, 0.5],
+        collator=MultimodalCollator(pad_token_id=0, pad_sequence_length=seq_len),
+        work_dir=str(tmp_path / name),
+        global_batch_size=8,
+        seed=0,
+        batch_prefetch_depth=0,
+        dataset_names=["flaky_src", "clean_src"],
+        **loader_kwargs,
+    )
+    if not loader_kwargs["continuous_stream"]:
+        loader.reshuffle(epoch=1)
+    it = iter(loader)
+    try:
+        for _ in range(n_steps):
+            next(it)
+    finally:
+        loader.reset()
+
+    assert loader.total_row_substitutions > 0
+    assert loader.row_substitution_counts.get("flaky_src", 0) == loader.total_row_substitutions
+    assert loader.row_substitution_counts.get("clean_src", 0) == 0
+    assert getattr(flaky, "_row_skip_by_error", {}).get("ValueError", 0) == (
+        loader.total_row_substitutions
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "loader_kwargs", "strip_packing_state"),
+    [
+        (
+            "non_continuous_next_fit",
+            dict(continuous_stream=False, pack=True, pack_max_crops=None, epoch_instances=64),
+            False,
+        ),
+        (
+            "non_continuous_knapsack",
+            dict(
+                continuous_stream=False,
+                pack=True,
+                pack_max_crops=4,
+                pack_buffer_size=4,
+                epoch_instances=64,
+            ),
+            False,
+        ),
+        (
+            "legacy_continuous_replay",
+            dict(continuous_stream=True, pack=True, pack_max_crops=4, pack_buffer_size=4),
+            True,
+        ),
+    ],
+    ids=["non_continuous_next_fit", "non_continuous_knapsack", "legacy_continuous_replay"],
+)
+def test_packed_resume_replay_does_not_recount_substitutions_or_errors(
+    tmp_path, case, loader_kwargs, strip_packing_state
+):
+    from olmo_core.data.multimodal.collator import MultimodalCollator
+    from olmo_core.data.multimodal.sft_common import get_example_with_skip
+
+    class _FlakySource:
+        def __init__(self, *, mode: str):
+            self._mode = mode
+            self._warned = 0
+
+        def __len__(self) -> int:
+            return 12
+
+        def _build(self, index: int):
+            if self._mode == "skip" and index % 3 == 0:
+                raise ValueError(f"bad row {index}")
+            return {
+                "input_ids": np.array([1, 2, 3, 4], dtype=np.int64),
+                "labels": np.array([2, 3, 4, -100], dtype=np.int64),
+                "loss_masks": np.array([0.0, 1.0, 1.0, 0.0], dtype=np.float32),
+                "position_ids": np.arange(4, dtype=np.int64),
+                "token_type_ids": np.zeros(4, dtype=np.int64),
+                "images": np.zeros((0, 4, 12), dtype=np.float32),
+                "pooled_patches_idx": np.full((0, 4), -1, dtype=np.int64),
+            }
+
+        def __getitem__(self, index: int):
+            if self._mode == "error" and index % 5 == 0:
+                raise RuntimeError(f"data error {index}")
+            return get_example_with_skip(self, index, 12)
+
+        def get(self, index: int, epoch: int = 0):
+            del epoch
+            return self[index]
+
+    def _make_loader(tag: str) -> MixtureDataLoader:
+        return MixtureDataLoader(
+            datasets=[_FlakySource(mode="skip"), _FlakySource(mode="error")],
+            weights=[0.5, 0.5],
+            collator=MultimodalCollator(pad_token_id=0, pad_sequence_length=8),
+            work_dir=str(tmp_path / f"{case}_{tag}"),
+            global_batch_size=8,
+            seed=7,
+            batch_prefetch_depth=0,
+            max_consecutive_data_errors=8,
+            max_total_data_errors=32,
+            dataset_names=["skip_src", "error_src"],
+            **loader_kwargs,
+        )
+
+    # Uninterrupted reference run across 6 batches.
+    ref = _make_loader("ref")
+    ref.reshuffle(epoch=1)
+    ref_it = iter(ref)
+    try:
+        for _ in range(6):
+            next(ref_it)
+    finally:
+        ref_it.close()
+    assert ref.total_row_substitutions > 0
+
+    # Resume twice (after batch 2 and after batch 4) so compounding bugs show up clearly.
+    state = None
+    for idx, steps in enumerate((2, 2, 2)):
+        ldr = _make_loader(f"run_{idx}")
+        if state is not None:
+            if strip_packing_state:
+                state = {k: v for k, v in state.items() if k != "packing_state"}
+            ldr.load_state_dict(state)
+        ldr.reshuffle(epoch=1)
+        it = iter(ldr)
+        try:
+            for _ in range(steps):
+                next(it)
+            state = ldr.state_dict()
+        finally:
+            it.close()
+
+    assert state is not None
+    assert state["total_row_substitutions"] == ref.total_row_substitutions
+    assert state["row_substitutions_by_source"] == ref.row_substitution_counts
+    assert state["total_data_errors"] == ref.total_data_errors

@@ -303,13 +303,22 @@ class MultimodalMixtureConfig(Config):
             weights = []
             for index in indices:
                 example = get(int(index), 0) if callable(get) else dataset[int(index)]
-                weight = float(np.asarray(example["loss_masks"], dtype=np.float64).sum())
-                if not math.isfinite(weight) or weight <= 0:
+                mask = np.asarray(example["loss_masks"], dtype=np.float64)
+                if "labels" in example:
+                    # Zero out ignored labels (-100) so calibration reflects active loss tokens.
+                    mask = np.where(np.asarray(example["labels"]) != -100, mask, 0.0)
+                weight = float(mask.sum())
+                if not math.isfinite(weight) or weight < 0:
                     raise ValueError(
-                        f"Source {name!r} row {index} has nonpositive or nonfinite loss weight"
+                        f"Source {name!r} row {index} has negative or nonfinite loss weight"
                     )
                 weights.append(weight)
-            means[name] = float(np.mean(weights))
+            mean_weight = float(np.mean(weights))
+            if not math.isfinite(mean_weight) or mean_weight <= 0:
+                raise ValueError(
+                    f"Source {name!r} has nonpositive or nonfinite mean active loss weight"
+                )
+            means[name] = mean_weight
         return means
 
     def build(

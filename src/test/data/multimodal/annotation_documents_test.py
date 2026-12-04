@@ -14,8 +14,8 @@ from .stage1_document_mode_test import (
     DOLMA2_IDS,
     _assert_document_example,
     _points_v2,
-    _Tok,
     _text_rich,
+    _Tok,
 )
 
 _TURNS = [
