@@ -55,7 +55,15 @@ NEMOTRON_IMAGE = os.environ.get(
     "NEMOTRON_IMAGE_DIR", "/weka/oe-training-default/jasonr/dataset/nemotron-image"
 )
 
+# Default PDFA pages dataset root (read by :mod:`.pdfa_pages`); override with PDFA_PAGES_DIR.
+PDFA_PAGES = os.environ.get("PDFA_PAGES_DIR", os.path.join(TORCH_DATASETS, "pdfa_pages"))
+
+# Default SA-1B pointing dataset root (PixMo-Points v2 schema); override with SA1B_POINTS_DIR.
+SA1B_POINTS = os.environ.get("SA1B_POINTS_DIR", os.path.join(TORCH_DATASETS, "sa1b_points"))
+
 __all__ = [
+    "PDFA_PAGES",
+    "SA1B_POINTS",
     "MOLMO_DATA_DIR",
     "TORCH_DATASETS",
     "PIXMO_DATASETS",

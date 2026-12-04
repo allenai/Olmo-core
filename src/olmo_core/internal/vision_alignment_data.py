@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Collection, Sequence
 
 from olmo_core.config import Config
 from olmo_core.data.multimodal.pixmo_cap import PixMoCapDatasetConfig
@@ -1168,3 +1168,192 @@ example, normalized, so the mixture samples each source in proportion to passes 
 (:meth:`MultimodalMixtureConfig.sampling_weights` divides a source's share by its mean). By
 group: caption 34.9%, OCR 60.5%, pointing and counting 2.2%, academic QA 2.3%, clocks 0.1%
 (v3: 39.2 / 39.5 / 12.6 / 8.6 / 0.1)."""
+
+
+STAGE1_PDFA_SOURCES: dict[str, dict[str, Any]] = {
+    "pdfa_page_ocr": {"task": "page_ocr"},
+    "pdfa_transcribe_page": {"task": "transcribe_page", "window_pages": (4, 19)},
+    "pdfa_transcribe_page_long": {
+        "task": "transcribe_page",
+        "window_pages": (20, 64),
+        "min_doc_pages": 20,
+    },
+    "pdfa_find_page": {"task": "find_page", "window_pages": (4, 19)},
+    "pdfa_find_page_long": {"task": "find_page", "window_pages": (20, 64), "min_doc_pages": 20},
+    "pdfa_page_order": {"task": "page_order", "window_pages": (4, 20)},
+}
+"""PDFA page sources (:mod:`olmo_core.data.multimodal.pdfa_pages`): single-page transcription
+and multi-page tasks over short (4-19) and long (20-64) page windows."""
+
+
+def build_stage1_pdfa_sources(
+    sequence_length: int, dataset_path: str | None = None
+) -> dict[str, Config]:
+    """Configure the PDFA page sources, in :data:`STAGE1_PDFA_SOURCES` order.
+
+    :param sequence_length: Maximum serialized example length.
+    :param dataset_path: Root of the PDFA pages build; the module default when ``None``.
+    """
+    from olmo_core.data.multimodal.paths import PDFA_PAGES
+    from olmo_core.data.multimodal.pdfa_pages import PdfaPagesDatasetConfig
+
+    common = _stage1_document_common(sequence_length)
+    root = PDFA_PAGES if dataset_path is None else dataset_path
+    return {
+        name: PdfaPagesDatasetConfig(dataset_path=root, **common, **settings)
+        for name, settings in STAGE1_PDFA_SOURCES.items()
+    }
+
+
+def with_added_loss_shares(
+    visual_loss_shares: dict[str, float],
+    added_loss_shares: dict[str, float],
+    *,
+    allowed_sources: Collection[str] | None = None,
+    label: str = "Added",
+) -> dict[str, float]:
+    """Give added sources their shares of the visual loss, scaling existing sources to make room.
+
+    :param visual_loss_shares: Existing visual loss shares summing to one.
+    :param added_loss_shares: Shares of the visual loss for newly added sources.
+    :param allowed_sources: Optional allowed source names for validation.
+    :param label: Group label used in validation error messages.
+
+    :returns: Shares summing to one: added sources at theirs, existing sources scaled by
+        ``1 - sum(added_loss_shares.values())``.
+
+    :raises ValueError: For an unknown or duplicate source, a non-positive share, or shares
+        summing to one or more.
+    """
+    if allowed_sources is not None:
+        unknown = sorted(set(added_loss_shares) - set(allowed_sources))
+        if unknown:
+            raise ValueError(f"Unknown {label} sources {unknown}; known: {list(allowed_sources)}")
+    present = sorted(set(added_loss_shares) & set(visual_loss_shares))
+    if present:
+        raise ValueError(f"Sources {present} are already in the recipe")
+    total = sum(added_loss_shares.values())
+    if any(share <= 0 for share in added_loss_shares.values()) or total >= 1:
+        raise ValueError(f"{label} loss shares must be positive and sum to less than one")
+    return {
+        **{name: share * (1.0 - total) for name, share in visual_loss_shares.items()},
+        **added_loss_shares,
+    }
+
+
+def with_pdfa_loss_shares(
+    visual_loss_shares: dict[str, float], pdfa_loss_shares: dict[str, float]
+) -> dict[str, float]:
+    """Give PDFA page sources their shares of the visual loss, scaling existing sources to fit."""
+    return with_added_loss_shares(
+        visual_loss_shares,
+        pdfa_loss_shares,
+        allowed_sources=STAGE1_PDFA_SOURCES,
+        label="PDFA page",
+    )
+
+
+SA1B_POINTS_SOURCE_NAME = "sa1b_points"
+"""Mixture name of the SA-1B concept-point source."""
+
+
+def build_stage1_sa1b_points_source(
+    sequence_length: int, dataset_path: str | None = None
+) -> Config:
+    """Configure SA-1B concept points using :class:`PixMoPointsV2DatasetConfig`.
+
+    :param sequence_length: Maximum serialized example length.
+    :param dataset_path: Prepared ``save_to_disk`` directory; the module default when ``None``.
+    """
+    from olmo_core.data.multimodal.paths import SA1B_POINTS
+    from olmo_core.data.multimodal.pixmo_points_v2 import PixMoPointsV2DatasetConfig
+
+    common = _stage1_document_common(sequence_length)
+    return PixMoPointsV2DatasetConfig(
+        dataset_path=SA1B_POINTS if dataset_path is None else dataset_path,
+        heldout_paths=(),
+        n_easy_samples=0,
+        p_paired_negatives=0.0,
+        annotation_sampling="documents",
+        **common,
+    )
+
+
+def build_stage1_shard_source(
+    sequence_length: int,
+    dataset_path: str,
+    *,
+    keep_column: str | None = None,
+    kinds: Sequence[str] | None = None,
+    max_crops: int = 8,
+    style: str | None = None,
+) -> Config:
+    """Configure an image-text shards dataset as a document-mode transcription source.
+
+    When ``style`` is ``None``, single-kind equation/table builds default to ``olmocr_eq`` /
+    ``olmocr_table`` (:func:`default_shard_style`). Only the ``train`` split is read.
+
+    :param sequence_length: Maximum serialized example length.
+    :param dataset_path: Dataset directory containing the parquet index and ``shards/``.
+    :param keep_column: Optional boolean filter column in the index.
+    :param kinds: Row kinds to keep (``equation`` / ``table`` / ``page``); all when ``None``.
+    :param max_crops: Crop budget per image.
+    :param style: Explicit style tag override; ``None`` derives the tag from ``kinds``.
+    """
+    from olmo_core.data.multimodal.image_text_shards import (
+        ImageTextShardsDatasetConfig,
+        default_shard_style,
+    )
+
+    if sequence_length <= 0:
+        raise ValueError("sequence_length must be positive")
+    if not dataset_path:
+        raise ValueError("dataset_path must name an image-text shards directory")
+    if isinstance(max_crops, bool) or not isinstance(max_crops, int) or max_crops < 1:
+        raise ValueError("max_crops must be a positive integer")
+    if kinds is not None and (len(kinds) == 0 or not all(kinds)):
+        raise ValueError("kinds must be None or name at least one kind")
+    if style is not None and (not isinstance(style, str) or not style):
+        raise ValueError("style must be None or a non-empty style tag")
+    resolved_kinds = None if kinds is None else tuple(kinds)
+    cfg = ImageTextShardsDatasetConfig(
+        dataset_path=dataset_path,
+        split="train",
+        kinds=resolved_kinds,
+        keep_column=keep_column or None,
+        style=default_shard_style(resolved_kinds) if style is None else style,
+        max_crops=max_crops,
+        max_sequence_length=sequence_length,
+        loss_token_weighting="none",
+        message_format="document",
+    )
+    cfg.validate()
+    return cfg
+
+
+def scale_visual_loss_shares(
+    visual_loss_shares: dict[str, float], scale: dict[str, float]
+) -> dict[str, float]:
+    """Multiply named sources' shares of the visual loss and renormalize to one.
+
+    A scale of zero removes the source. The mass a scaled-down source gives up goes to every
+    remaining source in proportion to its share.
+
+    :param visual_loss_shares: A recipe's shares of the visual loss, summing to one.
+    :param scale: Multiplier per source name; sources not named keep their relative share.
+
+    :returns: Shares of the remaining sources, summing to one.
+
+    :raises ValueError: For an unknown source, a negative scale, or nothing left.
+    """
+    unknown = sorted(set(scale) - set(visual_loss_shares))
+    if unknown:
+        raise ValueError(f"Cannot scale visual sources that are not in the recipe: {unknown}")
+    if any(value < 0 for value in scale.values()):
+        raise ValueError("Visual loss share scales must not be negative")
+    scaled = {name: share * scale.get(name, 1.0) for name, share in visual_loss_shares.items()}
+    scaled = {name: share for name, share in scaled.items() if share > 0}
+    total = sum(scaled.values())
+    if total <= 0:
+        raise ValueError("Scaling removed every visual source")
+    return {name: share / total for name, share in scaled.items()}

@@ -75,6 +75,111 @@ def test_pinned_manifests_are_the_default_artifacts():
         assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, name
 
 
+def test_stage1_pdfa_builder_and_loss_shares():
+    from olmo_core.internal.vision_alignment_data import (
+        STAGE1_PDFA_SOURCES,
+        build_stage1_pdfa_sources,
+        with_pdfa_loss_shares,
+    )
+
+    sources = build_stage1_pdfa_sources(262144, dataset_path="/nowhere")
+    assert list(sources) == list(STAGE1_PDFA_SOURCES)
+    for name, config in sources.items():
+        config.validate()
+        assert config.message_format == "document" and config.max_sequence_length == 262144
+        assert config.min_doc_pages == (20 if name.endswith("_long") else 1)
+
+    shares = with_pdfa_loss_shares(
+        {"a": 0.75, "b": 0.25}, {"pdfa_page_ocr": 0.1, "pdfa_find_page": 0.1}
+    )
+    assert shares == pytest.approx(
+        {"a": 0.6, "b": 0.2, "pdfa_page_ocr": 0.1, "pdfa_find_page": 0.1}
+    )
+    assert sum(shares.values()) == pytest.approx(1.0)
+    with pytest.raises(ValueError, match="Unknown PDFA"):
+        with_pdfa_loss_shares({"a": 1.0}, {"pdfa_nope": 0.1})
+    with pytest.raises(ValueError, match="less than one"):
+        with_pdfa_loss_shares({"a": 1.0}, {"pdfa_page_ocr": 1.0})
+
+
+def test_stage1_sa1b_and_added_loss_shares():
+    from olmo_core.internal.vision_alignment_data import (
+        build_stage1_sa1b_points_source,
+        with_added_loss_shares,
+    )
+
+    cfg = build_stage1_sa1b_points_source(262144, dataset_path="/nowhere")
+    cfg.validate()
+    assert (
+        cfg.heldout_paths == ()
+        and cfg.n_easy_samples == 0
+        and cfg.p_paired_negatives == 0.0
+        and cfg.audit_style is None
+    )
+    assert cfg.annotation_sampling == "documents" and cfg.message_format == "document"
+    with pytest.raises(ValueError, match="positive"):
+        build_stage1_sa1b_points_source(0)
+
+    shares = with_added_loss_shares({"a": 0.75, "b": 0.25}, {"sa1b_points": 0.2})
+    assert shares == pytest.approx({"a": 0.6, "b": 0.2, "sa1b_points": 0.2})
+    with pytest.raises(ValueError, match="already in the recipe"):
+        with_added_loss_shares({"a": 1.0}, {"a": 0.1})
+    with pytest.raises(ValueError, match="less than one"):
+        with_added_loss_shares({"a": 1.0}, {"sa1b_points": 1.0})
+
+
+def test_stage1_shard_builder_settings_and_validation(tmp_path):
+    from olmo_core.data.multimodal.image_text_shards import default_shard_style
+    from olmo_core.internal.vision_alignment_data import build_stage1_shard_source
+
+    root = str(tmp_path)
+    cfg = build_stage1_shard_source(
+        262144, root, keep_column="keep", kinds=["equation", "page"], max_crops=4
+    )
+    cfg.validate()
+    assert cfg.split == "train" and cfg.kinds == ("equation", "page") and cfg.keep_column == "keep"
+    assert cfg.max_crops == 4 and cfg.max_sequence_length == 262144 and cfg.style == "olmocr"
+    assert cfg.message_format == "document" and cfg.loss_token_weighting == "none"
+    assert cfg.p_high_res == 0.0 and cfg.high_res_max_crops == 24
+    plain = build_stage1_shard_source(65536, root)
+    assert (
+        plain.kinds is None
+        and plain.keep_column is None
+        and plain.max_crops == 8
+        and plain.style == "olmocr"
+    )
+    assert default_shard_style(("equation",)) == "olmocr_eq"
+    assert default_shard_style(("table",)) == "olmocr_table"
+    assert default_shard_style(("page",)) == "olmocr"
+    assert build_stage1_shard_source(65536, root, kinds=["equation"]).style == "olmocr_eq"
+    assert build_stage1_shard_source(65536, root, kinds=["table"]).style == "olmocr_table"
+    assert build_stage1_shard_source(65536, root, kinds=["page"]).style == "olmocr"
+    assert (
+        build_stage1_shard_source(65536, root, kinds=["equation"], style="custom_eq").style
+        == "custom_eq"
+    )
+    for args, kw in (
+        ((0, root), {}),
+        ((8, ""), {}),
+        ((8, root), {"kinds": ()}),
+        ((8, root), {"max_crops": 0}),
+        ((8, root), {"style": ""}),
+    ):
+        with pytest.raises(ValueError):
+            build_stage1_shard_source(*args, **kw)
+
+
+def test_scale_visual_loss_shares_drops_and_renormalizes():
+    from olmo_core.internal.vision_alignment_data import scale_visual_loss_shares
+
+    shares = scale_visual_loss_shares({"a": 0.5, "b": 0.3, "c": 0.2}, {"b": 0.0, "c": 0.5})
+    assert shares == pytest.approx({"a": 0.5 / 0.6, "c": 0.1 / 0.6})
+    with pytest.raises(ValueError, match="not in the recipe"):
+        scale_visual_loss_shares({"a": 1.0}, {"z": 0.5})
+    with pytest.raises(ValueError, match="every visual source"):
+        scale_visual_loss_shares({"a": 1.0}, {"a": 0.0})
+
+
 def test_build_stage1_v3_sources_pointing_audit_toggle(tmp_path):
     import json
 
