@@ -37,12 +37,20 @@ def load_balancing_loss(
     loss_div_factor: Optional[Union[torch.Tensor, float]] = None,
     tp_mesh: Optional[dist.DeviceMesh] = None,
     cp_mesh: Optional[dist.DeviceMesh] = None,
+    token_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     expert_scores, batch_size_per_expert, batched_batch_size_per_expert = (
         get_local_tensor(expert_scores),
         get_local_tensor(batch_size_per_expert),
         get_local_tensor(batched_batch_size_per_expert),
     )
+    mask_f: Optional[torch.Tensor] = None
+    if token_mask is not None:
+        mask_f = (
+            get_local_tensor(token_mask)
+            .to(device=expert_scores.device, dtype=expert_scores.dtype)
+            .unsqueeze(-1)
+        )
 
     B, S, _ = expert_scores.shape
 
@@ -64,10 +72,21 @@ def load_balancing_loss(
             batched_batch_size_per_expert = DTensor.from_local(
                 batched_batch_size_per_expert, tp_mesh, (Replicate(),)
             )
-            # shape: (B * S, num_experts) -> (B, S, num_experts,) -> (B, 1, num_experts)
-            expert_scores = expert_scores.view(B, -1, num_experts).mean(dim=1, keepdim=True)
-            # shape: (B, 1, num_experts) -> (B, num_experts)
-            expert_scores = DTensor.from_local(expert_scores, tp_mesh, (Shard(1),)).mean(dim=1)
+            if mask_f is not None:
+                score_sum = (expert_scores * mask_f).sum(dim=1, keepdim=True)
+                valid_per_row = mask_f.sum(dim=1, keepdim=True)
+                expert_scores = DTensor.from_local(score_sum, tp_mesh, (Shard(1),)).sum(
+                    dim=1
+                ) / DTensor.from_local(valid_per_row, tp_mesh, (Shard(1),)).sum(dim=1).clamp_min(
+                    1.0
+                )
+            else:
+                # shape: (B * S, num_experts) -> (B, S, num_experts,) -> (B, 1, num_experts)
+                expert_scores = expert_scores.view(B, -1, num_experts).mean(dim=1, keepdim=True)
+                # shape: (B, 1, num_experts) -> (B, num_experts)
+                expert_scores = DTensor.from_local(expert_scores, tp_mesh, (Shard(1),)).mean(dim=1)
+        elif mask_f is not None:
+            expert_scores = (expert_scores * mask_f).sum(dim=1) / mask_f.sum(dim=1).clamp_min(1.0)
         else:
             # shape: (B * S, num_experts) -> (B, S, num_experts,) -> (B, num_experts)
             expert_scores = expert_scores.view(B, -1, num_experts).mean(dim=1)
@@ -76,7 +95,7 @@ def load_balancing_loss(
         # the total number of tokens across the TP and CP groups.
         if loss_div_factor is None:
             # this gives us total number of tokens across TP + CP groups.
-            loss_div_factor = batched_batch_size_per_expert.sum() / top_k
+            loss_div_factor = (batched_batch_size_per_expert.sum() / top_k).clamp_min(1.0)
 
         # shape: scalar
         loss = (expert_scores * batched_batch_size_per_expert).sum() / loss_div_factor
@@ -86,19 +105,21 @@ def load_balancing_loss(
         # a DTensor over the TP mesh.
         # Due to that DTensor reduction, with TP the 'loss_div_factor' should be the total number
         # of tokens across the TP group, but not the CP group.
+        # shape: (num_experts,)
+        batch_size_per_expert = batch_size_per_expert.type_as(expert_scores)
+        if mask_f is not None:
+            valid_tokens = mask_f.sum().clamp_min(1.0)
+            expert_scores = (expert_scores * mask_f).sum(dim=(0, 1)) / valid_tokens
+            default_div: Union[torch.Tensor, int] = valid_tokens
+        else:
+            expert_scores = expert_scores.view(-1, num_experts).mean(dim=0)
+            default_div = B * S
+
         if loss_div_factor is None:
-            loss_div_factor = B * S
-            if tp_mesh is not None:
-                loss_div_factor = loss_div_factor * tp_mesh.size()
+            loss_div_factor = default_div * tp_mesh.size() if tp_mesh is not None else default_div
         elif cp_mesh is not None:
             loss_div_factor = loss_div_factor / cp_mesh.size()
 
-        # shape: (num_experts,)
-        batch_size_per_expert = batch_size_per_expert.type_as(expert_scores)
-        # shape: (B, S, num_experts) -> (B * S, num_experts)
-        expert_scores = expert_scores.view(-1, num_experts)
-        # shape: (B * S, num_experts) -> (num_experts,)
-        expert_scores = expert_scores.mean(dim=0)
         # shape: scalar
         loss = torch.dot(batch_size_per_expert, expert_scores) / loss_div_factor
         if tp_mesh is not None:
@@ -117,21 +138,27 @@ def router_z_loss(
     loss_div_factor: Optional[Union[torch.Tensor, float]] = None,
     tp_mesh: Optional[dist.DeviceMesh] = None,
     cp_mesh: Optional[dist.DeviceMesh] = None,
+    token_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     expert_logits = get_local_tensor(expert_logits)
     B, S, _ = expert_logits.shape
+    lse_sq = torch.logsumexp(expert_logits, dim=-1).square()
+    mask_f: Optional[torch.Tensor] = None
+    if token_mask is not None:
+        mask_f = get_local_tensor(token_mask).to(device=lse_sq.device, dtype=lse_sq.dtype)
+        lse_sq = lse_sq * mask_f
 
     # NOTE: with TP, end result has to be a DTensor over the TP mesh, so we wrap as a DTensor
     # and reduce it. Due to this reduction, the 'loss_div_factor' should represent the total
     # number of tokens across the TP group (but not the CP group).
     if loss_div_factor is None:
-        loss_div_factor = B * S
+        loss_div_factor = mask_f.sum().clamp_min(1.0) if mask_f is not None else B * S
         if tp_mesh is not None:
             loss_div_factor = loss_div_factor * tp_mesh.size()
     elif cp_mesh is not None:
         loss_div_factor = loss_div_factor / cp_mesh.size()
 
-    loss = torch.logsumexp(expert_logits, dim=-1).square().sum() / loss_div_factor
+    loss = lse_sq.sum() / loss_div_factor
     if tp_mesh is not None:
         loss = DTensor.from_local(loss.unsqueeze(0), tp_mesh, (Shard(0),)).sum()
 

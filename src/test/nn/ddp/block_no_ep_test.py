@@ -2,6 +2,7 @@ from typing import Optional
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from olmo_core.config import DType
 from olmo_core.nn.attention import AttentionBackendName, AttentionConfig, AttentionType
@@ -21,7 +22,12 @@ from olmo_core.nn.transformer import (
     TransformerBlockType,
     TransformerType,
 )
-from olmo_core.testing import requires_gpu, requires_grouped_gemm
+from olmo_core.testing import (
+    requires_gpu,
+    requires_grouped_gemm,
+    requires_multi_gpu,
+    run_distributed_test,
+)
 from olmo_core.testing.utils import requires_compute_capability
 
 
@@ -304,3 +310,77 @@ def test_v2_transformer_config_builds_and_initializes():
     model.init_weights(device=torch.device("cuda"))
     for p in model.parameters():
         assert torch.isfinite(p).all()
+
+
+def _run_compiled_recompute_reuses_forward_counts():
+    """Verify compiled per-block recompute reuses reduced global counts without recompiling."""
+
+    def run(reuse: bool, *, orphaned_forward: bool = False):
+        torch.manual_seed(0)
+        config = _build_model_config(n_layers=2)
+        config.recompute_each_block = True
+        config.block.routed_experts_router.global_load_balancing = True
+        config.block.routed_experts_router.lb_loss_weight = 0.1
+        config.block.routed_experts_router.z_loss_weight = 0.01
+        model = config.build(init_device="cuda")
+        model.init_weights(device=torch.device("cuda"))
+        model.to(torch.bfloat16)
+        for block in model.routed_blocks():
+            router = block.routed_experts_router
+            router.set_load_balancing_process_group(dist.group.WORLD)
+            router._cache_global_counts_for_recompute = reuse
+        model.apply_compile()
+        model.train()
+        grads = []
+        previous = torch._dynamo.config.error_on_recompile
+        try:
+            if orphaned_forward:
+                torch.manual_seed(999 + dist.get_rank())
+                orphan_ids = torch.randint(0, 128, (1, 32), device="cuda")
+                orphan_labels = torch.roll(orphan_ids, -1, dims=1)
+                _ = model(orphan_ids, labels=orphan_labels, loss_div_factor=32.0)
+                for block in model.routed_blocks():
+                    block.routed_experts_router.reset_metrics()
+            for step in range(3):
+                # Distinct routing per step catches stale-count reuse.
+                torch.manual_seed(100 + 10 * dist.get_rank() + step)
+                input_ids = torch.randint(0, 128, (1, 32), device="cuda")
+                labels = torch.roll(input_ids, -1, dims=1)
+                out = model(input_ids, labels=labels, loss_div_factor=32.0)
+                model.zero_grad(set_to_none=True)
+                out.loss.backward()
+                grads.append(
+                    [
+                        block.routed_experts_router.weight.grad.detach().float().clone()
+                        for block in model.routed_blocks()
+                    ]
+                )
+                if step == 0:
+                    torch._dynamo.config.error_on_recompile = True
+        finally:
+            torch._dynamo.config.error_on_recompile = previous
+        for block in model.routed_blocks():
+            router = block.routed_experts_router
+            assert router._recompute_reused_counts == reuse
+            assert router._forward_global_counts is None
+            assert int(router.batch_size_per_expert.sum().item()) == 3 * 32 * 2
+            torch.testing.assert_close(
+                router.recompute_count_mismatches, torch.zeros((), device="cuda")
+            )
+            assert router._pending_global_counts is None
+        return grads
+
+    reused_grads = run(True)
+    torch.testing.assert_close(reused_grads, run(False))
+    torch.testing.assert_close(run(True, orphaned_forward=True), reused_grads)
+
+
+@requires_multi_gpu
+@requires_grouped_gemm
+def test_v2_no_ep_compiled_recompute_reuses_forward_counts():
+    run_distributed_test(
+        _run_compiled_recompute_reuses_forward_counts,
+        world_size=2,
+        backend="nccl",
+        start_method="spawn",
+    )

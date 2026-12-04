@@ -28,6 +28,7 @@ from .routed_experts import (
     requires_host_side_split_sizes,
     use_torch_grouped_mm,
 )
+from .router import pop_router_kwargs
 
 if TYPE_CHECKING:
     from olmo_core.nn.ddp.block import OLMoDDPTransformerBlock
@@ -761,7 +762,7 @@ def combined_forward_ep_deepep_v2(
     block_inp = x
     del x
 
-    segment_ids = kwargs.pop("segment_ids", None)
+    router_kwargs = pop_router_kwargs(kwargs)
     attn_res_out = self._checkpointed_res_norm_attn(block_inp, **kwargs)
 
     kwargs.pop("max_doc_len", None)
@@ -779,7 +780,7 @@ def combined_forward_ep_deepep_v2(
         moe_inp,
         False,
         loss_div_factor=loss_div_factor,
-        **({"segment_ids": segment_ids} if segment_ids is not None else {}),
+        **router_kwargs,
     )
 
     wait_stream_no_compile(
