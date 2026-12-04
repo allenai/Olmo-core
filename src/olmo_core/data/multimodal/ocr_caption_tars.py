@@ -42,6 +42,8 @@ from .sft_common import (
     SftMessageFormat,
     get_example_with_skip,
     truncate_for_format,
+    validate_crop_config,
+    validate_sft_message_format,
 )
 
 __all__ = [
@@ -269,11 +271,17 @@ class OcrCaptionTarsDatasetConfig(Config):
     like olmOCR-mix's ``natural_text``."""
 
     shard_glob: str = "*.tar"
+    exclude_keys_path: Optional[str] = None
+    """Optional JSON file listing tar member stems to drop (e.g. eval-deduplicated keys)."""
     index_cache_dir: Optional[str] = None
     """Where the shard index is cached; ``None`` -> :func:`default_index_cache_dir`."""
     index_threads: int = 8
 
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that a training example is cropped with :attr:`high_res_max_crops` instead of
+    :attr:`max_crops`."""
+    high_res_max_crops: int = 24
     max_sequence_length: Optional[int] = None
     """Tail-truncate the built sequence to this many tokens (see :func:`~.sft_common.truncate_example`)."""
     loss_token_weighting: str = "none"
@@ -295,6 +303,8 @@ class OcrCaptionTarsDatasetConfig(Config):
             raise OLMoConfigurationError("text_field must be a JSON field name")
         if self.index_threads < 1:
             raise OLMoConfigurationError("index_threads must be >= 1")
+        validate_sft_message_format(self.message_format)
+        validate_crop_config(self.max_crops, self.p_high_res, self.high_res_max_crops)
 
     def build(self, tokenizer) -> "OcrCaptionTarsDataset":
         self.validate()
@@ -313,14 +323,41 @@ class OcrCaptionTarsDataset(EpochSeededExamples):
             cache_dir=config.index_cache_dir,
             num_threads=config.index_threads,
         )
+        self.n_excluded = 0
+        if config.exclude_keys_path is not None:
+            if not os.path.isfile(config.exclude_keys_path):
+                raise OLMoConfigurationError(
+                    f"exclude_keys_path {config.exclude_keys_path!r} does not exist"
+                )
+            with open(config.exclude_keys_path) as f:
+                raw = json.load(f)
+            if not isinstance(raw, list):
+                raise OLMoConfigurationError(
+                    f"exclude_keys_path {config.exclude_keys_path!r} must be a JSON list"
+                )
+            excluded = set(raw)
+            if excluded:
+                keep = np.fromiter(
+                    (str(k) not in excluded for k in self.index.keys),
+                    dtype=bool,
+                    count=len(self.index.keys),
+                )
+                self.n_excluded = int((~keep).sum())
+                self.index = TarShardIndex(
+                    shards=self.index.shards,
+                    keys=self.index.keys[keep],
+                    shard_idx=self.index.shard_idx[keep],
+                    offsets=self.index.offsets[keep],
+                )
         self._lock = threading.Lock()
         self._warned = 0
         log.info(
-            "caption tars %s (style=%s): %d samples in %d shards",
+            "caption tars %s (style=%s): %d samples in %d shards (%d excluded)",
             config.dataset_path,
             config.style,
             len(self.index),
             len(self.index.shards),
+            self.n_excluded,
         )
 
     def __len__(self) -> int:
@@ -360,7 +397,7 @@ class OcrCaptionTarsDataset(EpochSeededExamples):
         cfg = self.config
         image_bytes, json_bytes = self.index.read_sample(i)
         text = self.text(json.loads(json_bytes))
-        image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        image = Image.open(io.BytesIO(image_bytes))
         rng = self.epoch_rng(i, epoch)
         prompt = style_tag_prompt(cfg.style)
         seq = encode_sft_example(
@@ -368,6 +405,8 @@ class OcrCaptionTarsDataset(EpochSeededExamples):
             image,
             [(prompt, text)],
             max_crops=cfg.max_crops,
+            p_high_res=cfg.p_high_res,
+            high_res_max_crops=cfg.high_res_max_crops,
             loss_token_weighting=cfg.loss_token_weighting,
             message_weight=cfg.message_weight,
             token_ids=cfg.token_ids,

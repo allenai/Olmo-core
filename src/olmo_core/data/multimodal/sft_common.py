@@ -44,6 +44,7 @@ from typing import (
     Sequence,
     Set,
     Tuple,
+    Union,
     cast,
 )
 
@@ -71,6 +72,7 @@ __all__ = [
     "SftMessageFormat",
     "load_hf_dataset",
     "load_keep_rows",
+    "write_keep_rows",
     "pread_exact",
     "prepend_style_tag",
     "select_annotation",
@@ -467,6 +469,8 @@ def get_example_with_skip(
 
     :returns: The built example.
 
+    :raises OLMoConfigurationError: Immediately if ``dataset._build`` reports a fatal dataset or
+        configuration integrity error.
     :raises RuntimeError: If :data:`MAX_ROW_SKIP` consecutive rows all failed.
     """
     last: Optional[Exception] = None
@@ -474,6 +478,8 @@ def get_example_with_skip(
         i = (index + step) % max(size, 1)
         try:
             return dataset._build(i) if epoch is None else dataset._build(i, epoch)
+        except OLMoConfigurationError:
+            raise
         except Exception as exc:  # noqa: BLE001 - never crash training on one bad row
             last = exc
             _record_thread_row_skip()
@@ -582,8 +588,53 @@ def prepend_style_tag(style: Optional[str], text: str) -> str:
     return f"{style}: {text}" if text else f"{style}:"
 
 
-def load_keep_rows(path: str, expected_rows: int, source_desc: str = "dataset") -> np.ndarray:
-    """Load and validate a ``{"prepared_rows": N, "rows": [...]}`` row-filter JSON file."""
+def write_keep_rows(
+    path: str,
+    rows: Sequence[int],
+    prepared_rows: int,
+    *,
+    id_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Write a ``{"prepared_rows": N, "rows": [...]}`` row-filter JSON file.
+
+    Pass ``id_sha256`` (the ordered-ID SHA-256 digest of the prepared dataset) whenever the
+    prepared dataset carries stable row IDs so :func:`load_keep_rows` refuses keep lists applied
+    to a rebuilt or reordered preparation with the same row count.
+    """
+    if isinstance(prepared_rows, bool) or not isinstance(prepared_rows, int) or prepared_rows <= 0:
+        raise OLMoConfigurationError(
+            f"prepared_rows must be a positive integer, got {prepared_rows!r}"
+        )
+    if any(isinstance(i, bool) or not isinstance(i, (int, np.integer)) for i in rows):
+        raise OLMoConfigurationError("rows must contain only integers")
+    row_list = [int(i) for i in rows]
+    if not row_list or min(row_list) < 0 or max(row_list) >= prepared_rows:
+        raise OLMoConfigurationError(f"rows must be non-empty indices within [0, {prepared_rows})")
+    payload: Dict[str, Any] = {"prepared_rows": prepared_rows, "rows": row_list}
+    if id_sha256 is not None:
+        if not isinstance(id_sha256, str) or not id_sha256:
+            raise OLMoConfigurationError(f"id_sha256 must be a non-empty string, got {id_sha256!r}")
+        payload["id_sha256"] = id_sha256
+    with open(path, "w") as f:
+        json.dump(payload, f)
+    return payload
+
+
+def load_keep_rows(
+    path: str,
+    expected_rows: int,
+    source_desc: str = "dataset",
+    *,
+    expected_id_sha256: Optional[Union[str, Callable[[], str]]] = None,
+    require_id_sha256: bool = False,
+) -> np.ndarray:
+    """Load and validate a ``{"prepared_rows": N, "rows": [...]}`` row-filter JSON file.
+
+    When the JSON includes ``"id_sha256"``, verifies it against ``expected_id_sha256`` (a digest
+    string or zero-argument callable) so a keep list built for a rebuilt or reordered preparation
+    with the same row count is refused. When ``expected_id_sha256`` is supplied but the file omits
+    ``"id_sha256"``, logs a warning (or raises if ``require_id_sha256=True``).
+    """
     if not os.path.exists(path):
         raise OLMoConfigurationError(f"keep_rows_path not found: {path!r}")
     with open(path) as f:
@@ -592,10 +643,33 @@ def load_keep_rows(path: str, expected_rows: int, source_desc: str = "dataset") 
         raise OLMoConfigurationError(
             f"{path!r} must be a JSON object with 'prepared_rows' and 'rows'"
         )
-    if keep["prepared_rows"] != expected_rows:
+    if isinstance(keep["prepared_rows"], bool) or keep["prepared_rows"] != expected_rows:
         raise OLMoConfigurationError(
             f"{path!r} was built for {keep['prepared_rows']} rows, "
             f"{source_desc!r} has {expected_rows}"
+        )
+    if "id_sha256" in keep:
+        file_digest = keep["id_sha256"]
+        if not isinstance(file_digest, str) or not file_digest:
+            raise OLMoConfigurationError(f"{path!r} has invalid 'id_sha256': {file_digest!r}")
+        if expected_id_sha256 is None:
+            raise OLMoConfigurationError(
+                f"{path!r} specifies 'id_sha256', which cannot be verified against {source_desc!r}"
+            )
+        actual_digest = expected_id_sha256() if callable(expected_id_sha256) else expected_id_sha256
+        if file_digest != actual_digest:
+            raise OLMoConfigurationError(f"{path!r}: row IDs do not match {source_desc!r}")
+    elif expected_id_sha256 is not None:
+        if require_id_sha256:
+            raise OLMoConfigurationError(
+                f"{path!r} is missing 'id_sha256' required to verify row identity for "
+                f"{source_desc!r}"
+            )
+        log.warning(
+            "%s: keep_rows file %r has no 'id_sha256'; row identity cannot be verified against "
+            "same-count reorderings (regenerate with write_keep_rows(..., id_sha256=...))",
+            source_desc,
+            path,
         )
     raw_rows = keep["rows"]
     if not isinstance(raw_rows, list) or not all(

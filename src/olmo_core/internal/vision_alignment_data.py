@@ -251,16 +251,33 @@ _STAGE1_V3_SEED = 95818
 """Molmo2-Stage1's ``data_seed``: the seed of its caption, academic and clock sources."""
 
 
+def _stage1_document_common(sequence_length: int) -> dict[str, Any]:
+    if sequence_length <= 0:
+        raise ValueError("sequence_length must be positive")
+    return {
+        "max_crops": 8,
+        "max_sequence_length": sequence_length,
+        "loss_token_weighting": "none",
+        "message_format": "document",
+    }
+
+
 def build_stage1_v3_sources(
     phase: str,
     sequence_length: int,
     artifact_root: str = DEFAULT_ALIGNMENT_ARTIFACT_ROOT,
+    *,
+    filter_pointing_audit: bool = False,
 ) -> dict[str, Config]:
     """Configure the Molmo2-Stage1 ``v3`` mixture's sources for a perception or joint phase.
 
-    Each source is configured as ``src/scripts/train/Molmo2-Stage1.py --recipe=v3`` configures
-    it (prompt tags, audit styles, negative sub-sampling, OCR and academic source lists), except:
+    Each source matches ``src/scripts/train/Molmo2-Stage1.py --recipe=v3`` (prompt tags, audit
+    styles, negative sub-sampling, OCR, and academic source lists), except:
 
+    * when ``filter_pointing_audit=True``, audit-failed pointing annotations are filtered out
+      (``filter_audit=True``, ``audit_style=None``) and negative sampling rates on PixMo-Points v2
+      are halved; the default ``False`` retains the original ``stage1_v3``–``stage1_v6`` pointing
+      configuration;
     * examples are serialized as plain documents (``message_format="document"``) and truncated
       at ``sequence_length``; the mixture sets the image token IDs of the language model;
     * every source weights response tokens equally (``loss_token_weighting="none"``) with no
@@ -271,12 +288,13 @@ def build_stage1_v3_sources(
       validation split stays disjoint.
 
     Multi-annotation sources (pointing, counting, figure captions, academic QA) keep
-    ``annotation_sampling="all"`` here; the recipe switches them to one sampled annotation per
-    example for language models with document boundaries.
+    ``annotation_sampling="all"`` here; callers can switch them to another layout as needed.
 
     :param phase: ``perception`` or ``joint``.
     :param sequence_length: Maximum serialized example length.
     :param artifact_root: Directory with the prepared alignment caption dataset and selections.
+    :param filter_pointing_audit: Filter audit-failed pointing annotations and halve PixMo-Points
+        v2 negative sampling rates.
     :returns: Dataset configs keyed by source name, in :data:`STAGE1_V3_SOURCES` order.
     """
     import json
@@ -307,15 +325,8 @@ def build_stage1_v3_sources(
 
     if phase not in ("perception", "joint"):
         raise ValueError(f"Stage-1 v3 data is for the perception and joint phases, not {phase!r}")
-    if sequence_length <= 0:
-        raise ValueError("sequence_length must be positive")
+    common = _stage1_document_common(sequence_length)
     root = Path(artifact_root)
-    common: dict[str, Any] = {
-        "max_crops": 8,
-        "max_sequence_length": sequence_length,
-        "loss_token_weighting": "none",
-        "message_format": "document",
-    }
     # The caption sources read the prepared caption selection, as the alignment sources do.
     selection_root = root / "perception-provenance-v2"
     with (selection_root / "vision-alignment-perception-provenance.json").open() as stream:
@@ -336,27 +347,28 @@ def build_stage1_v3_sources(
             selection_path=str(selection_root / selection["selection"]["path"]),
         )
 
-    # Molmo2-Stage1's POINTING_V2_* settings: audit-failed point sets kept behind `aux_*` tags,
-    # two easy negatives and a quarter of the paired negatives per image and epoch.
-    pointing_audit_style = ("aux_point_count", "aux_pointing")
+    pointing_audit_style = None if filter_pointing_audit else ("aux_point_count", "aux_pointing")
     sources: dict[str, Config] = {
         "pixmo_caption": caption_source("pixmo_caption", mode="caption"),
         "pixmo_transcript": caption_source(
             "pixmo_transcript", mode="transcript", require_transcript=True
         ),
         "pixmo_points_v2": PixMoPointsV2DatasetConfig(
-            p_paired_negatives=0.25,
-            n_easy_samples=2,
+            p_paired_negatives=0.125 if filter_pointing_audit else 0.25,
+            n_easy_samples=1 if filter_pointing_audit else 2,
             audit_style=pointing_audit_style,
-            filter_audit=False,
+            filter_audit=filter_pointing_audit,
             **common,
         ),
         "pixmo_count_v2": PixMoCountV2DatasetConfig(
-            audit_style=pointing_audit_style, filter_audit=False, **common
+            audit_style=pointing_audit_style,
+            filter_audit=filter_pointing_audit,
+            **common,
         ),
         "cosyn_point_v2": CoSynPointDatasetConfig(
             dataset_path=COSYN_POINT_V2_PATH,
-            audit_style="aux_cosyn_point",
+            audit_style=None if filter_pointing_audit else "aux_cosyn_point",
+            filter_audit=filter_pointing_audit,
             prompt_templates="none",
             system_prompt="style_and_length_v2",
             **common,

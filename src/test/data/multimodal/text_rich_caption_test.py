@@ -217,6 +217,10 @@ def test_every_category_builds(tmp_path, category):
         {"levels": ()},
         {"levels": ("medium_level",)},
         {"levels": ("mid_level", "mid_level")},
+        {"max_crops": 0},
+        {"p_high_res": 1.5},
+        {"p_high_res": -0.1},
+        {"high_res_max_crops": 0},
     ],
 )
 def test_config_validation_rejects_bad_values(kw):
@@ -257,6 +261,22 @@ def test_max_sequence_length_truncates(tmp_path):
     short = _cfg(root, max_sequence_length=cut).build(_FakeTok())[0]
     assert len(short["input_ids"]) == cut
     assert (short["loss_masks"] > 0).any()
+
+
+def test_high_res_share_draws_the_larger_crop_budget(tmp_path):
+    from PIL import Image
+
+    from ._helpers import assert_high_res_sampling
+
+    root = _write_corpus(tmp_path)
+    Image.new("RGB", (1200, 900), color=(30, 200, 30)).save(tmp_path / "chart" / "ex0" / "ex0.png")
+    tok = _FakeTok()
+
+    assert_high_res_sampling(
+        lambda **kw: _cfg(
+            root, max_crops=2, high_res_max_crops=kw.pop("high_res_max_crops", 6), **kw
+        ).build(tok)
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -52,6 +52,7 @@ from .sft_common import (
     select_annotation,
     truncate_for_format,
     validate_annotation_sampling,
+    validate_crop_config,
     validate_max_turns_per_doc,
     validate_sft_message_format,
 )
@@ -94,6 +95,10 @@ class TextRichCaptionDatasetConfig(Config):
     narrowing this is an ablation, not a parity setting."""
 
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that a training example is cropped with :attr:`high_res_max_crops` instead of
+    :attr:`max_crops`."""
+    high_res_max_crops: int = 24
     max_sequence_length: Optional[int] = None
     """Tail-truncate the built sequence to this many tokens (see
     :func:`~.sft_common.truncate_example`). Three branches of a dense page run long, so set it
@@ -132,6 +137,7 @@ class TextRichCaptionDatasetConfig(Config):
         if len(set(self.levels)) != len(self.levels):
             raise OLMoConfigurationError(f"levels has duplicates: {self.levels}")
         validate_sft_message_format(self.message_format)
+        validate_crop_config(self.max_crops, self.p_high_res, self.high_res_max_crops)
         validate_annotation_sampling(self.annotation_sampling, self.loss_token_weighting)
         validate_max_turns_per_doc(self.max_turns_per_doc, self.annotation_sampling)
 
@@ -221,6 +227,8 @@ class TextRichCaptionDataset(EpochSeededExamples):
             image,
             turns,
             max_crops=cfg.max_crops,
+            p_high_res=cfg.p_high_res,
+            high_res_max_crops=cfg.high_res_max_crops,
             loss_token_weighting=cfg.loss_token_weighting,
             message_weight=cfg.message_weight,
             token_ids=cfg.token_ids,

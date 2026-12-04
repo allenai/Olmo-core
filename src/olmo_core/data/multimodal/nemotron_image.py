@@ -25,6 +25,11 @@ The subsets are English and single-image. Two kinds are used:
 
 Every source's user turn is its question behind its ``"<style>:"`` tag, as the stage-1 academic
 sources do (``chart_reasoning: Which platform has ...``).
+
+A caption source can train on other captions than the prepared ones: a caption overrides file
+(:func:`write_caption_overrides`) holds one caption per prepared row, and
+:attr:`NemotronImageDatasetConfig.caption_overrides` makes it the row's response behind the bare
+``"<style>:"`` tag (dropping the prepared question, which was written for the original answer).
 """
 
 from __future__ import annotations
@@ -38,7 +43,17 @@ import os
 import re
 import tarfile
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import numpy as np
 
@@ -46,14 +61,27 @@ from olmo_core.config import Config
 from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 
+from .dataset_compat import (
+    BATCH_INDEX,
+    IndexedArrow,
+    update_ordered_id_digest,
+    write_batch_index,
+)
 from .message_sequence import encode_sft_example
 from .paths import NEMOTRON_IMAGE, OE_ENCODER_DATA
+from .pixmo_cap import style_tag_prompt
 from .sft_common import (
     EpochSeededExamples,
     SftMessageFormat,
     get_example_with_skip,
+    load_keep_rows,
+    prepend_style_tag,
     truncate_for_format,
+    validate_crop_config,
+    validate_sft_message_format,
 )
+
+_IndexedArrow = IndexedArrow
 
 __all__ = [
     "NEMOTRON_RELEASES",
@@ -64,9 +92,11 @@ __all__ = [
     "NemotronImageDataset",
     "clean_caption",
     "clean_reasoning",
+    "strip_think_tags",
     "parse_conversation",
     "prepare_nemotron_subset",
     "write_batch_index",
+    "write_caption_overrides",
     "BATCH_INDEX",
 ]
 
@@ -163,6 +193,20 @@ def clean_reasoning(text: str) -> Optional[str]:
     if not trace or not answer:
         return None
     return f"<think>\n{trace}\n</think>\n{answer}"
+
+
+def strip_think_tags(text: str) -> str:
+    """Strip ``<think>``/``</think>`` wrapper tags from a reasoning response while preserving
+    both the reasoning trace and final answer as ``{trace}\\n\\n{answer}``.
+    """
+    stripped = text.strip()
+    if stripped.startswith("<think>") and "</think>" in stripped:
+        trace, answer = stripped[len("<think>") :].split("</think>", 1)
+        trace, answer = trace.strip(), answer.strip()
+        if trace and answer:
+            return f"{trace}\n\n{answer}"
+        return trace or answer
+    return text
 
 
 def _content_text(content: Any) -> str:
@@ -837,115 +881,181 @@ def prepare_nemotron_subset(
 
 
 # ---------------------------------------------------------------------------
-# Batch index (open without scanning)
+# Caption overrides (new captions for the prepared rows)
 # ---------------------------------------------------------------------------
 
-BATCH_INDEX = "batch_index.json"
-"""Sidecar of a prepared subset: the byte offset and row count of every record batch of its
-``data-*.arrow`` files. ``save_to_disk`` writes Arrow *stream* files, which have no footer, so
-opening one walks every message, and on Weka that pages in the whole file (about 1.5 s per 2 GB
-shard): opening Open Images took 21 minutes on a node. With the index a subset opens at once, and a
-row reads only its own record batch."""
+CAPTION_OVERRIDES_BATCH_ROWS = 1024
+"""Rows per record batch of a caption overrides file: a lookup decodes one batch's offsets and
+touches only the pages of its own caption."""
 
 
-def write_batch_index(prepared: str) -> int:
-    """Write :data:`BATCH_INDEX` for the prepared subset at ``prepared`` (one sequential read).
+def write_caption_overrides(
+    path: str,
+    subset: str,
+    rows: Iterable[Tuple[str, Optional[str]]],
+    *,
+    batch_rows: int = CAPTION_OVERRIDES_BATCH_ROWS,
+) -> Dict[str, int]:
+    """Write a caption overrides file for one prepared subset: an uncompressed Arrow IPC file of
+    ``id`` / ``caption`` whose row ``k`` belongs to prepared row ``k``.
 
-    :returns: The number of rows indexed.
+    The captions are stored as given, so clean them first (:func:`clean_caption`). A row with no
+    usable caption (none was made, it was cut off, nothing is left of it) is given as ``None``; an
+    empty or blank caption is stored as one too. Such rows are skipped in training.
+
+    Records an ordered-ID SHA-256 digest (``id_sha256``) in the final record batch's IPC custom
+    metadata so :class:`NemotronImageDataset` can validate every row ID in O(1) when the prepared
+    subset's :data:`BATCH_INDEX` also carries ``id_sha256``.
+
+    :param path: The file to write.
+    :param subset: Source name in :data:`NEMOTRON_SUBSETS` the rows belong to.
+    :param rows: ``(row id, caption or None)`` of every prepared row, in prepared order.
+    :param batch_rows: Rows per record batch.
+
+    :returns: ``{"rows": ..., "captions": ...}``: rows written and rows with a caption.
     """
     import pyarrow as pa
 
-    files = sorted(os.path.basename(f) for f in glob.glob(os.path.join(prepared, "data-*.arrow")))
-    if not files:
-        raise OLMoConfigurationError(f"no data-*.arrow files in {prepared!r}")
-    entries = []
-    rows = 0
-    for name in files:
-        batches = []
-        with pa.OSFile(os.path.join(prepared, name)) as stream:
-            schema = pa.ipc.read_schema(pa.ipc.read_message(stream))
-            while True:
-                offset = stream.tell()
-                try:
-                    message = pa.ipc.read_message(stream)
-                except (EOFError, pa.ArrowInvalid):
-                    break
-                if message is None or message.type != "record batch":
-                    break
-                n = pa.ipc.read_record_batch(message, schema).num_rows
-                batches.append([offset, n])
-                rows += n
-        entries.append({"file": name, "batches": batches})
-    with open(os.path.join(prepared, BATCH_INDEX), "w") as f:
-        json.dump({"rows": rows, "files": entries}, f)
-    return rows
+    if subset not in NEMOTRON_SUBSETS:
+        raise OLMoConfigurationError(f"unknown Nemotron subset {subset!r}")
+    if batch_rows <= 0:
+        raise ValueError("batch_rows must be positive")
+    schema = pa.schema(
+        [("id", pa.string()), ("caption", pa.string())],
+        metadata={"subset": subset, "batch_rows": str(batch_rows)},
+    )
+    hasher = hashlib.sha256()
+    total = captions = 0
+    ids: List[str] = []
+    texts: List[Optional[str]] = []
+
+    def flush(writer, *, final: bool = False) -> None:
+        if ids:
+            update_ordered_id_digest(hasher, ids)
+            custom_metadata = {"id_sha256": hasher.hexdigest()} if final else None
+            writer.write_batch(
+                pa.record_batch([ids, texts], schema=schema),
+                custom_metadata=custom_metadata,
+            )
+            ids.clear()
+            texts.clear()
+
+    with pa.OSFile(path, "wb") as sink, pa.ipc.new_file(sink, schema) as writer:
+        for row_id, caption in rows:
+            if len(ids) == batch_rows:
+                flush(writer)
+            if caption is not None and not caption.strip():
+                caption = None
+            ids.append(str(row_id))
+            texts.append(caption)
+            total += 1
+            captions += caption is not None
+        if ids:
+            flush(writer, final=True)
+    return {"rows": total, "captions": captions}
 
 
-class _IndexedArrow:
-    """Rows of a prepared subset read through its :data:`BATCH_INDEX`: the files are memory-mapped
-    when first touched (per process; nothing is mapped when pickled), and a row decodes only its
-    record batch, without copying."""
+class _CaptionOverrides:
+    """Captions of a :func:`write_caption_overrides` file by prepared row. The file is
+    memory-mapped when first read (per process; nothing is mapped when pickled) and a lookup
+    decodes one string, so data workers share the page cache instead of each holding the
+    captions."""
 
-    def __init__(self, prepared: str):
-        import bisect
+    def __init__(self, path: str, subset: str, rows: int):
+        if not os.path.isfile(path):
+            raise OLMoConfigurationError(f"caption overrides file {path!r} does not exist")
+        self._path = path
+        self._reader: Any = None
+        reader = self._open()
+        metadata = {k.decode(): v.decode() for k, v in (reader.schema.metadata or {}).items()}
+        if reader.schema.names != ["id", "caption"] or "batch_rows" not in metadata:
+            raise OLMoConfigurationError(f"{path!r} is not a caption overrides file")
+        if metadata.get("subset") != subset:
+            raise OLMoConfigurationError(
+                f"{path!r} holds captions of {metadata.get('subset')!r}, not of {subset!r}"
+            )
+        self._batch_rows = int(metadata["batch_rows"])
+        batches = reader.num_record_batches
+        stored = 0
+        id_sha256: Optional[str] = None
+        if batches:
+            last = reader.get_batch_with_custom_metadata(batches - 1)
+            stored = (batches - 1) * self._batch_rows + last.batch.num_rows
+            if last.custom_metadata is not None:
+                raw_digest = last.custom_metadata.get(b"id_sha256")
+                if raw_digest is not None:
+                    try:
+                        id_sha256 = raw_digest.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise OLMoConfigurationError(
+                            f"{path!r} has invalid 'id_sha256' metadata"
+                        ) from exc
+                    if not id_sha256:
+                        raise OLMoConfigurationError(f"{path!r} has empty 'id_sha256' metadata")
+        else:
+            id_sha256 = hashlib.sha256().hexdigest()
+        if stored != rows:
+            raise OLMoConfigurationError(
+                f"{path!r} was made for {stored} rows, the prepared subset has {rows}"
+            )
+        if id_sha256 is None:
+            hasher = hashlib.sha256()
+            for b in range(batches):
+                update_ordered_id_digest(hasher, reader.get_batch(b).column(0).to_pylist())
+            id_sha256 = hasher.hexdigest()
+        self._rows = rows
+        self._id_sha256 = id_sha256
 
-        with open(os.path.join(prepared, BATCH_INDEX)) as f:
-            index = json.load(f)
-        self._bisect = bisect.bisect_right
-        self._paths = [os.path.join(prepared, entry["file"]) for entry in index["files"]]
-        self._batches = []  # (file number, byte offset)
-        self._starts = []  # first row of each batch
-        start = 0
-        for k, entry in enumerate(index["files"]):
-            for offset, n in entry["batches"]:
-                self._batches.append((k, offset))
-                self._starts.append(start)
-                start += n
-        self._rows = start
-        if self._rows != index["rows"]:
-            raise OLMoConfigurationError(f"{prepared!r}: {BATCH_INDEX} rows do not add up")
-        self._buffers: Dict[int, Any] = {}
-        self._schema = None
+    @property
+    def id_sha256(self) -> str:
+        """SHA-256 digest of every stored row ID in prepared order."""
+        return self._id_sha256
+
+    def _open(self):
+        import pyarrow as pa
+
+        return pa.ipc.open_file(pa.memory_map(self._path, "r"))
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state["_reader"] = None
+        return state
 
     def __len__(self) -> int:
         return self._rows
 
-    def __getstate__(self):
-        state = dict(self.__dict__)
-        state["_buffers"] = {}
-        state["_schema"] = None
-        state.pop("_bisect")
-        return state
-
-    def __setstate__(self, state):
-        import bisect
-
-        self.__dict__.update(state)
-        self._bisect = bisect.bisect_right
-
-    def _buffer(self, k: int):
-        import pyarrow as pa
-
-        buffer = self._buffers.get(k)
-        if buffer is None:
-            buffer = pa.memory_map(self._paths[k]).read_buffer()
-            self._buffers[k] = buffer
-            if self._schema is None:
-                self._schema = pa.ipc.read_schema(pa.ipc.read_message(pa.BufferReader(buffer)))
-        return buffer
-
-    def __getitem__(self, i: int) -> Dict[str, Any]:
-        import pyarrow as pa
-
+    def __getitem__(self, i: int) -> Tuple[str, Optional[str]]:
+        """``(row id, caption or None)`` of prepared row ``i``."""
         if not 0 <= i < self._rows:
             raise IndexError(i)
-        b = self._bisect(self._starts, i) - 1
-        k, offset = self._batches[b]
-        buffer = self._buffer(k)
-        message = pa.ipc.read_message(pa.BufferReader(buffer.slice(offset)))
-        batch = pa.ipc.read_record_batch(message, self._schema)
-        j = i - self._starts[b]
-        return {name: batch.column(name)[j].as_py() for name in batch.schema.names}
+        if self._reader is None:
+            self._reader = self._open()
+        batch = self._reader.get_batch(i // self._batch_rows)
+        j = i % self._batch_rows
+        return batch.column(0)[j].as_py(), batch.column(1)[j].as_py()
+
+
+def _prepared_id_sha256(data: Any, prepared: str) -> str:
+    """Ordered-ID SHA-256 digest of a prepared subset (O(1) with a modern :data:`BATCH_INDEX`)."""
+    if isinstance(data, IndexedArrow):
+        if data.id_sha256 is None:
+            log.info(
+                "%s: %s has no 'id_sha256'; scanning row IDs across shards "
+                "(refresh with `python -m olmo_core.data.multimodal.nemotron_image "
+                "--index-only` for instant O(1) validation)",
+                prepared,
+                BATCH_INDEX,
+            )
+        return data.ordered_id_sha256()
+    if "id" not in data.column_names:
+        raise OLMoConfigurationError(f"{prepared!r} has no 'id' column")
+    hasher = hashlib.sha256()
+    if hasattr(data, "data") and getattr(data, "_indices", None) is None:
+        for chunk in data.data.column("id").chunks:
+            update_ordered_id_digest(hasher, chunk.to_pylist())
+    else:
+        update_ordered_id_digest(hasher, data["id"])
+    return hasher.hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -961,13 +1071,39 @@ class NemotronImageDatasetConfig(Config):
     """Source name in :data:`NEMOTRON_SUBSETS` (``nemotron_ecd``, ...)."""
     dataset_path: str = NEMOTRON_IMAGE
     """Root of the prepared subsets (:func:`prepare_nemotron_subset`)."""
+    keep_rows_path: Optional[str] = None
+    """Train on a subset of the prepared rows: a JSON file
+    ``{"prepared_rows": N, "rows": [...], "id_sha256": "..."}`` listing the row indices to keep
+    (for example, the rows left after an audit's drop list; see
+    :func:`~olmo_core.data.multimodal.sft_common.write_keep_rows`). ``prepared_rows`` must equal
+    the prepared subset's length, and when ``"id_sha256"`` is present it must match the prepared
+    subset's ordered-ID SHA-256 digest so a list made for a rebuilt or reordered preparation with
+    the same row count is refused; legacy files without ``"id_sha256"`` still load with a
+    warning."""
+    caption_overrides: Optional[str] = None
+    """Train on other captions than the prepared ones: a caption overrides file of this subset
+    (:func:`write_caption_overrides`), whose caption replaces the response of each prepared row.
+    The file must have one row per prepared row, with the prepared row ids. Rows it has no caption
+    for are skipped like other unusable rows (the next usable row is built); they are never
+    trained on their prepared caption. Only for single-turn rows (the caption subsets)."""
+    style: Optional[str] = None
+    """Optional style tag override (defaults to :data:`NEMOTRON_SUBSETS`[``subset``].style). Useful
+    when pairing prepared images with human captions via :attr:`caption_overrides` behind a
+    dedicated tag (e.g. ``"localized_narrative"``)."""
+    strip_think_tags: bool = True
+    """Strip ``<think>``/``</think>`` wrapper tags on reasoning subsets, leaving
+    ``{trace}\\n\\n{answer}``. Ignored on caption subsets."""
 
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that a training example is cropped with :attr:`high_res_max_crops` instead of
+    :attr:`max_crops`."""
+    high_res_max_crops: int = 24
     max_sequence_length: Optional[int] = None
     """Tail-truncate the built sequence to this many tokens (see
     :func:`~.sft_common.truncate_example`)."""
     loss_token_weighting: str = "none"
-    """``"none"`` weights every response token equally, like the other stage-1 sources."""
+    """Token weighting mode for loss masks (``"none"`` weights every response token equally)."""
     message_weight: Optional[float] = None
     token_ids: Molmo2TokenIds = field(default_factory=Molmo2TokenIds)
     """Image token IDs of the selected language-model tokenizer (set by the mixture)."""
@@ -984,6 +1120,10 @@ class NemotronImageDatasetConfig(Config):
             )
         if not self.dataset_path:
             raise OLMoConfigurationError("dataset_path must point at the prepared subsets")
+        if self.style is not None and (not isinstance(self.style, str) or not self.style.strip()):
+            raise OLMoConfigurationError("style must be None or a non-empty string")
+        validate_sft_message_format(self.message_format)
+        validate_crop_config(self.max_crops, self.p_high_res, self.high_res_max_crops)
 
     def build(self, tokenizer) -> "NemotronImageDataset":
         self.validate()
@@ -998,7 +1138,12 @@ class NemotronImageDataset(EpochSeededExamples):
 
         self.config = config
         self.tokenizer = tokenizer
-        self.style = NEMOTRON_SUBSETS[config.subset].style
+        self.style = (
+            config.style.strip()
+            if config.style is not None
+            else NEMOTRON_SUBSETS[config.subset].style
+        )
+        self._is_reasoning = NEMOTRON_SUBSETS[config.subset].reasoning
         prepared = os.path.join(config.dataset_path, config.subset)
         if not os.path.isdir(prepared):
             # Not built here: every rank would race to write the same directory.
@@ -1010,13 +1155,37 @@ class NemotronImageDataset(EpochSeededExamples):
         # Subsets prepared before the index existed fall back to the (scanning) HF loader; add the
         # index with ``python -m olmo_core.data.multimodal.nemotron_image --index-only``.
         if os.path.isfile(os.path.join(prepared, BATCH_INDEX)):
-            self._data: Any = _IndexedArrow(prepared)
+            self._data: Any = IndexedArrow(prepared)
         else:
             self._data = load_from_disk_compat(prepared)
-        log.info("%s: %d rows", config.subset, len(self._data))
+        self._keep: Optional[np.ndarray] = (
+            load_keep_rows(
+                config.keep_rows_path,
+                len(self._data),
+                prepared,
+                expected_id_sha256=lambda: _prepared_id_sha256(self._data, prepared),
+            )
+            if config.keep_rows_path is not None
+            else None
+        )
+        self._captions: Optional[_CaptionOverrides] = None
+        if config.caption_overrides is not None:
+            if NEMOTRON_SUBSETS[config.subset].reasoning:
+                raise OLMoConfigurationError(
+                    f"caption_overrides: {config.subset!r} is not a caption subset"
+                )
+            self._captions = _CaptionOverrides(
+                config.caption_overrides, config.subset, len(self._data)
+            )
+            # Verify every row ID matches the prepared subset in order, not just row count.
+            if self._captions.id_sha256 != _prepared_id_sha256(self._data, prepared):
+                raise OLMoConfigurationError(
+                    f"{config.caption_overrides!r}: row IDs do not match {prepared!r}"
+                )
+        log.info("%s: %d of %d rows", config.subset, len(self), len(self._data))
 
     def __len__(self) -> int:
-        return len(self._data)
+        return len(self._data) if self._keep is None else len(self._keep)
 
     def __getitem__(self, index: int) -> Dict[str, np.ndarray]:
         """Build row ``index``, deterministically skipping unusable rows; see
@@ -1026,16 +1195,35 @@ class NemotronImageDataset(EpochSeededExamples):
     def _build(self, i: int, epoch: Optional[int] = None) -> Dict[str, np.ndarray]:
         from PIL import Image
 
-        row = self._data[i]
-        image = Image.open(io.BytesIO(row["image"])).convert("RGB")
-        prompts = list(row["prompts"])
-        prompts[0] = f"{self.style}: {prompts[0]}"
+        k = i if self._keep is None else int(self._keep[i])
+        row = self._data[k]
+        responses = row["responses"]
+        if self._captions is not None:
+            row_id, caption = self._captions[k]
+            if row_id != row["id"]:
+                raise OLMoConfigurationError(
+                    f"caption overrides row {k} is {row_id!r}, not {row['id']!r}"
+                )
+            if caption is None:
+                raise ValueError(f"no caption for row {k} ({row_id}) in the caption overrides")
+            if len(row["prompts"]) != 1:
+                raise ValueError(f"row {k} has {len(row['prompts'])} turns, expected one")
+            prompts = [style_tag_prompt(self.style)]
+            responses = [caption]
+        else:
+            prompts = list(row["prompts"])
+            prompts[0] = prepend_style_tag(self.style, prompts[0])
+            if self._is_reasoning and self.config.strip_think_tags:
+                responses = [strip_think_tags(r) for r in responses]
+        image = Image.open(io.BytesIO(row["image"]))
         cfg = self.config
         seq = encode_sft_example(
             self.tokenizer,
             image,
-            list(zip(prompts, row["responses"])),
+            list(zip(prompts, responses)),
             max_crops=cfg.max_crops,
+            p_high_res=cfg.p_high_res,
+            high_res_max_crops=cfg.high_res_max_crops,
             loss_token_weighting=cfg.loss_token_weighting,
             message_weight=cfg.message_weight,
             token_ids=cfg.token_ids,

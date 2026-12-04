@@ -136,6 +136,7 @@ def _adapter_fingerprint(
         ("system_prompt", "demo_or_style_v2"),
         ("annotation_sampling", "all"),
         ("max_turns_per_doc", None),
+        ("filter_audit", False),
     ):
         if key in fingerprint_config and fingerprint_config[key] == default:
             fingerprint_config.pop(key)
@@ -438,6 +439,9 @@ def _build_example(
     :param branches_as_documents: Serialize each branch as its own document sharing the image's
         crops (see :func:`~.message_sequence.encode_sft_example`), keeping documents within
         ``max_sequence_length``. Only the callable convention supports it.
+    :param branches_as_sequence: Serialize every branch after one copy of the image, in order,
+        as one document (see :func:`~.message_sequence.encode_sft_example`). Only the callable
+        convention supports it.
     :param rng: The example's RNG stream for the callable convention. ``shuffle_rng`` is its
         name in the list convention; ``seed`` seeds a fresh stream when neither is given.
     """
@@ -506,6 +510,7 @@ def _build_example(
         dtype=torch.float32,
         device=torch.device("cpu"),
         max_crops=max_crops,
+        high_res_max_crops=high_res_max_crops,
         p_high_res=p_high_res,
         is_training=True,
         rng=rng,
@@ -1164,6 +1169,9 @@ class CoSynPointDatasetConfig(Config):
     ``"aux_cosyn_point"``: they are kept, behind a tag of their own, so the model learns them apart
     from the questions that passed. Needs the audited build (:data:`COSYN_POINT_V2_PATH`). ``None``
     treats every question alike, which is all the v1 build allows."""
+    filter_audit: bool = False
+    """Drop questions that failed the VLM audit (:data:`FAILED_AUDIT_RESULTS`). Needs the audited
+    build (:data:`COSYN_POINT_V2_PATH`); rows whose every question failed are omitted."""
     annotation_sampling: AnnotationSampling = "all"
     """``"all"`` packs every question of an image as sibling branches of one example; ``"one"``
     keeps a single question per ``(seed, index, epoch)``; ``"documents"`` emits each question
@@ -1182,6 +1190,7 @@ class CoSynPointDataset:
     """Map-style CoSyn pointing adapter with audited percent-coordinate geometry."""
 
     content_fingerprint_version = _CONTENT_FINGERPRINT_VERSION
+    _index: Optional[np.ndarray] = None
 
     def __init__(self, config: CoSynPointDatasetConfig, tokenizer):
         if not isinstance(config.split, str) or not config.split:
@@ -1197,37 +1206,68 @@ class CoSynPointDataset:
         validate_sft_message_format(config.message_format)
         self.config = config
         self.tokenizer = tokenizer
+        if config.filter_audit and config.audit_style is not None:
+            raise OLMoConfigurationError(
+                "filter_audit=True and audit_style are mutually exclusive: "
+                "failed-audit questions are dropped when filter_audit=True"
+            )
         self._data = _load_split(
             config.dataset_path, config.split, require_split=config.require_split
         )
-        if config.audit_style is not None and "audit_result" not in self._data.column_names:
-            raise OLMoConfigurationError(
-                f"audit_style={config.audit_style!r} needs an audited CoSyn build with an "
-                f"`audit_result` column, such as {COSYN_POINT_V2_PATH!r}; {config.dataset_path!r} "
-                f"has {self._data.column_names}"
+        if (config.audit_style is not None or config.filter_audit) and (
+            "audit_result" not in self._data.column_names
+        ):
+            opt = (
+                "filter_audit=True"
+                if config.filter_audit
+                else f"audit_style={config.audit_style!r}"
             )
+            raise OLMoConfigurationError(
+                f"{opt} needs an audited CoSyn build with an `audit_result` column, such as "
+                f"{COSYN_POINT_V2_PATH!r}; {config.dataset_path!r} has {self._data.column_names}"
+            )
+        self._index = None
+        if config.filter_audit:
+            audits_col = (
+                self._data.data.column("audit_result").to_pylist()
+                if hasattr(self._data, "data")
+                else self._data["audit_result"]
+            )
+            kept = [
+                idx
+                for idx, audits in enumerate(audits_col)
+                if any(audit not in FAILED_AUDIT_RESULTS for audit in audits)
+            ]
+            self._index = np.asarray(kept, dtype=np.int64)
         if config.require_split:
             descriptor = _require_arrow_fingerprint(
                 self._data,
                 source_name="cosyn-point",
                 split=config.split,
             )
+            derived_sha = (
+                hashlib.sha256(np.asarray(self._index, dtype="<i8").tobytes()).hexdigest()
+                if self._index is not None
+                else None
+            )
             self.content_fingerprint = _adapter_fingerprint(
                 type(self).__name__,
                 config,
                 [descriptor],
+                derived_index_sha256=derived_sha,
             )
         self._annotations_validated = False
 
     def __len__(self) -> int:
-        return len(self._data)
+        return len(self._data) if self._index is None else len(self._index)
 
     def __getitem__(self, i: int) -> dict[str, np.ndarray]:
         return self.get(i, 0)
 
     def raw_image_references(self, index: int) -> tuple[Any, ...]:
         """Return the source image reference for one CoSyn logical example."""
-        return (self._data[index]["image"],)
+        row_idx = index if self._index is None else int(self._index[index])
+        return (self._data[row_idx]["image"],)
 
     def validate_required_annotations(self) -> None:
         """Validate every question, answer point, and object name without decoding images.
@@ -1236,20 +1276,40 @@ class CoSynPointDataset:
         """
         if self._annotations_validated:
             return
-        _require_columns(self._data, ("image", "questions", "answer_points", "names"))
+        filter_audit = bool(getattr(getattr(self, "config", None), "filter_audit", False))
+        required = ("image", "questions", "answer_points", "names")
+        if filter_audit:
+            required = (*required, "audit_result")
+        _require_columns(self._data, required)
+        source = (
+            self._data.select(self._index.tolist())
+            if self._index is not None and hasattr(self._data, "select")
+            else (
+                [self._data[int(i)] for i in self._index] if self._index is not None else self._data
+            )
+        )
 
         def validate_row(row: Mapping[str, Any]) -> None:
             questions = _require_sequence(row["questions"], field_name="questions")
             answer_points = _require_sequence(row["answer_points"], field_name="answer_points")
             names = _require_sequence(row["names"], field_name="names")
-            sizes = {len(questions), len(answer_points), len(names)}
+            audits = (
+                _require_sequence(row["audit_result"], field_name="audit_result")
+                if filter_audit
+                else [None] * len(questions)
+            )
+            sizes = {len(questions), len(answer_points), len(names), len(audits)}
             if len(sizes) != 1 or not questions:
                 raise ValueError(
                     "questions, answer_points, and names must be equally sized and nonempty"
                 )
-            for branch_index, (question, points, name) in enumerate(
-                zip(questions, answer_points, names)
+            kept_branches = 0
+            for branch_index, (question, points, name, audit) in enumerate(
+                zip(questions, answer_points, names, audits)
             ):
+                if filter_audit and audit in FAILED_AUDIT_RESULTS:
+                    continue
+                kept_branches += 1
                 prefix = f"branch {branch_index}"
                 _require_text(question, field_name=f"{prefix}.question")
                 _require_text(name, field_name=f"{prefix}.name")
@@ -1260,27 +1320,33 @@ class CoSynPointDataset:
                 )
                 if len(xy) == 0:
                     raise ValueError(f"{prefix}.answer_points must be nonempty")
+            if kept_branches == 0:
+                raise ValueError("row has no trainable annotation after audit filtering")
 
+        scan_cols = ("questions", "answer_points", "names")
+        if filter_audit:
+            scan_cols = (*scan_cols, "audit_result")
         _validate_dataset_rows(
             "CoSyn Point",
-            _annotation_rows(self._data, ("questions", "answer_points", "names")),
+            _annotation_rows(source, scan_cols),
             validate_row,
         )
         self._annotations_validated = True
 
     def get(self, i: int, epoch: int = 0) -> dict[str, np.ndarray]:
         """Build one deterministically augmented example for a source epoch."""
-        row = self._data[i]
+        row_idx = i if self._index is None else int(self._index[i])
+        row = self._data[row_idx]
         cfg = self.config
         if cfg.require_split:
-            questions = _require_sequence(row["questions"], field_name=f"row {i}.questions")
+            questions = _require_sequence(row["questions"], field_name=f"row {row_idx}.questions")
             answer_points = _require_sequence(
-                row["answer_points"], field_name=f"row {i}.answer_points"
+                row["answer_points"], field_name=f"row {row_idx}.answer_points"
             )
-            names = _require_sequence(row["names"], field_name=f"row {i}.names")
+            names = _require_sequence(row["names"], field_name=f"row {row_idx}.names")
             if len({len(questions), len(answer_points), len(names)}) != 1 or not questions:
                 raise ValueError(
-                    f"row {i} questions, answer_points, and names must be equally sized and "
+                    f"row {row_idx} questions, answer_points, and names must be equally sized and "
                     "nonempty"
                 )
         else:
@@ -1293,21 +1359,31 @@ class CoSynPointDataset:
         )
         prefix = fmt.style_prefix(COSYN_POINT_STYLE)
         failed_prefix = fmt.style_prefix(cfg.audit_style) if cfg.audit_style else prefix
-        audits = row["audit_result"] if cfg.audit_style else [None] * len(questions)
+        audits = (
+            row["audit_result"]
+            if (cfg.audit_style or cfg.filter_audit)
+            else [None] * len(questions)
+        )
         branches: list[tuple[str, str]] = []
         for branch_index, (question, points, name, audit) in enumerate(
             zip(questions, answer_points, names, audits)
         ):
+            if cfg.filter_audit and audit in FAILED_AUDIT_RESULTS:
+                continue
             if cfg.require_split:
-                question = _require_text(question, field_name=f"row {i}.question[{branch_index}]")
-                name = _require_text(name, field_name=f"row {i}.name[{branch_index}]")
+                question = _require_text(
+                    question, field_name=f"row {row_idx}.question[{branch_index}]"
+                )
+                name = _require_text(name, field_name=f"row {row_idx}.name[{branch_index}]")
                 xy = _require_xy_mapping(
                     points,
-                    field_name=f"row {i}.answer_points[{branch_index}]",
+                    field_name=f"row {row_idx}.answer_points[{branch_index}]",
                     percent_coordinates=True,
                 )
                 if len(xy) == 0:
-                    raise ValueError(f"row {i}.answer_points[{branch_index}] must be nonempty")
+                    raise ValueError(
+                        f"row {row_idx}.answer_points[{branch_index}] must be nonempty"
+                    )
             else:
                 xy = np.array([points["x"], points["y"]], dtype=np.float64).T.reshape(-1, 2)
             norm = normalize_points(xy, point_scale=100, image_size=None)
@@ -1317,6 +1393,8 @@ class CoSynPointDataset:
                 question = _explicit_grounding_prompt(question)
             tag = failed_prefix if audit in FAILED_AUDIT_RESULTS else prefix
             branches.append((f"{tag} {question}" if tag else question, answer))
+        if not branches:
+            raise ValueError(f"CoSyn Point row {row_idx} has no trainable annotation")
         if cfg.annotation_sampling == "one" and len(branches) > 1:
             branches = [branches[select_annotation(cfg.seed, i, epoch, len(branches))]]
         return _build_example(

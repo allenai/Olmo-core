@@ -31,21 +31,27 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 import numpy as np
 
 from olmo_core.config import Config
+from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 
 from .message_sequence import encode_sft_example
-from .sequence_builder import example_rng
 from .sft_common import (
+    EpochSeededExamples,
+    SftMessageFormat,
     decode_pil_image,
     get_example_with_skip,
     load_hf_dataset,
+    prepend_style_tag,
+    sft_example_rng,
     strip_image_placeholders,
-    truncate_example,
+    truncate_for_format,
+    validate_crop_config,
+    validate_sft_message_format,
 )
 
 __all__ = ["MMFineReasonDatasetConfig", "MMFineReasonDataset", "extract_answer_text"]
@@ -113,29 +119,47 @@ class MMFineReasonDatasetConfig(Config):
     """If set, keep only rows whose ``source`` is in this list (the corpus mixes MMR1,
     GameQA, BMMR, LLaVA-CoT, several FineVision subsets, ...). ``None`` keeps everything."""
 
+    exclude_sources: Optional[List[str]] = None
+    """If set, drop rows whose ``source`` is in this list (e.g. to prevent overlap with
+    standalone FineVision or SFT datasets)."""
+
     max_pass_rate: Optional[float] = None
     """If set, keep only rows with ``pass_rate <=`` this (smaller = harder)."""
 
     require_consistent: Optional[bool] = None
     """If set, keep only rows whose ``is_consistent`` flag matches."""
 
+    style: Optional[str] = None
+    """Optional style tag prefix (``"<style>: "``) prepended to the prompt."""
+
     max_crops: int = 8
+    p_high_res: float = 0.0
+    high_res_max_crops: int = 24
     max_sequence_length: int = 4096
     loss_token_weighting: str = "root_subsegments"
+    message_weight: Optional[float] = None
+    token_ids: Molmo2TokenIds = field(default_factory=Molmo2TokenIds)
+    message_format: SftMessageFormat = "qwen3"
     seed: int = 0
+
+    def validate(self) -> None:
+        validate_sft_message_format(self.message_format)
+        validate_crop_config(self.max_crops, self.p_high_res, self.high_res_max_crops)
 
     def build(self, tokenizer) -> "MMFineReasonDataset":
         """Construct the dataset.
 
         :param tokenizer: A Molmo2 chat tokenizer.
         """
+        self.validate()
         return MMFineReasonDataset(self, tokenizer)
 
 
-class MMFineReasonDataset:
+class MMFineReasonDataset(EpochSeededExamples):
     """Map-style dataset yielding packed MMFineReason SFT examples."""
 
     def __init__(self, config: MMFineReasonDatasetConfig, tokenizer):
+        config.validate()
         self.config = config
         self.tokenizer = tokenizer
 
@@ -150,12 +174,18 @@ class MMFineReasonDataset:
         self._warned = 0
 
     def _build_index(self) -> Optional[np.ndarray]:
-        """Row positions kept after the ``sources`` / ``pass_rate`` / consistency filters.
+        """Row positions kept after the ``sources`` / ``exclude_sources`` / ``pass_rate`` /
+        consistency filters.
 
         Returns ``None`` when no filter is active (so ``__getitem__`` indexes directly).
         """
         cfg = self.config
-        if cfg.sources is None and cfg.max_pass_rate is None and cfg.require_consistent is None:
+        if (
+            cfg.sources is None
+            and cfg.exclude_sources is None
+            and cfg.max_pass_rate is None
+            and cfg.require_consistent is None
+        ):
             return None
 
         cols = self._data.column_names
@@ -164,6 +194,12 @@ class MMFineReasonDataset:
             wanted = set(cfg.sources)
             keep &= np.array(
                 [s in wanted for s in self._data["source"]],
+                dtype=bool,
+            )
+        if cfg.exclude_sources is not None and "source" in cols:
+            excluded = set(cfg.exclude_sources)
+            keep &= np.array(
+                [s not in excluded for s in self._data["source"]],
                 dtype=bool,
             )
         if cfg.max_pass_rate is not None and "pass_rate" in cols:
@@ -188,7 +224,7 @@ class MMFineReasonDataset:
         pos = int(i if self._index is None else self._index[i])
         return self._data[pos]
 
-    def _build(self, i: int) -> Dict[str, np.ndarray]:
+    def _build(self, i: int, epoch: Optional[int] = None) -> Dict[str, np.ndarray]:
         cfg = self.config
         row = self._row(i)
 
@@ -196,19 +232,26 @@ class MMFineReasonDataset:
         answer = extract_answer_text(row[cfg.answer_column])
         if not question or not answer:
             raise ValueError("empty question or answer after parsing")
+        question = prepend_style_tag(cfg.style, question)
 
         image = row.get(cfg.image_column)
         pil_images = [decode_pil_image(image)] if image is not None else []
+        resolved_epoch = self.resolve_epoch(epoch)
 
         seq = encode_sft_example(
             self.tokenizer,
             pil_images,
             [[(question, answer)]],
             max_crops=cfg.max_crops,
+            p_high_res=cfg.p_high_res,
+            high_res_max_crops=cfg.high_res_max_crops,
             loss_token_weighting=cfg.loss_token_weighting,
-            shuffle_rng=example_rng(cfg.seed, i),
+            message_weight=cfg.message_weight,
+            token_ids=cfg.token_ids,
+            message_format=cfg.message_format,
+            shuffle_rng=sft_example_rng(cfg.seed, i, resolved_epoch, cfg.message_format),
         )
-        return truncate_example(seq, cfg.max_sequence_length)
+        return truncate_for_format(seq, cfg.max_sequence_length, cfg.token_ids, cfg.message_format)
 
     def __getitem__(self, index: int) -> Dict[str, np.ndarray]:
         """Build the example at ``index``, skipping ahead over unusable rows.

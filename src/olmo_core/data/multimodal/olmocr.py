@@ -26,7 +26,7 @@ import logging
 import os
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -43,6 +43,7 @@ from .sft_common import (
     get_example_with_skip,
     load_hf_dataset,
     truncate_for_format,
+    validate_crop_config,
 )
 
 __all__ = [
@@ -54,6 +55,8 @@ __all__ = [
     "canonical_subset",
     "canonical_split",
     "render_pdf_page",
+    "render_pdf_pages",
+    "sample_target_image_dim",
 ]
 
 log = logging.getLogger(__name__)
@@ -121,44 +124,59 @@ def pdf_path_for(root: str, pdf_relpath: str) -> str:
 _PDFIUM_LOCK = threading.Lock()
 
 
-def render_pdf_page(pdf_path: str, target_longest_image_dim: int):
-    """Render a single-page PDF to an RGB PIL image whose longest side is
-    ``target_longest_image_dim`` pixels.
+def sample_target_image_dim(
+    target_dim: int,
+    target_dim_range: Optional[Tuple[int, int]],
+    is_train: bool,
+    rng: np.random.RandomState,
+) -> int:
+    """Draw a render longest-side dimension for training, or return ``target_dim``."""
+    if target_dim_range is None or not is_train:
+        return target_dim
+    lo, hi = target_dim_range
+    return int(rng.randint(lo, hi + 1))
 
-    Follows olmOCR's convention (``render_pdf_to_base64png``): the DPI is chosen per page as
-    ``target * 72 / longest_mediabox_dim_in_points``, i.e. a render ``scale`` of
-    ``target / longest_dim`` -- page sizes vary, so no fixed DPI. olmOCR rasterises with poppler,
-    so fonts / antialiasing can differ slightly from pypdfium2's output.
 
-    The shipped files are single-page extracts (the row's ``page_number`` is provenance in the
-    original document), so only page 0 exists. pypdfium2 is not thread-safe; the render is
-    serialised behind a lock because :class:`~.mixture_data_loader.MixtureDataLoader` prefetches
-    examples on a thread pool.
+def render_pdf_pages(
+    pdf_source: Union[str, bytes],
+    pages: Sequence[int],
+    target_longest_image_dim: int,
+    *,
+    expect_single_page: bool = False,
+) -> List[Any]:
+    """Render selected 0-based ``pages`` from a PDF path or raw bytes to RGB PIL images.
 
-    :raises ImportError: If ``pypdfium2`` is not installed (``pip install pypdfium2``).
-    :raises RuntimeError: If the PDF has more than one page.
+    Each page is scaled so its longest side equals ``target_longest_image_dim`` pixels.
+    Serialized behind ``_PDFIUM_LOCK`` because ``pypdfium2`` is not thread-safe.
     """
     try:
         import pypdfium2
     except ImportError as e:
         raise ImportError(
-            "olmOCR-mix stores source PDFs, so rendering a page needs pypdfium2 "
-            "(`pip install pypdfium2`)."
+            "Rendering PDF pages requires pypdfium2 (`pip install pypdfium2`)."
         ) from e
 
     with _PDFIUM_LOCK:
-        pdf = pypdfium2.PdfDocument(pdf_path)
+        pdf = pypdfium2.PdfDocument(pdf_source)
         try:
-            if len(pdf) != 1:
+            if expect_single_page and len(pdf) != 1:
                 raise RuntimeError(
-                    f"{pdf_path}: expected a pre-split single-page PDF, got {len(pdf)}"
+                    f"{pdf_source}: expected a pre-split single-page PDF, got {len(pdf)}"
                 )
-            page = pdf[0]
-            longest_dim = max(page.get_size())  # (width, height) in PDF points
-            scale = target_longest_image_dim / longest_dim
-            return page.render(scale=scale).to_pil().convert("RGB")
+            images = []
+            for p in pages:
+                page = pdf[p]
+                longest_dim = max(page.get_size())
+                scale = target_longest_image_dim / longest_dim
+                images.append(page.render(scale=scale).to_pil().convert("RGB"))
+            return images
         finally:
             pdf.close()
+
+
+def render_pdf_page(pdf_path: str, target_longest_image_dim: int):
+    """Render a single-page PDF to an RGB PIL image with longest side ``target_longest_image_dim``."""
+    return render_pdf_pages(pdf_path, (0,), target_longest_image_dim, expect_single_page=True)[0]
 
 
 @dataclass
@@ -188,6 +206,10 @@ class OlmOcrMixDatasetConfig(Config):
     listed. ``None`` keeps every language."""
 
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability of cropping a training page with :attr:`high_res_max_crops` instead of
+    :attr:`max_crops`."""
+    high_res_max_crops: int = 24
     max_sequence_length: Optional[int] = None
     """Tail-truncate the built sequence to this many tokens (the image block always fits; an
     example left without loss tokens is rejected, and the loader skips it). Set it to the
@@ -217,6 +239,7 @@ class OlmOcrMixDatasetConfig(Config):
                 )
         if self.target_longest_image_dim <= 0:
             raise OLMoConfigurationError("target_longest_image_dim must be positive")
+        validate_crop_config(self.max_crops, self.p_high_res, self.high_res_max_crops)
         if self.languages is not None and len(self.languages) == 0:
             raise OLMoConfigurationError(
                 "languages=() would filter out every row; use None to keep all languages"
@@ -279,10 +302,12 @@ class OlmOcrMixDataset(EpochSeededExamples):
         """Render target for one example: sampled on train when a range is set, fixed otherwise
         (mm_olmo ``target_dim_for``)."""
         cfg = self.config
-        if cfg.target_longest_image_dim_range is None or self.split != "train":
-            return cfg.target_longest_image_dim
-        lo, hi = cfg.target_longest_image_dim_range
-        return int(rng.randint(lo, hi + 1))  # numpy's randint excludes `high`
+        return sample_target_image_dim(
+            cfg.target_longest_image_dim,
+            cfg.target_longest_image_dim_range,
+            self.split == "train",
+            rng,
+        )
 
     def pdf_path(self, row: Dict[str, Any]) -> str:
         return pdf_path_for(self.config.dataset_path, row["pdf_relpath"])
@@ -326,6 +351,8 @@ class OlmOcrMixDataset(EpochSeededExamples):
             image,
             [(prompt, text)],
             max_crops=cfg.max_crops,
+            p_high_res=cfg.p_high_res,
+            high_res_max_crops=cfg.high_res_max_crops,
             loss_token_weighting=cfg.loss_token_weighting,
             message_weight=cfg.message_weight,
             token_ids=cfg.token_ids,

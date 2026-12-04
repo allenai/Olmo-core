@@ -372,3 +372,23 @@ def test_stage1_ocr_group_is_opt_in_and_sqrt_split():
     np.testing.assert_allclose(
         mod._size_fractions([100, 400, 1600], "linear"), np.array([100, 400, 1600]) / 2100
     )
+
+
+def test_high_res_share_draws_the_larger_crop_budget(tmp_path, stub_renderer):
+    from ._helpers import assert_high_res_sampling
+
+    root = _write_root(tmp_path)
+    tok = _FakeTok()
+    assert_high_res_sampling(
+        lambda **kw: _cfg(
+            root,
+            max_crops=2,
+            high_res_max_crops=6,
+            target_longest_image_dim_range=(1400, 1400),
+            **kw,
+        ).build(tok),
+        use_get=False,
+    )
+    for bad in (dict(p_high_res=1.5), dict(high_res_max_crops=0)):
+        with pytest.raises(OLMoConfigurationError, match="high_res"):
+            _cfg(root, **bad).validate()

@@ -231,8 +231,15 @@ def test_strip_text_tags():
 def test_config_validation(tmp_path):
     with pytest.raises(OLMoConfigurationError):
         OcrCaptionTarsDatasetConfig().validate()  # no dataset_path
-    with pytest.raises(OLMoConfigurationError):
-        OcrCaptionTarsDatasetConfig(dataset_path="/x", style="").validate()
+    for bad in (
+        dict(style=""),
+        dict(max_crops=0),
+        dict(p_high_res=1.5),
+        dict(p_high_res=-0.1),
+        dict(high_res_max_crops=0),
+    ):
+        with pytest.raises(OLMoConfigurationError):
+            OcrCaptionTarsDatasetConfig(dataset_path="/x", **bad).validate()
     OcrCaptionTarsDatasetConfig(dataset_path="/x").validate()
 
 
@@ -318,6 +325,35 @@ def test_message_weight_and_truncation(tmp_path):
     cut = _cfg(root, tmp_path, max_sequence_length=n_image + 150).build(tok)[4]
     assert len(cut["input_ids"]) == n_image + 150
     assert (cut["token_type_ids"] == 1).sum() == n_image
+
+
+def test_high_res_share_draws_the_larger_crop_budget(tmp_path):
+    from PIL import Image
+
+    from ._helpers import assert_high_res_sampling
+
+    root = tmp_path / "big_tars"
+    root.mkdir()
+    buf = io.BytesIO()
+    Image.new("RGB", (1200, 900), color=(30, 200, 30)).save(buf, format="PNG")
+    img_bytes = buf.getvalue()
+    meta_bytes = json.dumps({"caption": "<text>HELLO WORLD</text>"}).encode()
+    with tarfile.open(str(root / "big-00000.tar"), "w") as tf:
+        for name, data in (("s0.png", img_bytes), ("s0.json", meta_bytes)):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    tok = _FakeTok()
+
+    assert_high_res_sampling(
+        lambda **kw: _cfg(
+            str(root),
+            tmp_path,
+            max_crops=2,
+            high_res_max_crops=kw.pop("high_res_max_crops", 6),
+            **kw,
+        ).build(tok)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -592,3 +628,21 @@ def test_v2_recipe_validates_and_splits_its_groups():
     share = dict(zip(ocr_names, r["ocr_rate"] * ocr))
     assert share["nvidia_synth_en"] == pytest.approx(share["olmocr_documents"])
     assert share["nvidia_synth_en"] == pytest.approx(0.0382, abs=1e-4)
+
+
+def test_exclude_keys_path_filters_samples_and_requires_existing_file(tmp_path):
+    root = _write_tars(tmp_path)
+    excl = tmp_path / "exclude.json"
+    excl.write_text(json.dumps(["a_000", "b_000", "nonexistent_key"]))
+    ds = _cfg(root, tmp_path, exclude_keys_path=str(excl)).build(_FakeTok())
+    assert ds.n_excluded == 2
+    assert [ds.key(i) for i in range(len(ds))] == ["a_001", "a_002", "b_001"]
+    assert ds[0]["loss_masks"].sum() > 0
+
+    with pytest.raises(OLMoConfigurationError, match="exclude_keys_path"):
+        _cfg(root, tmp_path, exclude_keys_path=str(tmp_path / "missing.json")).build(_FakeTok())
+
+    bad_excl = tmp_path / "bad_exclude.json"
+    bad_excl.write_text(json.dumps({"not": "a list"}))
+    with pytest.raises(OLMoConfigurationError, match="JSON list"):
+        _cfg(root, tmp_path, exclude_keys_path=str(bad_excl)).build(_FakeTok())

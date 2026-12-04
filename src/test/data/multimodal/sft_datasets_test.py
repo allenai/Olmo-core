@@ -217,6 +217,24 @@ def test_get_example_with_skip_raises_when_all_bad():
         get_example_with_skip(ds, 0, 4)
 
 
+def test_get_example_with_skip_propagates_configuration_error():
+    from olmo_core.exceptions import OLMoConfigurationError
+
+    class _FatalDataset:
+        def __init__(self):
+            self.calls = []
+
+        def _build(self, i: int):
+            self.calls.append(i)
+            raise OLMoConfigurationError(f"row {i} alignment mismatch")
+
+    ds = _FatalDataset()
+    with pytest.raises(OLMoConfigurationError, match="alignment mismatch"):
+        get_example_with_skip(ds, 1, 4)
+    assert ds.calls == [1]
+    assert getattr(ds, "_row_skip_count", 0) == 0
+
+
 # ---------------------------------------------------------------------------
 # End-to-end: synthetic parquet -> packed example
 # ---------------------------------------------------------------------------
@@ -612,3 +630,46 @@ def test_finevision_image_correspondence_filter_is_opt_in(tmp_path):
         len(FineVisionDatasetConfig(dataset_path=str(d), min_image_correspondence=4).build(tok))
         == 0
     )
+
+
+def test_mmfinereason_exclude_sources_and_document_format(tmp_path):
+    from olmo_core.data.multimodal import MMFineReasonDatasetConfig
+
+    from ._helpers import contains_subseq
+
+    d = tmp_path / "mmfr_doc"
+    d.mkdir()
+    cols = ["question", "original_answer", "image", "source", "pass_rate", "is_consistent"]
+    rows = [
+        {
+            "question": "<image>Solve x+1=2.",
+            "original_answer": "<think>x=1</think><answer>1</answer>",
+            "image": {"bytes": _png_bytes(0), "path": None},
+            "source": "MMR1",
+            "pass_rate": 0.25,
+            "is_consistent": True,
+        },
+        {
+            "question": "<image>Drop me.",
+            "original_answer": "42",
+            "image": {"bytes": _png_bytes(1), "path": None},
+            "source": "FineVision-ai2d_merged",
+            "pass_rate": 0.25,
+            "is_consistent": True,
+        },
+    ]
+    _write_parquet(str(d / "train-00000.parquet"), rows, cols)
+    tok = _FakeTokenizer()
+    ds = MMFineReasonDatasetConfig(
+        dataset_path=str(d),
+        exclude_sources=["FineVision-ai2d_merged"],
+        style="visual_reasoning",
+        max_crops=1,
+        loss_token_weighting="none",
+        message_format="document",
+    ).build(tok)
+    assert len(ds) == 1
+    ex = ds.get(0, epoch=2)
+    assert ex["input_ids"][0] == tok.eos_token_id
+    assert contains_subseq(ex["input_ids"], tok.encode("visual_reasoning:"))
+    assert float(ex["loss_masks"].sum()) == 2.0  # "1" + EOS
