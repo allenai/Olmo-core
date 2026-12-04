@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import Placement
@@ -31,12 +32,52 @@ from olmo_core.nn.attention.ring import (
 from olmo_core.nn.buffer_cache import BufferCache
 from olmo_core.nn.convolution import CausalConv1d
 from olmo_core.nn.feed_forward import ActivationFunction
-from olmo_core.utils import log_once
+from olmo_core.utils import log_once, mark_dynamic
 
 if TYPE_CHECKING:
     from olmo_core.nn.transformer.init import InitMethod
 
 log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class KimiBranchPlan:
+    """Two-pass execution plan for prefix-shared sibling branches in :class:`KimiDeltaAttention`.
+
+    Pass 1 runs all root segments (unbranched documents, padding runs, shared prefixes of
+    prefixed branched examples, and sibling branches without a materialized shared prefix) with
+    ``output_final_state=True``. Pass 2 runs sibling branches that inherit a shared prefix using
+    their parent prefix's final recurrent state as ``initial_state`` and their parent prefix's
+    last ``conv_tail_len`` pre-conv tokens prepended for exact differentiable ``causal_conv1d``
+    parity. When ``branch_gather_idx`` is empty (all sibling branches are prefixless), execution
+    reduces to a single varlen pass over ``root_cu_seqlens``.
+    """
+
+    root_gather_idx: torch.Tensor
+    root_cu_seqlens: torch.Tensor
+    branch_gather_idx: torch.Tensor
+    branch_cu_seqlens: torch.Tensor
+    branch_parent_root_idx: torch.Tensor
+    branch_conv_gather_idx: torch.Tensor
+    branch_conv_cu_seqlens: torch.Tensor
+    branch_conv_keep_idx: torch.Tensor
+    inv_perm: torch.Tensor
+    conv_tail_len: int
+    needs_conv_zero_pad: bool = False
+
+    def mark_dynamic_shapes(self) -> None:
+        """Mark batch-varying index/cu_seqlens axes dynamic to avoid ``torch.compile`` churn."""
+        for tensor in (
+            self.root_gather_idx,
+            self.root_cu_seqlens,
+            self.branch_gather_idx,
+            self.branch_cu_seqlens,
+            self.branch_parent_root_idx,
+            self.branch_conv_gather_idx,
+            self.branch_conv_cu_seqlens,
+            self.branch_conv_keep_idx,
+        ):
+            mark_dynamic(tensor, 0, strict=False)
 
 
 class KimiDeltaAttention(SequenceMixer):
@@ -176,21 +217,169 @@ class KimiDeltaAttention(SequenceMixer):
         self._cp_head_slice = slice(None)
         self._cp_gate_slice = slice(None)
 
+    @staticmethod
+    def _varlen_conv_padded(
+        conv: CausalConv1d,
+        x: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        target_len: int,
+    ) -> torch.Tensor:
+        """Run varlen ``conv`` padded to ``target_len`` with an isolated zero trailing segment.
+
+        FLA's ``causal_conv1d`` autotuner keys on sequence block count; padding to a multiple of
+        the base length reuses the cached kernel with zero-contribution trailing padding.
+        """
+        orig_len = x.size(1)
+        if target_len > orig_len:
+            x = F.pad(x, (0, 0, 0, target_len - orig_len))
+            end = torch.full((1,), target_len, dtype=cu_seqlens.dtype, device=cu_seqlens.device)
+            cu_seqlens = torch.cat([cu_seqlens, end])
+        out = conv(x=x, cu_seqlens=cu_seqlens)
+        return out[:, :orig_len, :] if target_len > orig_len else out
+
+    def _branch_conv(
+        self, conv: CausalConv1d, x: torch.Tensor, plan: KimiBranchPlan
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run ``conv`` on roots, and on branches with differentiable prefix-tail prepending."""
+        seq_len = x.size(1)
+        x_root = self._varlen_conv_padded(
+            conv,
+            x.index_select(1, plan.root_gather_idx),
+            plan.root_cu_seqlens,
+            target_len=seq_len,
+        )
+        x_src = F.pad(x, (0, 0, 0, 1)) if plan.needs_conv_zero_pad else x
+        x_branch_in = x_src.index_select(1, plan.branch_conv_gather_idx)
+        conv_len = x_branch_in.size(1)
+        branch_target = seq_len * max(1, (conv_len + seq_len - 1) // seq_len)
+        x_branch_ext = self._varlen_conv_padded(
+            conv,
+            x_branch_in,
+            plan.branch_conv_cu_seqlens,
+            target_len=branch_target,
+        )
+        x_branch = x_branch_ext.index_select(1, plan.branch_conv_keep_idx)
+        return x_root, x_branch
+
+    @torch.compiler.disable(
+        reason="Branched KDA uses batch-varying T_root/T_branch shapes; disabling Dynamo avoids "
+        "per-step recompiles while dispatching directly to fused kernels."
+    )
+    def _run_branched_kda(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        raw_decay: torch.Tensor,
+        beta: torch.Tensor,
+        plan: KimiBranchPlan,
+    ) -> torch.Tensor:
+        seq_len = q.size(1)
+        if plan.branch_gather_idx.numel() == 0:
+            # All sibling branches have empty shared prefixes: every branch is already an isolated
+            # root segment in ``root_cu_seqlens``, so a single varlen pass suffices.
+            q_r = self.q_conv1d(
+                x=q.index_select(1, plan.root_gather_idx), cu_seqlens=plan.root_cu_seqlens
+            )
+            k_r = self.k_conv1d(
+                x=k.index_select(1, plan.root_gather_idx), cu_seqlens=plan.root_cu_seqlens
+            )
+            v_r = self.v_conv1d(
+                x=v.index_select(1, plan.root_gather_idx), cu_seqlens=plan.root_cu_seqlens
+            )
+            o_r, _ = dispatch_chunk_kda(
+                q=q_r.view(1, seq_len, -1, self.head_k_dim),
+                k=k_r.view(1, seq_len, -1, self.head_k_dim),
+                v=v_r.view(1, seq_len, -1, self.head_v_dim),
+                g=raw_decay.index_select(1, plan.root_gather_idx).view(
+                    1, seq_len, -1, self.head_k_dim
+                ),
+                beta=beta.index_select(1, plan.root_gather_idx),
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                output_final_state=False,
+                use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=True,
+                cu_seqlens=plan.root_cu_seqlens,
+                use_experimental_kernels=False,
+            )
+            return o_r.index_select(1, plan.inv_perm)
+
+        q_r, q_b = self._branch_conv(self.q_conv1d, q, plan)
+        k_r, k_b = self._branch_conv(self.k_conv1d, k, plan)
+        v_r, v_b = self._branch_conv(self.v_conv1d, v, plan)
+
+        T_r, T_b = q_r.size(1), q_b.size(1)
+        # Run l2_norm once on the concatenated full length (T_r + T_b == seq_len) to reuse the
+        # unbranched autotune key.
+        from fla.modules.l2norm import l2_norm
+
+        q_r, q_b = l2_norm(
+            torch.cat([q_r, q_b], dim=1).view(1, seq_len, -1, self.head_k_dim)
+        ).split([T_r, T_b], dim=1)
+        k_r, k_b = l2_norm(
+            torch.cat([k_r, k_b], dim=1).view(1, seq_len, -1, self.head_k_dim)
+        ).split([T_r, T_b], dim=1)
+
+        o_r, root_states = dispatch_chunk_kda(
+            q=q_r,
+            k=k_r,
+            v=v_r.view(1, T_r, -1, self.head_v_dim),
+            g=raw_decay.index_select(1, plan.root_gather_idx).view(1, T_r, -1, self.head_k_dim),
+            beta=beta.index_select(1, plan.root_gather_idx),
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=False,
+            use_gate_in_kernel=True,
+            cu_seqlens=plan.root_cu_seqlens,
+            use_experimental_kernels=False,
+        )
+        assert root_states is not None
+        o_b, _ = dispatch_chunk_kda(
+            q=q_b,
+            k=k_b,
+            v=v_b.view(1, T_b, -1, self.head_v_dim),
+            g=raw_decay.index_select(1, plan.branch_gather_idx).view(1, T_b, -1, self.head_k_dim),
+            beta=beta.index_select(1, plan.branch_gather_idx),
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            initial_state=root_states.index_select(0, plan.branch_parent_root_idx),
+            output_final_state=False,
+            use_qk_l2norm_in_kernel=False,
+            use_gate_in_kernel=True,
+            cu_seqlens=plan.branch_cu_seqlens,
+            use_experimental_kernels=False,
+        )
+        return torch.cat([o_r, o_b], dim=1).index_select(1, plan.inv_perm)
+
     def forward(
         self,
         x: torch.Tensor,
         cu_doc_lens: torch.Tensor | None = None,
+        kda_branch_plan: KimiBranchPlan | None = None,
         **kwargs,
     ) -> torch.Tensor:
         del kwargs
         batch_size, seq_len, _ = x.shape
         output_shape = (batch_size, seq_len, self.d_model)
+        if kda_branch_plan is not None:
+            if self.cp_enabled:
+                raise NotImplementedError(
+                    "Prefix-shared sibling branching is not supported with context parallelism"
+                )
+            if kda_branch_plan.conv_tail_len != self.conv_size - 1:
+                raise ValueError(
+                    f"KimiBranchPlan conv_tail_len ({kda_branch_plan.conv_tail_len}) does not "
+                    f"match KDA conv_size - 1 ({self.conv_size - 1})"
+                )
+
         if self.cp_enabled and cu_doc_lens is not None and batch_size > 1:
             raise RuntimeError(
                 "Batch size must equal 1 when using context parallelism with "
                 f"intra-document masking (got {batch_size} instances)"
             )
-        if cu_doc_lens is not None and batch_size > 1:
+        if (cu_doc_lens is not None or kda_branch_plan is not None) and batch_size > 1:
             # FLA's variable-length KDA and causal-convolution kernels represent packed
             # sequences as a single flattened batch, with document boundaries supplied by
             # ``cu_seqlens``. Olmo-core's mask builder likewise flattens boundaries across the
@@ -205,56 +394,59 @@ class KimiDeltaAttention(SequenceMixer):
         if self.allow_neg_eigval:
             beta = beta * 2.0
 
-        A_log, dt_bias = self.A_log, self.dt_bias
-        if self.cp_enabled and self.uly is not None:
-            assert self._cp_group is not None
-            # Ulysses CP: switch from sequence-parallel to head-parallel so that the
-            # convolutions and the recurrent scan see the full sequence for a slice of heads.
-            # q, k, and raw_decay share ``key_dim`` channels, so they ride one collective.
-            # [B, T_local, C] -> [B, T_total, C/CP]
-            q, k, raw_decay = all_to_all_cp2hp([q, k, raw_decay], self._cp_group)
-            v = all_to_all_single_cp2hp(v, self._cp_group)
-            # [B, T_local, H] -> [B, T_total, H/CP]
-            beta = all_to_all_single_cp2hp(beta, self._cp_group)
-            # The gate is applied inside the kernel, after the exchange, so its per-head and
-            # per-channel parameters must be restricted to this rank's heads.
-            A_log = A_log[self._cp_head_slice]
-            dt_bias = dt_bias[self._cp_gate_slice]
+        if kda_branch_plan is not None:
+            o = self._run_branched_kda(q, k, v, raw_decay, beta, kda_branch_plan)
+        else:
+            A_log, dt_bias = self.A_log, self.dt_bias
+            if self.cp_enabled and self.uly is not None:
+                assert self._cp_group is not None
+                # Ulysses CP: switch from sequence-parallel to head-parallel so that the
+                # convolutions and the recurrent scan see the full sequence for a slice of heads.
+                # q, k, and raw_decay share ``key_dim`` channels, so they ride one collective.
+                # [B, T_local, C] -> [B, T_total, C/CP]
+                q, k, raw_decay = all_to_all_cp2hp([q, k, raw_decay], self._cp_group)
+                v = all_to_all_single_cp2hp(v, self._cp_group)
+                # [B, T_local, H] -> [B, T_total, H/CP]
+                beta = all_to_all_single_cp2hp(beta, self._cp_group)
+                # The gate is applied inside the kernel, after the exchange, so its per-head and
+                # per-channel parameters must be restricted to this rank's heads.
+                A_log = A_log[self._cp_head_slice]
+                dt_bias = dt_bias[self._cp_gate_slice]
 
-        q = self.q_conv1d(x=q, cu_seqlens=cu_doc_lens)
-        k = self.k_conv1d(x=k, cu_seqlens=cu_doc_lens)
-        v = self.v_conv1d(x=v, cu_seqlens=cu_doc_lens)
+            q = self.q_conv1d(x=q, cu_seqlens=cu_doc_lens)
+            k = self.k_conv1d(x=k, cu_seqlens=cu_doc_lens)
+            v = self.v_conv1d(x=v, cu_seqlens=cu_doc_lens)
 
-        # Under CP this is the full sequence length and the head count below is local.
-        T = q.size(1)
-        q = q.view(batch_size, T, -1, self.head_k_dim)
-        k = k.view(batch_size, T, -1, self.head_k_dim)
-        v = v.view(batch_size, T, -1, self.head_v_dim)
-        raw_decay = raw_decay.view(batch_size, T, -1, self.head_k_dim)
+            # Under CP this is the full sequence length and the head count below is local.
+            T = q.size(1)
+            q = q.view(batch_size, T, -1, self.head_k_dim)
+            k = k.view(batch_size, T, -1, self.head_k_dim)
+            v = v.view(batch_size, T, -1, self.head_v_dim)
+            raw_decay = raw_decay.view(batch_size, T, -1, self.head_k_dim)
 
-        # No kernel-fun version log here. The package logs `kernel_fun.versions()` itself,
-        # once per process, from inside its `torch.compiler.disable`d entry points — free,
-        # where this frame is compiled and a call here cost two graph breaks. It also
-        # raised `TypeError: unhashable type: 'dict'`: `log_once` is `lru_cache`d and
-        # `versions()` returns a dict.
-        o, _ = dispatch_chunk_kda(
-            q=q,
-            k=k,
-            v=v,
-            g=raw_decay,
-            beta=beta,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            use_qk_l2norm_in_kernel=True,
-            use_gate_in_kernel=True,
-            cu_seqlens=cu_doc_lens,
-            use_experimental_kernels=self.use_experimental_kernels,
-        )
+            # No kernel-fun version log here. The package logs `kernel_fun.versions()` itself,
+            # once per process, from inside its `torch.compiler.disable`d entry points — free,
+            # where this frame is compiled and a call here cost two graph breaks. It also
+            # raised `TypeError: unhashable type: 'dict'`: `log_once` is `lru_cache`d and
+            # `versions()` returns a dict.
+            o, _ = dispatch_chunk_kda(
+                q=q,
+                k=k,
+                v=v,
+                g=raw_decay,
+                beta=beta,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=True,
+                cu_seqlens=cu_doc_lens,
+                use_experimental_kernels=self.use_experimental_kernels,
+            )
 
-        if self.cp_enabled and self.uly is not None:
-            assert self._cp_group is not None
-            # [B, T_total, H/CP, D] -> [B, T_local, H, D]
-            o = all_to_all_single_hp2cp(o, self._cp_group)
+            if self.cp_enabled and self.uly is not None:
+                assert self._cp_group is not None
+                # [B, T_total, H/CP, D] -> [B, T_local, H, D]
+                o = all_to_all_single_hp2cp(o, self._cp_group)
 
         output_gate = self.g_proj_2(self.g_proj_1(x)).view(
             batch_size, seq_len, self.n_v_heads, self.head_v_dim

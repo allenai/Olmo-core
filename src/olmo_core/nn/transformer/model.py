@@ -494,6 +494,8 @@ class Transformer(nn.Module):
         # documents aren't EOS-delimited (packed multimodal examples, chunked text); by default
         # they come from the EOS tokens.
         emo_segment_ids: Optional[torch.Tensor] = kwargs.pop("emo_segment_ids", None)
+        emo_branch_prefix_end: Optional[torch.Tensor] = kwargs.pop("emo_branch_prefix_end", None)
+        kda_branch_plan = kwargs.pop("kda_branch_plan", None)
         router_token_mask: Optional[torch.Tensor] = kwargs.pop("router_token_mask", None)
         or_mask: Optional[torch.Tensor] = kwargs.pop("or_mask", None)
         and_mask: Optional[torch.Tensor] = kwargs.pop("and_mask", None)
@@ -509,6 +511,7 @@ class Transformer(nn.Module):
                 ("`and_mask`", and_mask),
                 ("`flex_attn_block_mask`", flex_attn_block_mask),
                 ("`image_span_ids`", image_span_ids),
+                ("`kda_branch_plan`", kda_branch_plan),
                 ("Explicit `position_ids`", position_ids),
                 ("External `pos_sin`/`pos_cos`", pos_sin if pos_sin is not None else pos_cos),
             ):
@@ -715,6 +718,25 @@ class Transformer(nn.Module):
                 segment_ids = moe_ops.segment_ids_from_eos(input_ids, emo_eos_token_ids.pop())
             for block_idx in emo_blocks:
                 per_block_kwargs[block_idx]["segment_ids"] = segment_ids
+            if emo_branch_prefix_end is not None:
+                if emo_branch_prefix_end.shape != input_ids.shape[:2]:
+                    raise OLMoConfigurationError(
+                        f"emo_branch_prefix_end shape {tuple(emo_branch_prefix_end.shape)} must "
+                        f"match input_ids shape {tuple(input_ids.shape[:2])}"
+                    )
+                branch_prefix_end_dev = move_to_device(emo_branch_prefix_end, self.device)
+                for block_idx in emo_blocks:
+                    per_block_kwargs[block_idx]["emo_branch_prefix_end"] = branch_prefix_end_dev
+
+        if kda_branch_plan is not None:
+            from ..attention.kda import KimiDeltaAttention
+
+            kda_branch_plan.mark_dynamic_shapes()
+            for block_idx, block in self.blocks.items():
+                attn = getattr(block, "attention", None)
+                attn = getattr(attn, "_checkpoint_wrapped_module", getattr(attn, "_orig_mod", attn))
+                if isinstance(attn, KimiDeltaAttention):
+                    per_block_kwargs[int(block_idx)]["kda_branch_plan"] = kda_branch_plan
 
         # Optional attention masks and explicit position/RoPE tensors forwarded to every block.
         if flex_attn_block_mask is not None:

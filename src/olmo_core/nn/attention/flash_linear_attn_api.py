@@ -103,7 +103,7 @@ def dispatch_chunk_kda(
     use_experimental_kernels: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     assert has_fla()
-    if use_experimental_kernels:
+    if use_experimental_kernels and cu_seqlens is None:
         require_kernel_fun()
         from kernel_fun.kda import chunk_kda as experimental_chunk_kda
 
@@ -120,7 +120,7 @@ def dispatch_chunk_kda(
             output_final_state=output_final_state,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
             use_gate_in_kernel=use_gate_in_kernel,
-            cu_seqlens=cu_seqlens,
+            cu_seqlens=None,
         )
 
     from fla.ops.kda import chunk_kda
@@ -153,7 +153,7 @@ def dispatch_causal_conv1d(
 ) -> torch.Tensor:
     assert has_fla()
 
-    if use_experimental_kernels:
+    if use_experimental_kernels and cu_seqlens is None:
         if not has_kernel_fun():
             raise RuntimeError(
                 "use_experimental_kernels=True requires the kernel-fun package; "

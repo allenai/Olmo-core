@@ -217,3 +217,80 @@ def test_kimi_delta_attention_experimental_kernels_match_fla():
     torch.testing.assert_close(y_exp, y_fla, atol=5e-3, rtol=5e-3)
     torch.testing.assert_close(dx_exp, dx_fla, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(dA_exp, dA_fla, atol=1e-2, rtol=1e-2)
+
+
+@requires_fla
+@requires_gpu
+def test_experimental_dispatch_routes_cu_seqlens_directly_to_fla(monkeypatch):
+    """Packed-document cu_seqlens routes directly to FLA rather than kernel-fun."""
+    from olmo_core.nn.attention import flash_linear_attn_api as api
+
+    def _forbidden():
+        raise AssertionError("kernel_fun must not be invoked when cu_seqlens is provided")
+
+    monkeypatch.setattr(api, "require_kernel_fun", _forbidden)
+    monkeypatch.setattr(api, "has_kernel_fun", lambda: False)
+
+    device, dtype = "cuda", torch.bfloat16
+    T, H, K, V = 64, 2, 32, 32
+    cu = torch.tensor([0, 32, 64], device=device, dtype=torch.int32)
+    x = torch.randn(1, T, H * K, device=device, dtype=dtype)
+    w = torch.randn(H * K, 4, device=device, dtype=dtype)
+    y = api.dispatch_causal_conv1d(
+        x=x, weight=w, bias=None, activation="silu", cu_seqlens=cu, use_experimental_kernels=True
+    )[0]
+    assert y.shape == x.shape
+
+    q = torch.randn(1, T, H, K, device=device, dtype=dtype)
+    k = torch.randn(1, T, H, K, device=device, dtype=dtype)
+    v = torch.randn(1, T, H, V, device=device, dtype=dtype)
+    g = torch.randn(1, T, H, K, device=device, dtype=dtype)
+    beta = torch.rand(1, T, H, device=device, dtype=torch.float32)
+    A_log = torch.zeros(H, device=device, dtype=torch.float32)
+    dt_bias = torch.zeros(H * K, device=device, dtype=torch.float32)
+    o, _ = api.dispatch_chunk_kda(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        cu_seqlens=cu,
+        use_experimental_kernels=True,
+    )
+    assert o.shape == v.shape
+
+
+@requires_fla
+@requires_gpu
+def test_varlen_conv_padded_matches_unpadded_fwd_and_bwd():
+    """Padding varlen causal_conv1d to a fixed bucket length with an isolated zero segment
+    matches the unpadded forward output and input/weight/bias gradients."""
+    from olmo_core.nn.attention.kda import KimiDeltaAttention
+    from olmo_core.nn.convolution import CausalConv1d
+
+    device, dtype = "cuda", torch.bfloat16
+    torch.manual_seed(0)
+    conv = CausalConv1d(hidden_size=64, kernel_size=4, bias=True, dtype=dtype, init_device=device)
+    x = torch.randn(1, 37, 64, device=device, dtype=dtype)
+    cu = torch.tensor([0, 11, 25, 37], device=device, dtype=torch.int32)
+    grad_out = torch.randn_like(x)
+
+    x_ref = x.clone().requires_grad_(True)
+    conv.zero_grad(set_to_none=True)
+    y_ref = conv(x=x_ref, cu_seqlens=cu)
+    (y_ref * grad_out).sum().backward()
+    dx_ref = x_ref.grad.detach().clone()  # type: ignore[union-attr]
+    dw_ref = conv.weight.grad.detach().clone()  # type: ignore[union-attr]
+    db_ref = conv.bias.grad.detach().clone()  # type: ignore[union-attr]
+
+    x_pad = x.clone().requires_grad_(True)
+    conv.zero_grad(set_to_none=True)
+    y_pad = KimiDeltaAttention._varlen_conv_padded(conv, x_pad, cu, target_len=64)
+    (y_pad * grad_out).sum().backward()
+
+    torch.testing.assert_close(y_pad, y_ref, atol=0, rtol=0)
+    torch.testing.assert_close(x_pad.grad, dx_ref, atol=0, rtol=0)
+    torch.testing.assert_close(conv.weight.grad, dw_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(conv.bias.grad, db_ref, atol=1e-2, rtol=1e-2)
