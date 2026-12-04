@@ -18,14 +18,17 @@ from .academic.registry import (
     format_academic_example,
 )
 from .message_sequence import encode_sft_example
-from .pixmo_points import (
-    AnnotationSampling,
-    _validate_annotation_sampling,
-    select_annotation,
-)
 from .pixmo_points_v2 import STAGE1_PROMPT_FAMILY
 from .sequence_builder import example_rng
-from .sft_common import EpochSeededExamples, SftMessageFormat, truncate_for_format
+from .sft_common import (
+    AnnotationSampling,
+    EpochSeededExamples,
+    SftMessageFormat,
+    select_annotation,
+    truncate_for_format,
+    validate_annotation_sampling,
+    validate_max_turns_per_doc,
+)
 from .sft_formatter import SftFormatter
 
 __all__ = [
@@ -124,11 +127,13 @@ class Stage1AcademicDatasetConfig(Config):
     """``"qwen3"`` (the released Molmo2 chat layout) or ``"document"`` (plain pretraining
     documents, for a language model trained without a chat template)."""
     annotation_sampling: AnnotationSampling = "all"
-    """``"all"`` trains every question of an image (up to ``max_questions``) as a sibling branch
-    of one example; ``"one"`` keeps a single question per example, chosen per
-    ``(seed, index, epoch)`` (for language models that isolate packed examples only by document
-    boundaries, e.g. Kimi Delta Attention); ``"documents"`` keeps every question, each as its own
-    document sharing the image's crops (the vision encoder runs once for all of them)."""
+    """``"all"`` trains every question of an image (up to ``max_questions``) as sibling branches
+    of one example; ``"one"`` keeps a single question per ``(seed, index, epoch)``; ``"documents"``
+    emits each question as its own document sharing the image's crops; ``"sequence"`` packs
+    questions sequentially after one image prefix."""
+    max_turns_per_doc: Optional[int] = None
+    """With ``annotation_sampling="sequence"``, cap how many annotations appear in each document
+    before resetting ``document_ids`` and repeating the image prefix (sharing the image crops)."""
     seed: int = 0
 
     def build(self, tokenizer) -> "Stage1AcademicDataset":
@@ -155,7 +160,8 @@ class Stage1AcademicDataset(EpochSeededExamples):
             )
         if config.max_questions is not None and config.max_questions < 1:
             raise OLMoConfigurationError(f"max_questions={config.max_questions} must be >= 1")
-        _validate_annotation_sampling(config.annotation_sampling)
+        validate_annotation_sampling(config.annotation_sampling, config.loss_token_weighting)
+        validate_max_turns_per_doc(config.max_turns_per_doc, config.annotation_sampling)
         self.config = config
         self.tokenizer = tokenizer
         self._max_questions = (
@@ -206,6 +212,8 @@ class Stage1AcademicDataset(EpochSeededExamples):
             message_format=cfg.message_format,
             shuffle_rng=rng,
             branches_as_documents=cfg.annotation_sampling == "documents",
+            branches_as_sequence=cfg.annotation_sampling == "sequence",
+            max_branches_per_doc=cfg.max_turns_per_doc,
             document_token_budget=cfg.max_sequence_length,
         )
         return truncate_for_format(seq, cfg.max_sequence_length, cfg.token_ids, cfg.message_format)

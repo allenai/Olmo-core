@@ -49,18 +49,20 @@ from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 
 from .paths import MOLMO_DATA_DIR
-from .pixmo_points import (
-    AnnotationSampling,
-    _build_example,
-    _validate_annotation_sampling,
-)
+from .pixmo_points import _build_example
 from .pixmo_points_v2 import (
     STAGE1_PROMPT_FAMILY,
     _build_selected_example,
     _released_layout,
     _rows_with_any,
 )
-from .sft_common import EpochSeededExamples, SftMessageFormat
+from .sft_common import (
+    AnnotationSampling,
+    EpochSeededExamples,
+    SftMessageFormat,
+    validate_annotation_sampling,
+    validate_max_turns_per_doc,
+)
 from .sft_formatter import SftFormatter
 
 __all__ = [
@@ -144,8 +146,10 @@ class GuiSynDatasetConfig(Config):
     """``"qwen3"`` (the released Molmo2 chat layout) or ``"document"`` (plain pretraining
     documents), as for the PixMo v2 sources."""
     annotation_sampling: AnnotationSampling = "all"
-    """``"all"``, ``"one"`` or ``"documents"``, as for the PixMo v2 sources: one branch per
-    sampled element."""
+    """``"all"``, ``"one"``, ``"documents"``, or ``"sequence"``: one branch per sampled element."""
+    max_turns_per_doc: Optional[int] = None
+    """With ``annotation_sampling="sequence"``, cap how many annotations appear in each document
+    before resetting ``document_ids`` and repeating the image prefix (sharing the image crops)."""
     max_sequence_length: Optional[int] = None
     """Tail-truncate the built sequence to this many tokens (outside the default ``qwen3`` /
     ``"all"`` path)."""
@@ -163,7 +167,8 @@ class GuiSynDatasetConfig(Config):
             raise OLMoConfigurationError("max_elements must be at least 1")
         if not 0.0 <= self.p_intent <= 1.0:
             raise OLMoConfigurationError("p_intent must be in [0, 1]")
-        _validate_annotation_sampling(self.annotation_sampling)
+        validate_annotation_sampling(self.annotation_sampling, self.loss_token_weighting)
+        validate_max_turns_per_doc(self.max_turns_per_doc, self.annotation_sampling)
 
     def build(self, tokenizer) -> "GuiSynDataset":
         self.validate()

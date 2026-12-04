@@ -26,6 +26,7 @@ sequential branch in either layout.
 from __future__ import annotations
 
 import glob as _glob
+import json
 import logging
 import os
 import re
@@ -48,6 +49,7 @@ from typing import (
 
 import numpy as np
 
+from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_tokens import IM_PATCH_ID, Molmo2TokenIds
 
 from .message_weight import ATTEND_ALL_SUBSEGMENT_ID
@@ -55,15 +57,23 @@ from .sequence_builder import example_rng
 
 SftMessageFormat = Literal["qwen3", "document"]
 SFT_MESSAGE_FORMATS: Tuple[SftMessageFormat, ...] = ("qwen3", "document")
+AnnotationSampling = Literal["all", "one", "documents", "sequence"]
+_ANNOTATION_SAMPLINGS: Tuple[AnnotationSampling, ...] = ("all", "one", "documents", "sequence")
+_ANNOTATION_STREAM = 0x0A11
 
 __all__ = [
     "heldout_ids",
     "IMAGE_PLACEHOLDER",
     "MAX_ROW_SKIP",
     "EpochSeededExamples",
+    "AnnotationSampling",
     "SFT_MESSAGE_FORMATS",
     "SftMessageFormat",
     "load_hf_dataset",
+    "load_keep_rows",
+    "pread_exact",
+    "prepend_style_tag",
+    "select_annotation",
     "strip_image_placeholders",
     "count_image_placeholders",
     "decode_pil_image",
@@ -72,6 +82,9 @@ __all__ = [
     "get_example_with_skip",
     "track_row_skips",
     "sft_example_rng",
+    "validate_annotation_sampling",
+    "validate_crop_config",
+    "validate_max_turns_per_doc",
     "validate_sft_message_format",
 ]
 
@@ -494,3 +507,121 @@ def get_example_with_skip(
     raise RuntimeError(
         f"{type(dataset).__name__}: {MAX_ROW_SKIP} consecutive rows from {index} were unusable"
     ) from last
+
+
+def validate_crop_config(
+    max_crops: int,
+    p_high_res: float = 0.0,
+    high_res_max_crops: Optional[int] = None,
+) -> None:
+    """Validate crop budget and optional high-res crop sampling parameters."""
+    if isinstance(max_crops, bool) or max_crops < 1:
+        raise OLMoConfigurationError(f"max_crops must be at least 1, got {max_crops!r}")
+    if not 0.0 <= p_high_res <= 1.0:
+        raise OLMoConfigurationError(f"p_high_res must be in [0, 1], got {p_high_res!r}")
+    if high_res_max_crops is not None and (
+        isinstance(high_res_max_crops, bool) or high_res_max_crops < 1
+    ):
+        raise OLMoConfigurationError(
+            f"high_res_max_crops must be at least 1, got {high_res_max_crops!r}"
+        )
+
+
+def validate_annotation_sampling(
+    value: str,
+    loss_token_weighting: Optional[str] = None,
+) -> None:
+    """Validate an ``annotation_sampling`` mode name and its ``loss_token_weighting``."""
+    if value not in _ANNOTATION_SAMPLINGS:
+        raise ValueError(
+            f"annotation_sampling must be one of {_ANNOTATION_SAMPLINGS}, got {value!r}"
+        )
+    if (
+        loss_token_weighting is not None
+        and value in ("documents", "sequence")
+        and loss_token_weighting != "none"
+    ):
+        raise ValueError(
+            f"annotation_sampling={value!r} requires loss_token_weighting='none', "
+            f"got {loss_token_weighting!r}"
+        )
+
+
+def validate_max_turns_per_doc(value: Optional[int], annotation_sampling: str) -> None:
+    """Validate ``max_turns_per_doc`` against ``annotation_sampling``."""
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise OLMoConfigurationError(f"max_turns_per_doc must be a positive integer, got {value!r}")
+    if annotation_sampling not in ("sequence", "documents"):
+        raise OLMoConfigurationError(
+            "max_turns_per_doc requires annotation_sampling='sequence' (or 'documents' with 1), "
+            f"got annotation_sampling={annotation_sampling!r}"
+        )
+    if annotation_sampling == "documents" and value != 1:
+        raise OLMoConfigurationError(
+            "max_turns_per_doc > 1 requires annotation_sampling='sequence', not 'documents'"
+        )
+
+
+def select_annotation(seed: int, index: int, epoch: int, count: int) -> int:
+    """Deterministically pick one of ``count`` annotations for ``annotation_sampling="one"``."""
+    from .rng import make_random_state
+
+    if count <= 0:
+        raise ValueError("count must be positive")
+    if count == 1:
+        return 0
+    return int(make_random_state(seed, index, epoch, _ANNOTATION_STREAM).randint(count))
+
+
+def prepend_style_tag(style: Optional[str], text: str) -> str:
+    """Prepend ``"<style>: "`` when ``style`` is set."""
+    if not style:
+        return text
+    return f"{style}: {text}" if text else f"{style}:"
+
+
+def load_keep_rows(path: str, expected_rows: int, source_desc: str = "dataset") -> np.ndarray:
+    """Load and validate a ``{"prepared_rows": N, "rows": [...]}`` row-filter JSON file."""
+    if not os.path.exists(path):
+        raise OLMoConfigurationError(f"keep_rows_path not found: {path!r}")
+    with open(path) as f:
+        keep = json.load(f)
+    if not isinstance(keep, dict) or "prepared_rows" not in keep or "rows" not in keep:
+        raise OLMoConfigurationError(
+            f"{path!r} must be a JSON object with 'prepared_rows' and 'rows'"
+        )
+    if keep["prepared_rows"] != expected_rows:
+        raise OLMoConfigurationError(
+            f"{path!r} was built for {keep['prepared_rows']} rows, "
+            f"{source_desc!r} has {expected_rows}"
+        )
+    raw_rows = keep["rows"]
+    if not isinstance(raw_rows, list) or not all(
+        isinstance(i, int) and not isinstance(i, bool) for i in raw_rows
+    ):
+        raise OLMoConfigurationError(f"{path!r} 'rows' must be a list of integers")
+    rows = np.asarray(raw_rows, dtype=np.int64)
+    if len(rows) == 0 or int(rows.min()) < 0 or int(rows.max()) >= expected_rows:
+        raise OLMoConfigurationError(f"{path!r} lists no valid rows")
+    return rows
+
+
+def pread_exact(path: str, offset: int, size: int) -> bytes:
+    """Read exactly ``size`` bytes at ``offset`` from ``path`` via ``os.pread``."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        chunks: List[bytes] = []
+        remaining = size
+        pos = offset
+        while remaining > 0:
+            chunk = os.pread(fd, remaining, pos)
+            if not chunk:
+                raise RuntimeError(f"{path}: read {size - remaining} of {size} bytes at {offset}")
+            chunks.append(chunk)
+            pos += len(chunk)
+            remaining -= len(chunk)
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    finally:
+        os.close(fd)

@@ -84,7 +84,7 @@ def _open_image(path: Any) -> Image.Image:
         return path
     if isinstance(path, np.ndarray):
         return Image.fromarray(path.astype("uint8"))
-    return Image.open(path).convert("RGB")
+    return Image.open(path)
 
 
 def _load_json(path: str) -> Any:

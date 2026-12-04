@@ -56,20 +56,16 @@ from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 
 from .paths import PIXMO_DATASETS, PIXMO_POINTS_V2
-from .pixmo_points import (
-    FAILED_AUDIT_RESULTS,
-    AnnotationSampling,
-    _build_example,
-    _load_split,
-    _open_image,
-    _validate_annotation_sampling,
-    select_annotation,
-)
+from .pixmo_points import FAILED_AUDIT_RESULTS, _build_example, _load_split, _open_image
 from .sft_common import (
+    AnnotationSampling,
     EpochSeededExamples,
     SftMessageFormat,
     heldout_ids,
+    select_annotation,
     truncate_for_format,
+    validate_annotation_sampling,
+    validate_max_turns_per_doc,
 )
 from .sft_formatter import SftFormatter
 
@@ -237,11 +233,13 @@ class PixMoPointsV2DatasetConfig(Config):
     """``"qwen3"`` (the released Molmo2 chat layout) or ``"document"`` (plain pretraining
     documents, for a language model trained without a chat template)."""
     annotation_sampling: AnnotationSampling = "all"
-    """``"all"`` trains every branch of an image (its kept annotations and sampled negatives) as
-    sibling branches of one example; ``"one"`` keeps a single branch per example, chosen per
-    ``(seed, index, epoch)`` (for language models that isolate packed examples only by document
-    boundaries, e.g. Kimi Delta Attention); ``"documents"`` keeps every branch, each as its own
-    document sharing the image's crops (the vision encoder runs once for all of them)."""
+    """``"all"`` trains every branch of an image as sibling branches of one example; ``"one"``
+    keeps a single branch per ``(seed, index, epoch)``; ``"documents"`` emits each branch as its
+    own document sharing the image's crops; ``"sequence"`` packs branches sequentially after one
+    image prefix."""
+    max_turns_per_doc: Optional[int] = None
+    """With ``annotation_sampling="sequence"``, cap how many annotations appear in each document
+    before resetting ``document_ids`` and repeating the image prefix (sharing the image crops)."""
     max_sequence_length: Optional[int] = None
     """Tail-truncate the built sequence to this many tokens. Applies outside the default
     ``qwen3`` / ``"all"`` path, which keeps the released stage-1 example exactly."""
@@ -262,7 +260,8 @@ class PixMoPointsV2DatasetConfig(Config):
             raise OLMoConfigurationError("need 0 <= min_points <= max_points")
         if self.n_easy_samples < 0 or self.n_hard_negatives < 0:
             raise OLMoConfigurationError("n_easy_samples / n_hard_negatives must be >= 0")
-        _validate_annotation_sampling(self.annotation_sampling)
+        validate_annotation_sampling(self.annotation_sampling, self.loss_token_weighting)
+        validate_max_turns_per_doc(self.max_turns_per_doc, self.annotation_sampling)
 
     def build(self, tokenizer) -> "PixMoPointsV2Dataset":
         self.validate()
@@ -322,6 +321,8 @@ def _build_selected_example(
         rng=rng,
         max_sequence_length=cfg.max_sequence_length,
         branches_as_documents=cfg.annotation_sampling == "documents",
+        branches_as_sequence=cfg.annotation_sampling == "sequence",
+        max_branches_per_doc=cfg.max_turns_per_doc,
     )
     return truncate_for_format(seq, cfg.max_sequence_length, cfg.token_ids, cfg.message_format)
 
@@ -549,11 +550,13 @@ class PixMoCountV2DatasetConfig(Config):
     """``"qwen3"`` (the released Molmo2 chat layout) or ``"document"`` (plain pretraining
     documents, for a language model trained without a chat template)."""
     annotation_sampling: AnnotationSampling = "all"
-    """``"all"`` trains every branch of an image (its kept annotations and sampled negatives) as
-    sibling branches of one example; ``"one"`` keeps a single branch per example, chosen per
-    ``(seed, index, epoch)`` (for language models that isolate packed examples only by document
-    boundaries, e.g. Kimi Delta Attention); ``"documents"`` keeps every branch, each as its own
-    document sharing the image's crops (the vision encoder runs once for all of them)."""
+    """``"all"`` trains every branch of an image as sibling branches of one example; ``"one"``
+    keeps a single branch per ``(seed, index, epoch)``; ``"documents"`` emits each branch as its
+    own document sharing the image's crops; ``"sequence"`` packs branches sequentially after one
+    image prefix."""
+    max_turns_per_doc: Optional[int] = None
+    """With ``annotation_sampling="sequence"``, cap how many annotations appear in each document
+    before resetting ``document_ids`` and repeating the image prefix (sharing the image crops)."""
     max_sequence_length: Optional[int] = None
     """Tail-truncate the built sequence to this many tokens. Applies outside the default
     ``qwen3`` / ``"all"`` path, which keeps the released stage-1 example exactly."""
@@ -564,7 +567,8 @@ class PixMoCountV2DatasetConfig(Config):
             raise OLMoConfigurationError("style must name at least one style")
         if self.audit_style is not None and not self.audit_style:
             raise OLMoConfigurationError("audit_style must be None or name at least one style")
-        _validate_annotation_sampling(self.annotation_sampling)
+        validate_annotation_sampling(self.annotation_sampling, self.loss_token_weighting)
+        validate_max_turns_per_doc(self.max_turns_per_doc, self.annotation_sampling)
 
     def build(self, tokenizer) -> "PixMoCountV2Dataset":
         self.validate()
