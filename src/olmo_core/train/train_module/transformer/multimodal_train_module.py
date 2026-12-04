@@ -723,6 +723,13 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
         trim_microbatch_image_padding: bool = False,
         **kwargs,
     ):
+        if connector_activation_checkpointing:
+            # checkpoint_wrapper must wrap before OLMoDDP materializes the weights here, which
+            # then skips the wrapped projector's reset and renames its parameters.
+            raise OLMoConfigurationError(
+                "connector_activation_checkpointing is not supported by "
+                "MultimodalOLMoDDPTrainModule; leave it off"
+            )
         from olmo_core.nn.vision import MultimodalOLMoDDPModel
 
         if not isinstance(model, MultimodalOLMoDDPModel):
@@ -768,9 +775,6 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
         if vision_activation_checkpointing:
             model.vision.apply_activation_checkpointing()
             log.info("Applied activation checkpointing to the vision encoder")
-        if connector_activation_checkpointing:
-            model.connector.apply_activation_checkpointing()
-            log.info("Applied activation checkpointing to the vision connector")
         self.response_logits_only = response_logits_only
         self.loss_group_weights = _validate_loss_group_weights(loss_group_weights)
         self.diagnostics_interval = diagnostics_interval
@@ -1619,13 +1623,14 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
             # checkpoint key) and finish them in :meth:`_optimizer_state_dict_after_load`.
             self._load_expansions = self._prepare_aliased_qk_expansions(out)
 
-        for key, tensor in self._frozen_checkpoint_param_state_dict_for_load(
-            checkpoint_keys
-        ).items():
+        frozen = self._frozen_checkpoint_param_state_dict_for_load(checkpoint_keys)
+        for key, tensor in frozen.items():
             if key in out:
                 raise RuntimeError(f"Frozen parameter key '{key}' collides with optimizer state")
             out[key] = tensor
             self._load_in_place_keys.add(key)
+        if self.expand_shared_qk_norm_on_load:
+            self._prepare_frozen_qk_expansions(out, checkpoint_keys)
 
         # Persistent buffers of the LM saved by a native text run lack the ``lm.`` prefix.
         prefix = self._MODEL_BUFFER_KEY_PREFIX
@@ -1659,6 +1664,36 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
         expansions = prepare_qk_expansion(aliased, self._load_metadata, gain_shapes)
         state.update(aliased)
         return expansions
+
+    def _prepare_frozen_qk_expansions(
+        self, state: Dict[str, Any], checkpoint_keys: Collection[str]
+    ) -> None:
+        """
+        Expand shared Q/K gains into frozen per-head parameters. Those are not in the optimizer,
+        so neither the shared load path nor :meth:`_prepare_aliased_qk_expansions` sees them.
+        """
+        gain_shapes: Dict[str, Tuple[int, ...]] = {}
+        for key, (name, param) in self._frozen_checkpoint_model_param_state_dict_for_load(
+            checkpoint_keys
+        ).items():
+            if name.endswith((".q_norm.weight", ".k_norm.weight")) and param.ndim == 2:
+                gain_shapes[key.removesuffix(".main")] = tuple(param.shape)
+        if not gain_shapes:
+            return
+        from olmo_core.distributed.checkpoint.utils import prepare_qk_expansion
+
+        if self._load_metadata is None:
+            raise RuntimeError(
+                "Q/K norm expansion needs the checkpoint metadata; load through "
+                "load_state_dict_direct"
+            )
+        frozen = {
+            key: state[key]
+            for key in state
+            if key in self._load_in_place_keys and key.removesuffix(".main") in gain_shapes
+        }
+        self._load_expansions.update(prepare_qk_expansion(frozen, self._load_metadata, gain_shapes))
+        state.update(frozen)
 
     def _load_key_map_inverse(self) -> Dict[str, str]:
         return {current: checkpoint for checkpoint, current in self._load_key_map.items()}

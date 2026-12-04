@@ -417,7 +417,6 @@ def _run_multimodal_ep_step_impl(
             else ["lm.lm_head.w_out.weight"]
         ),
         vision_activation_checkpointing=not freeze_vision,
-        connector_activation_checkpointing=not freeze_vision,
         response_logits_only=True,
         diagnostics_interval=1,
         train_embedding_rows=[120, 121],

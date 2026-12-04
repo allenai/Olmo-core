@@ -118,7 +118,7 @@ MULTIMODAL_OVERRIDES: dict[str, str] = {
     "train_module.freeze_params": "phase policy: what trains",
     "train_module.train_embedding_rows": "image token rows are the only trainable embeddings",
     "train_module.vision_activation_checkpointing": "vision tower memory",
-    "train_module.connector_activation_checkpointing": "off: wrapper breaks reset_parameters under the OLMoDDP init order",
+    "train_module.connector_activation_checkpointing": "off: the OLMoDDP multimodal train module does not support it",
     "train_module.response_logits_only": "logits only on supervised positions",
     "train_module.diagnostics_interval": "per-step multimodal diagnostics",
     "train_module.loss_group_weights": "joint text/vision loss split",

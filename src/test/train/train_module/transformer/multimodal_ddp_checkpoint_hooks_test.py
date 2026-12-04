@@ -8,6 +8,7 @@ stubbed; only the key bookkeeping is under test.
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dist_cp
@@ -18,6 +19,7 @@ from torch.distributed.checkpoint.metadata import (
 )
 from torch.distributed.device_mesh import init_device_mesh
 
+from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.optim.multimodal_optimizer import MultimodalOLMoDDPOptimizer
 from olmo_core.testing import run_distributed_test
 from olmo_core.train.train_module.transformer.multimodal_train_module import (
@@ -273,3 +275,36 @@ def test_shared_qk_gains_are_expanded_under_native_text_keys():
     torch.testing.assert_close(expanded, torch.tensor([1.0, 2.0, 1.0, 2.0]))
     assert tuple(param.shape) == (2, 2)
     assert module._load_expansions == {}
+
+
+@pytest.mark.parametrize("key", ["module.blocks.0.attention.q_norm.weight.main", "frozen_model"])
+def test_shared_qk_gains_are_expanded_into_frozen_parameters(key):
+    name = "module.lm.blocks.0.attention.q_norm.weight"
+    module, named, _, _ = _module({name: False})
+    module.expand_shared_qk_norm_on_load = True
+    if key == "frozen_model":
+        key = "frozen_model.lm.blocks.0.attention.q_norm.weight"
+    param = named[name]  # (2, 2): two heads of two
+    module._load_metadata = Metadata(
+        state_dict_metadata={
+            key: TensorStorageMetadata(
+                properties=TensorProperties(dtype=torch.float32), size=torch.Size([2]), chunks=[]
+            )
+        }
+    )
+
+    to_load = module._optimizer_state_dict_for_load({}, {key})
+
+    assert to_load[key].shape == (2,)  # a temporary shared vector, not the parameter
+    to_load[key].copy_(torch.tensor([1.0, 2.0]))  # what the loader would read
+
+    assert module._optimizer_state_dict_after_load(to_load) == {}
+
+    torch.testing.assert_close(param.data, torch.tensor([[1.0, 2.0], [1.0, 2.0]]))
+
+
+def test_connector_activation_checkpointing_is_rejected():
+    with pytest.raises(OLMoConfigurationError, match="connector_activation_checkpointing"):
+        MultimodalOLMoDDPTrainModule(
+            SimpleNamespace(), connector_activation_checkpointing=True  # type: ignore[arg-type]
+        )
