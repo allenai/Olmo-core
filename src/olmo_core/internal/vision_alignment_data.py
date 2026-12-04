@@ -1331,6 +1331,209 @@ def build_stage1_shard_source(
     return cfg
 
 
+STAGE1_EXTRA_SOURCES: tuple[str, ...] = (
+    "lvis_points",
+    "pixmo_multi_points_v2",
+    "localized_narratives",
+    "docci",
+    "doclingmatix",
+    "pubtables_full_docs",
+    "cosyn_derender",
+    "datikz_v4",
+    "chartnet_multichart",
+    "chartnet_core",
+    "omniscience_captions",
+    "arxivcap_clean",
+    "inaturalist",
+    "gldv2",
+    "olmocr_synthmix",
+    "nemotron_wiki_en",
+    "nemotron_sparsetables",
+)
+"""Optional extended stage-1 visual sources."""
+
+
+def build_stage1_extra_sources(
+    sequence_length: int,
+    *,
+    extra_data_root: str | None = None,
+) -> dict[str, Config]:
+    """Configure the extended stage-1 visual sources in :data:`STAGE1_EXTRA_SOURCES` order.
+
+    Every source uses document-mode settings (``message_format="document"``,
+    ``loss_token_weighting="none"``, truncated at ``sequence_length``). Multi-branch sources
+    default to ``annotation_sampling="documents"``.
+
+    :param sequence_length: Maximum serialized example length.
+    :param extra_data_root: Root directory of prepared extended sources; defaults to
+        :data:`~olmo_core.data.multimodal.paths.EXTRA_MULTIMODAL_DATA` (with science caption
+        corpora defaulting to :data:`~olmo_core.data.multimodal.paths.SCIENCE_CAPTIONS`, or
+        ``<extra_data_root>/science_captions/captions`` when an explicit root is supplied).
+    """
+    from olmo_core.data.multimodal.branched_image_text import (
+        BranchedImageTextDatasetConfig,
+    )
+    from olmo_core.data.multimodal.finevision import FineVisionDatasetConfig
+    from olmo_core.data.multimodal.multi_image_datasets import (
+        PixMoMultiPointsDatasetConfig,
+    )
+    from olmo_core.data.multimodal.nemotron_image import NemotronImageDatasetConfig
+    from olmo_core.data.multimodal.ocr_caption_tars import OcrCaptionTarsDatasetConfig
+    from olmo_core.data.multimodal.paths import (
+        EXTRA_MULTIMODAL_DATA,
+        OE_ENCODER_DATA,
+        PIXMO_DATASETS,
+        SCIENCE_CAPTIONS,
+    )
+    from olmo_core.data.multimodal.pixmo_points_v2 import (
+        POINTS_V2_HELDOUT_PATHS,
+        STAGE1_PROMPT_FAMILY,
+        PixMoPointsV2DatasetConfig,
+    )
+
+    common = _stage1_document_common(sequence_length)
+    data_root = Path(EXTRA_MULTIMODAL_DATA if extra_data_root is None else extra_data_root)
+    science_captions_root = (
+        Path(SCIENCE_CAPTIONS)
+        if extra_data_root is None
+        else data_root / "science_captions" / "captions"
+    )
+    pixmo_heldout_dirs = (*POINTS_V2_HELDOUT_PATHS, f"{PIXMO_DATASETS}/cap")
+    pixmo_heldout_jsonls = (f"{PIXMO_DATASETS}/dense-caption-eval/test.jsonl",)
+    knowledge_tar_cache = str(data_root / "knowledge_tars" / "tar_index_cache")
+
+    def _caption(
+        path: Path,
+        style: str,
+        *,
+        caption_column: str = "text",
+        keep_rows_path: str | None = None,
+    ) -> BranchedImageTextDatasetConfig:
+        return BranchedImageTextDatasetConfig(
+            dataset_path=str(path),
+            branches_column=None,
+            caption_column=caption_column,
+            style=style,
+            keep_rows_path=keep_rows_path,
+            **common,
+        )
+
+    def _branched(path: Path, **kwargs: Any) -> BranchedImageTextDatasetConfig:
+        return BranchedImageTextDatasetConfig(
+            dataset_path=str(path),
+            branches_column="branches",
+            annotation_sampling="documents",
+            **kwargs,
+            **common,
+        )
+
+    sources: dict[str, Config] = {
+        "lvis_points": PixMoPointsV2DatasetConfig(
+            dataset_path=str(data_root / "lvis_points"),
+            heldout_paths=(),
+            n_easy_samples=2,
+            p_paired_negatives=0.0,
+            annotation_sampling="documents",
+            **common,
+        ),
+        "pixmo_multi_points_v2": PixMoMultiPointsDatasetConfig(
+            dataset_path=f"{PIXMO_DATASETS}/pixmo-multi-points-v2",
+            filter_audit=True,
+            heldout_paths=pixmo_heldout_dirs,
+            heldout_jsonl_paths=pixmo_heldout_jsonls,
+            max_images=5,
+            prompt_templates=STAGE1_PROMPT_FAMILY["prompt_templates"],
+            system_prompt=STAGE1_PROMPT_FAMILY["system_prompt"],
+            **common,
+        ),
+        "localized_narratives": NemotronImageDatasetConfig(
+            subset="nemotron_openimages_2",
+            caption_overrides=str(
+                data_root / "localized_narratives" / "nemotron_openimages_2_ln.arrow"
+            ),
+            style="localized_narrative",
+            **common,
+        ),
+        "docci": _caption(data_root / "docci_train", "docci_caption"),
+        "doclingmatix": FineVisionDatasetConfig(
+            config_name="DoclingMatix",
+            dataset_path=str(data_root / "doclingmatix_multipage"),
+            style="doc_qa",
+            image_label_prefix="Page ",
+            independent_turns=True,
+            annotation_sampling="documents",
+            max_images=4,
+            **common,
+        ),
+        "pubtables_full_docs": FineVisionDatasetConfig(
+            config_name="PubTablesFullDocs",
+            dataset_path=str(data_root / "pubtables_full_docs"),
+            style=None,
+            image_label_prefix="Page ",
+            independent_turns=True,
+            annotation_sampling="documents",
+            max_images=6,
+            **common,
+        ),
+        "cosyn_derender": _branched(data_root / "cosyn_derender", image_column="image_path"),
+        "datikz_v4": _branched(
+            data_root / "datikz_v4",
+            keep_rows_path=str(data_root / "datikz_v4" / "keep_rows.json"),
+        ),
+        "chartnet_multichart": _branched(data_root / "chartnet" / "multichart"),
+        "chartnet_core": _branched(data_root / "chartnet" / "core_permissive_1m"),
+        "omniscience_captions": _caption(
+            science_captions_root / "omniscience",
+            "science_caption",
+            caption_column="caption",
+            keep_rows_path=str(data_root / "science_captions" / "omniscience_keep_rows.json"),
+        ),
+        "arxivcap_clean": _caption(
+            science_captions_root / "arxivcap",
+            "science_caption",
+            caption_column="caption",
+            keep_rows_path=str(data_root / "science_captions" / "arxivcap_keep_rows.json"),
+        ),
+        "inaturalist": OcrCaptionTarsDatasetConfig(
+            dataset_path=str(Path(OE_ENCODER_DATA) / "inaturalist_tars"),
+            style="species_caption",
+            strip_text_tags=False,
+            exclude_keys_path=str(data_root / "knowledge_tars" / "inaturalist_exclude_keys.json"),
+            index_cache_dir=knowledge_tar_cache,
+            **common,
+        ),
+        "gldv2": OcrCaptionTarsDatasetConfig(
+            dataset_path=str(Path(OE_ENCODER_DATA) / "gldv2_tars"),
+            style="landmark_caption",
+            strip_text_tags=False,
+            exclude_keys_path=str(data_root / "knowledge_tars" / "gldv2_exclude_keys.json"),
+            index_cache_dir=knowledge_tar_cache,
+            **common,
+        ),
+        "olmocr_synthmix": _caption(data_root / "olmocr_synthmix", "olmocr"),
+        "nemotron_wiki_en": _caption(data_root / "nemotron_ocr" / "wiki_en", "wiki_ocr"),
+        "nemotron_sparsetables": _caption(
+            data_root / "nemotron_ocr" / "sparsetables", "sparse_table_html"
+        ),
+    }
+
+    if tuple(sources) != STAGE1_EXTRA_SOURCES:
+        raise RuntimeError(f"Stage-1 extra sources {list(sources)} != {list(STAGE1_EXTRA_SOURCES)}")
+    return sources
+
+
+def with_extra_loss_shares(
+    visual_loss_shares: dict[str, float], extra_loss_shares: dict[str, float]
+) -> dict[str, float]:
+    """Give extended stage-1 sources their shares of the visual loss, scaling others to fit."""
+    return with_added_loss_shares(
+        visual_loss_shares,
+        extra_loss_shares,
+        allowed_sources=STAGE1_EXTRA_SOURCES,
+        label="Extra visual",
+    )
+
+
 def scale_visual_loss_shares(
     visual_loss_shares: dict[str, float], scale: dict[str, float]
 ) -> dict[str, float]:

@@ -673,3 +673,125 @@ def test_mmfinereason_exclude_sources_and_document_format(tmp_path):
     assert ex["input_ids"][0] == tok.eos_token_id
     assert contains_subseq(ex["input_ids"], tok.encode("visual_reasoning:"))
     assert float(ex["loss_masks"].sum()) == 2.0  # "1" + EOS
+
+
+def test_finevision_independent_turns_and_page_labels(tmp_path):
+    from olmo_core.data.multimodal import (
+        ATTEND_ALL_SUBSEGMENT_ID,
+        FineVisionDatasetConfig,
+    )
+
+    from ._helpers import contains_subseq
+
+    d = tmp_path / "fv_doc"
+    d.mkdir()
+    cols = [
+        "images",
+        "texts",
+        "relevance_min",
+        "visual_dependency_min",
+        "formatting_min",
+        "image_correspondence_min",
+    ]
+    rows = [
+        {
+            "images": [
+                {"bytes": _png_bytes(0), "path": None},
+                {"bytes": _png_bytes(1), "path": None},
+            ],
+            "texts": [
+                {"user": "First question?", "assistant": "Answer one."},
+                {"user": "Second question?", "assistant": "Answer two."},
+                {"user": "Third question?", "assistant": "Answer three."},
+            ],
+            "relevance_min": 5,
+            "visual_dependency_min": 2,
+            "formatting_min": 4,
+            "image_correspondence_min": 3,
+        }
+    ]
+    _write_parquet(str(d / "train-00000.parquet"), rows, cols)
+    tok = _FakeTokenizer()
+
+    branched = FineVisionDatasetConfig(
+        dataset_path=str(d),
+        style="doc_qa",
+        image_label_prefix="Page ",
+        independent_turns=True,
+        annotation_sampling="all",
+        max_crops=1,
+        loss_token_weighting="none",
+        message_format="document",
+    ).build(tok)[0]
+    assert "subsegment_ids" in branched
+    assert set(np.unique(branched["subsegment_ids"])) == {ATTEND_ALL_SUBSEGMENT_ID, 0, 1, 2}
+    assert contains_subseq(branched["input_ids"], tok.encode("Page 1:"))
+    assert contains_subseq(branched["input_ids"], tok.encode("Page 2:"))
+
+    docs = FineVisionDatasetConfig(
+        dataset_path=str(d),
+        style="doc_qa",
+        image_label_prefix="Page ",
+        independent_turns=True,
+        annotation_sampling="documents",
+        max_crops=1,
+        loss_token_weighting="none",
+        message_format="document",
+    ).build(tok)[0]
+    assert "document_ids" in docs
+    assert set(np.unique(docs["document_ids"])) == {0, 1, 2}
+
+    one_ds = FineVisionDatasetConfig(
+        dataset_path=str(d),
+        style="doc_qa",
+        independent_turns=True,
+        annotation_sampling="one",
+        max_crops=1,
+        loss_token_weighting="none",
+        message_format="document",
+    ).build(tok)
+    one = one_ds[0]
+    assert "subsegment_ids" not in one
+    assert "document_ids" not in one
+    assert float(one["loss_masks"].sum()) == 3.0  # 2 words + EOS
+
+    # Non-continuous loaders propagate epochs through set_epoch(), rotating annotation_sampling="one".
+    seen_answers = set()
+    for epoch in range(24):
+        one_ds.set_epoch(epoch)
+        item = one_ds[0]
+        assert np.array_equal(item["input_ids"], one_ds.get(0, epoch)["input_ids"])
+        for ans in ("Answer one.", "Answer two.", "Answer three."):
+            if contains_subseq(item["input_ids"], tok.encode(ans)):
+                seen_answers.add(ans)
+    assert seen_answers == {"Answer one.", "Answer two.", "Answer three."}
+    # Explicit get(index, epoch) does not overwrite the shared loader epoch.
+    one_ds.set_epoch(5)
+    before = one_ds[0]["input_ids"]
+    _ = one_ds.get(0, 12)
+    assert np.array_equal(one_ds[0]["input_ids"], before)
+
+    fp_base = (
+        FineVisionDatasetConfig(dataset_path=str(d), strict_annotations=True)
+        .build(tok)
+        .content_fingerprint
+    )
+    fp_styled = (
+        FineVisionDatasetConfig(dataset_path=str(d), strict_annotations=True, style="doc_qa")
+        .build(tok)
+        .content_fingerprint
+    )
+    fp_high_res = (
+        FineVisionDatasetConfig(dataset_path=str(d), strict_annotations=True, p_high_res=0.25)
+        .build(tok)
+        .content_fingerprint
+    )
+    assert len({fp_base, fp_styled, fp_high_res}) == 3
+
+    for mode in ("documents", "sequence"):
+        with pytest.raises(ValueError, match="requires loss_token_weighting='none'"):
+            FineVisionDatasetConfig(
+                dataset_path=str(d),
+                independent_turns=True,
+                annotation_sampling=mode,
+            ).validate()

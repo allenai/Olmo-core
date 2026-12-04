@@ -61,9 +61,22 @@ PDFA_PAGES = os.environ.get("PDFA_PAGES_DIR", os.path.join(TORCH_DATASETS, "pdfa
 # Default SA-1B pointing dataset root (PixMo-Points v2 schema); override with SA1B_POINTS_DIR.
 SA1B_POINTS = os.environ.get("SA1B_POINTS_DIR", os.path.join(TORCH_DATASETS, "sa1b_points"))
 
+# Default root for prepared extra multimodal datasets; override with EXTRA_MULTIMODAL_DATA_DIR.
+EXTRA_MULTIMODAL_DATA = os.environ.get(
+    "EXTRA_MULTIMODAL_DATA_DIR", os.path.join(TORCH_DATASETS, "extra_multimodal")
+)
+
+# Default scientific caption Arrow corpora root; override with SCIENCE_CAPTIONS_DIR.
+SCIENCE_CAPTIONS = os.environ.get(
+    "SCIENCE_CAPTIONS_DIR",
+    os.path.join(EXTRA_MULTIMODAL_DATA, "science_captions", "captions"),
+)
+
 __all__ = [
     "PDFA_PAGES",
     "SA1B_POINTS",
+    "EXTRA_MULTIMODAL_DATA",
+    "SCIENCE_CAPTIONS",
     "MOLMO_DATA_DIR",
     "TORCH_DATASETS",
     "PIXMO_DATASETS",

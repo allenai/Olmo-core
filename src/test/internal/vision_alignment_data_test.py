@@ -169,6 +169,55 @@ def test_stage1_shard_builder_settings_and_validation(tmp_path):
             build_stage1_shard_source(*args, **kw)
 
 
+def test_stage1_extra_sources_and_loss_shares(tmp_path):
+    from olmo_core.internal.vision_alignment_data import (
+        STAGE1_EXTRA_SOURCES,
+        build_stage1_extra_sources,
+        with_extra_loss_shares,
+    )
+
+    root = str(tmp_path / "extra")
+    sources = build_stage1_extra_sources(65536, extra_data_root=root)
+    assert tuple(sources) == STAGE1_EXTRA_SOURCES
+    for name, cfg in sources.items():
+        cfg.validate()
+        assert cfg.message_format == "document", name
+        assert cfg.loss_token_weighting == "none", name
+        assert cfg.max_sequence_length == 65536, name
+    assert sources["docci"].dataset_path == f"{root}/docci_train"
+    assert sources["omniscience_captions"].dataset_path == (
+        f"{root}/science_captions/captions/omniscience"
+    )
+    assert sources["omniscience_captions"].keep_rows_path == (
+        f"{root}/science_captions/omniscience_keep_rows.json"
+    )
+    assert sources["arxivcap_clean"].dataset_path == (f"{root}/science_captions/captions/arxivcap")
+    assert sources["arxivcap_clean"].keep_rows_path == (
+        f"{root}/science_captions/arxivcap_keep_rows.json"
+    )
+    assert sources["cosyn_derender"].annotation_sampling == "documents"
+    assert sources["pixmo_multi_points_v2"].filter_audit is True
+    assert sources["localized_narratives"].style == "localized_narrative"
+
+    from olmo_core.data.multimodal.paths import SCIENCE_CAPTIONS
+
+    default_sources = build_stage1_extra_sources(65536)
+    assert default_sources["omniscience_captions"].dataset_path == (
+        f"{SCIENCE_CAPTIONS}/omniscience"
+    )
+    assert default_sources["arxivcap_clean"].dataset_path == f"{SCIENCE_CAPTIONS}/arxivcap"
+
+    with pytest.raises(ValueError, match="positive"):
+        build_stage1_extra_sources(0)
+
+    shares = with_extra_loss_shares({"a": 0.5, "b": 0.5}, {"docci": 0.2})
+    assert shares == pytest.approx({"a": 0.4, "b": 0.4, "docci": 0.2})
+    with pytest.raises(ValueError, match="Unknown Extra visual"):
+        with_extra_loss_shares({"a": 1.0}, {"not_an_extra": 0.1})
+    with pytest.raises(ValueError, match="less than one"):
+        with_extra_loss_shares({"a": 1.0}, {"docci": 1.0})
+
+
 def test_scale_visual_loss_shares_drops_and_renormalizes():
     from olmo_core.internal.vision_alignment_data import scale_visual_loss_shares
 

@@ -26,6 +26,10 @@ from .alignment import (
     MultimodalMixtureConfig,
     MultimodalSourceConfig,
 )
+from .branched_image_text import (
+    BranchedImageTextDataset,
+    BranchedImageTextDatasetConfig,
+)
 from .collator import MultimodalCollator, MultimodalCollatorConfig
 from .data_loader import MultimodalDataLoader
 from .finevision import (
@@ -45,6 +49,7 @@ from .mmfinereason import (
     MMFineReasonDatasetConfig,
     extract_answer_text,
 )
+from .multi_image_datasets import PixMoMultiPointsDataset, PixMoMultiPointsDatasetConfig
 from .nemotron_image import NemotronImageDataset, NemotronImageDatasetConfig
 from .ocr_caption_tars import (
     OcrCaptionTarsDataset,
@@ -130,6 +135,10 @@ __all__ = [
     "MMFineReasonDataset",
     "MMFineReasonDatasetConfig",
     "extract_answer_text",
+    "BranchedImageTextDataset",
+    "BranchedImageTextDatasetConfig",
+    "PixMoMultiPointsDataset",
+    "PixMoMultiPointsDatasetConfig",
     "PixMoCapDataset",
     "PixMoCapDatasetConfig",
     "PixMoPointsDataset",
