@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, cast
 
 from olmo_core.config import Config, DType, StrEnum, _clean_opts
-from olmo_core.data import TokenizerConfig
+from olmo_core.data import InstanceFilterConfig, NumpyFSLDatasetConfig, TokenizerConfig
+from olmo_core.data.mixes import DataMix
 from olmo_core.data.multimodal.alignment import (
     MultimodalMixtureConfig,
     saved_tokenizer_json_split,
@@ -19,7 +20,7 @@ from olmo_core.data.multimodal.alignment import (
 from olmo_core.data.multimodal.mixture_data_loader import MixtureDataLoaderConfig
 from olmo_core.data.multimodal.pretraining_replay import PretrainingReplayConfig
 from olmo_core.distributed.parallel import DataParallelType
-from olmo_core.distributed.utils import barrier, get_local_rank
+from olmo_core.distributed.utils import barrier, get_local_rank, get_rank
 from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.io import file_exists, is_url, normalize_path, resource_path
 from olmo_core.launch.beaker import (
@@ -32,10 +33,19 @@ from olmo_core.launch.beaker_presets import get_preset
 from olmo_core.nn.attention import AttentionConfig
 from olmo_core.nn.attention.kda import KimiDeltaAttentionConfig
 from olmo_core.nn.ddp.block import OLMoDDPTransformerBlockConfig
+from olmo_core.nn.moe.emo import EmoRouterConfig
 from olmo_core.nn.transformer import OLMoDDPModelConfig
 from olmo_core.nn.transformer.config import normalize_legacy_config_dict
 from olmo_core.nn.vision import Molmo2TokenIds, MultimodalLMConfig
-from olmo_core.optim import CosWithWarmup, OptimGroupOverride, PerGroupScheduler
+from olmo_core.nn.vision.connector import ImagePoolingType, VisionConnectorConfig
+from olmo_core.optim import (
+    ConstantScheduler,
+    CosWithWarmup,
+    LinearWithWarmup,
+    OptimGroupOverride,
+    PerGroupScheduler,
+)
+from olmo_core.optim.moe_optimizer import OLMoDDPOptimizerConfig
 from olmo_core.optim.multimodal_optimizer import MultimodalOLMoDDPOptimizerConfig
 from olmo_core.train import (
     Duration,
@@ -77,13 +87,20 @@ from .vision_alignment_data import (
     DEFAULT_ALIGNMENT_ARTIFACT_ROOT,
     STAGE1_V3_LOSS_TARGETS,
     STAGE1_V3_MEAN_LOSS_WEIGHTS,
+    STAGE1_V8_BRIDGE_LOSS_TARGETS,
     build_stage1_v3_sources,
     build_stage1_v3_validation_sources,
+    build_stage1_v8_bridge_sources,
+    build_stage1_v8_joint_sources,
+    build_stage1_v8_validation_sources,
     build_visual_sources,
     has_calibrated_artifacts,
+    set_annotation_sampling,
 )
 
 log = logging.getLogger(__name__)
+
+_set_annotation_sampling = set_annotation_sampling
 
 _DOLMA2_REVISION = "5292e5d6c0f40b67cc765fe41bec991cf4345b5c"
 
@@ -104,9 +121,7 @@ MULTIMODAL_OVERRIDES: dict[str, str] = {
     "model.image_patch_token_id": "image patch token id from the tokenizer",
     "model.vit_layers": "vision features taken from these ViT layers",
     "model.loss_chunk_size": "the weighted loss scores this many tokens at a time (no full logits)",
-    "model.compile_loss": (
-        "the chunked weighted loss's per-chunk math under torch.compile (mixed mid-training only)"
-    ),
+    "model.compile_loss": "chunked weighted loss under torch.compile",
     "model.sync_vit_crops": "the vision encoder pads its crops to the data-parallel maximum only under FSDP",
     "model.bidirectional_image_attention": (
         "optional bidirectional attention across each image's visual tokens"
@@ -126,7 +141,7 @@ MULTIMODAL_OVERRIDES: dict[str, str] = {
     "train_module._CLASS_": "multimodal OLMoDDP train module",
     "train_module.rank_microbatch_size": "4 x seq (joint 2 x seq): vision tower cost per sequence",
     "train_module.trim_microbatch_image_padding": "multimodal microbatch image padding trim",
-    "train_module.balance_vit_crops": "vision encoder crops shared among ranks (mixed mid-training)",
+    "train_module.balance_vit_crops": "vision encoder crops shared across ranks",
     "train_module.compile_vision": "off: compiling the vision encoder's blocks measured slower (mixed mid-training)",
     "train_module.freeze_params": "phase policy: what trains",
     "train_module.train_embedding_rows": "image token rows are the only trainable embeddings",
@@ -136,7 +151,7 @@ MULTIMODAL_OVERRIDES: dict[str, str] = {
     "train_module.diagnostics_interval": "per-step multimodal diagnostics",
     "train_module.loss_group_weights": "joint text/vision loss split",
     "train_module.source_loss_mass_targets": "per-source loss mass targets",
-    "train_module.scheduler": "per-group cosine schedules (connector / vision / LM)",
+    "train_module.scheduler": "per-group LR schedules (connector / vision / LM)",
     "train_module.optim._CLASS_": "per-group clipping and partial master sync",
     "train_module.optim.lr": "phase learning rate",
     "train_module.optim.group_overrides": "connector / vision / embedding groups and rates",
@@ -261,7 +276,7 @@ class AlignmentPhase(StrEnum):
 
 
 class AlignmentData(StrEnum):
-    """Visual training data of the perception and joint phases."""
+    """Visual training data of the alignment phases."""
 
     alignment = "alignment"
     """The alignment recipe's own sources (:data:`ALIGNMENT_LOSS_TARGETS`)."""
@@ -269,6 +284,12 @@ class AlignmentData(StrEnum):
     """The Molmo2-Stage1 ``v3`` mixture (caption, pointing, OCR, academic QA, clocks) with its
     prompt tags, weighted to match the per-source loss shares of the v3 Stage-1 run
     (:data:`STAGE1_V3_LOSS_TARGETS`)."""
+    stage1_v8 = "stage1_v8"
+    """Two-stage v8 vision alignment (bridge and joint): ``style_tag=True`` prompts with unweighted
+    response loss, branched multi-annotation packing, causal EMO routing, connector pre-norm with
+    projection weight decay, EOS padding input, an isolated embeddings clip group, and
+    document-masked text replay (``OLMo-midtraining-mix-0625-100B`` by default, or
+    ``text_replay_mix="pretraining"``)."""
 
 
 @dataclass
@@ -286,9 +307,9 @@ class VisionAlignmentRecipeConfig(Config):
 
     phase: AlignmentPhase = AlignmentPhase.bridge
     data: AlignmentData = AlignmentData.alignment
-    """Visual training data of perception and joint (see :class:`AlignmentData`). Bridge is
-    always caption-only; validation keeps the alignment sources (``stage1_v3`` adds its
-    ``long_caption:`` / ``transcript:`` prompts)."""
+    """Visual training data (see :class:`AlignmentData`). Bridge is caption-only (``stage1_v8``
+    uses ``style_tag=True`` prompts with unweighted response loss); validation keeps the alignment
+    sources (``stage1_v3`` and ``stage1_v8`` use ``long_caption:`` / ``transcript:`` prompts)."""
     text_config: str | None = None
     """Path to the text team's resolved mid-training ``config.json`` (a saved
     :class:`~olmo_core.internal.experiment.ExperimentConfig`).
@@ -360,6 +381,34 @@ class VisionAlignmentRecipeConfig(Config):
     dispatch capacity or other objectives. Explicit restoration and coefficient overrides
     are mutually exclusive.
     """
+    lm_lr: float | None = None
+    """Optional override for LM peak learning rate."""
+    connector_lr: float | None = None
+    """Optional override for connector peak learning rate."""
+    vision_lr: float | None = None
+    """Optional override for vision encoder peak learning rate."""
+    text_replay_mix: str | None = None
+    """Optional :class:`~olmo_core.data.mixes.DataMix` name for ``stage1_v8`` joint text replay
+    (defaults to ``"OLMo-midtraining-mix-0625-100B"``; set ``"pretraining"`` to replay the
+    pretraining checkpoint's dataset instead)."""
+    text_replay_mix_base_dir: str = "/weka/oe-training-default/ai2-llm"
+    """Base directory for :attr:`text_replay_mix`."""
+    text_loss_share: float | None = None
+    """Target text loss share in ``stage1_v8`` joint alignment (default ``0.35``)."""
+    sa1b_points_dir: str | None = None
+    """Optional SA-1B concept-points dataset directory for ``stage1_v8`` joint."""
+    extra_data_root: str | None = None
+    """Optional root directory for extended stage-1 visual sources in ``stage1_v8`` joint."""
+    shard_sources: dict[str, dict[str, Any]] = field(default_factory=dict)
+    """Image-text shard sources for ``stage1_v8`` joint (name -> ``{dataset, kinds, keep_column, max_crops, style}``)."""
+    nemotron_caption_overrides: dict[str, str] = field(default_factory=dict)
+    """Arrow recaption override paths for Nemotron caption sources in ``stage1_v8`` joint."""
+    high_res_share: dict[str, float] = field(default_factory=dict)
+    """Per-source probability of high-resolution crop sampling in ``stage1_v8`` joint."""
+    high_res_max_crops: int = 24
+    """Maximum crops when high-resolution sampling triggers in ``stage1_v8`` joint."""
+    visual_loss_shares: dict[str, float] = field(default_factory=dict)
+    """Per-source visual loss shares for ``stage1_v8`` (normalized within the visual group)."""
 
 
 @dataclass
@@ -459,16 +508,60 @@ def _load_text_config(path: str) -> dict:
     return data
 
 
-def _checkpoint_lm_config(checkpoint: str) -> dict:
+CONNECTOR_WEIGHT_DECAY: float = 0.01
+"""Light weight decay on connector linear/pooling projection weights (norms and biases stay at 0)."""
+
+
+def _is_v8(recipe: VisionAlignmentRecipeConfig) -> bool:
+    return recipe.data == AlignmentData.stage1_v8
+
+
+def _checkpoint_lm_config(checkpoint: str, *, clear_emo: bool = True) -> dict:
     """The checkpoint's LM config as text mid-training uses it: legacy keys normalized and
-    EMO routing cleared."""
+    (by default) EMO routing cleared."""
     model = copy.deepcopy(_read_checkpoint_config(checkpoint)["model"])
     normalize_legacy_config_dict(model)  # in place
-    for block in [model.get("block"), *(model.get("block_overrides") or {}).values()]:
-        router = (block or {}).get("routed_experts_router")
-        if isinstance(router, dict) and "emo" in router:
-            router["emo"] = None
+    if clear_emo:
+        for block in [model.get("block"), *(model.get("block_overrides") or {}).values()]:
+            router = (block or {}).get("routed_experts_router")
+            if isinstance(router, dict) and "emo" in router:
+                router["emo"] = None
     return model
+
+
+def _apply_causal_emo(lm: OLMoDDPModelConfig, checkpoint: str) -> None:
+    """Restore each routed block's pretrained EMO configuration with ``causal_pool=True``."""
+    pretrained = OLMoDDPModelConfig.from_dict(_checkpoint_lm_config(checkpoint, clear_emo=False))
+    assigned: dict[int, dict[str, Any] | None] = {}
+    for index, (current, pre_block) in enumerate(
+        zip(lm.resolved_block_configs, pretrained.resolved_block_configs)
+    ):
+        if not isinstance(current, OLMoDDPTransformerBlockConfig) or not isinstance(
+            pre_block, OLMoDDPTransformerBlockConfig
+        ):
+            continue
+        router = current.routed_experts_router
+        pre_router = pre_block.routed_experts_router
+        if router is None or pre_router is None:
+            continue
+        emo_dict = pre_router.emo.as_config_dict() if pre_router.emo is not None else None
+        if id(current) in assigned and assigned[id(current)] != emo_dict:
+            current = current.copy()
+            lm.block_overrides = dict(lm.block_overrides or {})
+            lm.block_overrides[index] = current
+            router = current.routed_experts_router
+            assert router is not None
+        assigned[id(current)] = emo_dict
+        if emo_dict is None:
+            if router.emo is not None:
+                current.routed_experts_router = router.copy()
+                current.routed_experts_router.emo = None
+            continue
+        emo = EmoRouterConfig.from_dict(emo_dict)
+        emo.causal_pool = True
+        emo.reuse_routing_in_recompute = True
+        current.routed_experts_router = router.copy()
+        current.routed_experts_router.emo = emo
 
 
 def _uses_document_mode(lm: Any) -> bool:
@@ -478,22 +571,6 @@ def _uses_document_mode(lm: Any) -> bool:
         isinstance(getattr(block, "sequence_mixer", None), KimiDeltaAttentionConfig)
         for block in [lm.block, *(getattr(lm, "block_overrides", None) or {}).values()]
     )
-
-
-def _sample_one_annotation(sources: dict[str, Any]) -> None:
-    """Keep one sampled annotation per example in sources that would otherwise pack each of an
-    image's annotations as a sibling branch, which document boundaries cannot isolate."""
-    _set_annotation_sampling(sources, "one")
-
-
-def _set_annotation_sampling(sources: dict[str, Any], sampling: str) -> None:
-    """Set ``annotation_sampling`` (``"one"`` or ``"documents"``) in every source that has
-    it: the multi-annotation sources, whose sibling branches document boundaries cannot
-    isolate."""
-    for source in sources.values():
-        config = getattr(source, "dataset", source)  # unwrap MultimodalSourceConfig
-        if hasattr(config, "annotation_sampling"):
-            config.annotation_sampling = sampling
 
 
 def _check_text_lm_matches_checkpoint(lm: OLMoDDPModelConfig, checkpoint: str) -> None:
@@ -623,6 +700,11 @@ def _build_model(
             # tensor as a bool ("Boolean value of Tensor with more than one value is
             # ambiguous"), so the FLA kernels are used until kernel_fun handles cu_seqlens.
             block.sequence_mixer.use_experimental_kernels = False
+    if _is_v8(recipe):
+        _apply_causal_emo(model.lm, checkpoint)
+        model.connector.pre_norm = True
+        model.splice_before_embedding_norm = True
+        model.compile_loss = True
     # The multimodal wrapper feeds embeddings into the LM, which two-batch overlap cannot take.
     model.lm.two_batch_overlap = False
     return model
@@ -732,6 +814,97 @@ def text_lm_group_overrides(text: dict | None) -> list[OptimGroupOverride]:
     ]
 
 
+def connector_group_overrides(
+    connector: VisionConnectorConfig | None,
+    lr: float,
+    *,
+    weight_decay: float = CONNECTOR_WEIGHT_DECAY,
+) -> list[OptimGroupOverride]:
+    """Disjoint strict-match connector optimizer groups: light weight decay on projection and
+    pooling weights, zero weight decay on biases and pre-norm gains."""
+    pooling_type = (
+        connector.pooling_type if connector is not None else ImagePoolingType.attention_meanq
+    )
+    pre_norm = connector.pre_norm if connector is not None else False
+    decay_params = ["*connector.projector.*"]
+    no_decay_params: list[str] = []
+    if pooling_type != ImagePoolingType.none:
+        decay_params.insert(0, "*connector.pooling.*.weight")
+        no_decay_params.append("*connector.pooling.*.bias")
+    if pre_norm:
+        no_decay_params.append("*connector.input_norm.*")
+        if pooling_type != ImagePoolingType.none:
+            no_decay_params.append("*connector.projector_input_norm.*")
+    groups = [
+        OptimGroupOverride(
+            params=decay_params,
+            opts={
+                "lr": lr,
+                "weight_decay": weight_decay,
+                "scheduler_name": "connector",
+            },
+        )
+    ]
+    if no_decay_params:
+        groups.append(
+            OptimGroupOverride(
+                params=no_decay_params,
+                opts={"lr": lr, "weight_decay": 0.0, "scheduler_name": "connector"},
+            )
+        )
+    return groups
+
+
+def _has_explicit_group_overrides(overrides: list[tuple[str, Any]]) -> bool:
+    for name, value in overrides:
+        if name == "train_module.optim.group_overrides" or name.startswith(
+            "train_module.optim.group_overrides."
+        ):
+            return True
+        if name == "train_module.optim" and isinstance(value, dict) and "group_overrides" in value:
+            return True
+        if (
+            name == "train_module"
+            and isinstance(value, dict)
+            and isinstance(value.get("optim"), dict)
+            and "group_overrides" in value["optim"]
+        ):
+            return True
+    return False
+
+
+def reconcile_connector_group_overrides(
+    optim: OLMoDDPOptimizerConfig,
+    connector: VisionConnectorConfig,
+    *,
+    overrides: list[tuple[str, Any]],
+) -> None:
+    """Rebuild per-submodule connector optimizer groups from the final post-merge connector
+    config unless the caller explicitly overrode ``train_module.optim.group_overrides``."""
+    if _has_explicit_group_overrides(overrides):
+        return
+    existing = optim.group_overrides or []
+    connector_indices = [
+        idx
+        for idx, group in enumerate(existing)
+        if group.opts.get("scheduler_name") == "connector"
+        and group.params
+        and all(p.startswith("*connector.") for p in group.params)
+    ]
+    if not connector_indices or (
+        len(connector_indices) == 1 and existing[connector_indices[0]].params == ["*connector.*"]
+    ):
+        return
+    primary_opts = existing[connector_indices[0]].opts
+    lr = float(primary_opts["lr"])
+    weight_decay = float(primary_opts.get("weight_decay", CONNECTOR_WEIGHT_DECAY))
+    rebuilt = connector_group_overrides(connector, lr, weight_decay=weight_decay)
+    insert_at = connector_indices[0]
+    connector_index_set = set(connector_indices)
+    remaining = [group for idx, group in enumerate(existing) if idx not in connector_index_set]
+    optim.group_overrides = remaining[:insert_at] + rebuilt + remaining[insert_at:]
+
+
 def adapt_text_group_overrides(
     lm_groups: list[OptimGroupOverride],
     *,
@@ -765,6 +938,12 @@ def adapt_text_group_overrides(
     return adapted
 
 
+_V8_PHASE_LRS: dict[AlignmentPhase, tuple[float, float, float]] = {
+    AlignmentPhase.bridge: (1e-3, 0.0, 0.0),
+    AlignmentPhase.joint: (4e-4, 4e-5, 1e-4),
+}
+
+
 def _build_train_module(
     phase: AlignmentPhase,
     token_ids: Molmo2TokenIds,
@@ -772,12 +951,20 @@ def _build_train_module(
     text: dict | None = None,
     steps: int | None = None,
     fresh_connector: bool = False,
+    *,
+    recipe: VisionAlignmentRecipeConfig | None = None,
+    model: MultimodalLMConfig | None = None,
+    tokenizer: TokenizerConfig | None = None,
 ) -> MultimodalOLMoDDPTrainModuleConfig:
     policy = _PHASES[phase]
     horizon = policy.steps if steps is None else steps
+    v8 = recipe is not None and _is_v8(recipe)
     connector_horizon = horizon
     connector_lr, connector_warmup = policy.connector_lr, policy.connector_warmup
-    if policy.connector_decay_steps is not None:
+    vision_lr, lm_lr = policy.vision_lr, policy.lm_lr
+    if v8:
+        connector_lr, vision_lr, lm_lr = _V8_PHASE_LRS[phase]
+    elif policy.connector_decay_steps is not None:
         # Bridge decays the connector over a fixed fraction of the phase.
         connector_horizon = round(policy.connector_decay_steps * horizon / policy.steps)
     elif fresh_connector:
@@ -789,36 +976,113 @@ def _build_train_module(
         assert bridge.connector_decay_steps is not None
         connector_lr, connector_warmup = bridge.connector_lr, bridge.connector_warmup
         connector_horizon = bridge.connector_decay_steps
+    if recipe is not None:
+        if recipe.lm_lr is not None:
+            lm_lr = recipe.lm_lr
+        if recipe.connector_lr is not None:
+            connector_lr = recipe.connector_lr
+        if recipe.vision_lr is not None:
+            vision_lr = recipe.vision_lr
+    explicit_lm_lr = recipe is not None and recipe.lm_lr is not None
+    explicit_zero_lm = explicit_lm_lr and lm_lr == 0.0
+    explicit_zero_connector = (
+        recipe is not None and recipe.connector_lr is not None and connector_lr == 0.0
+    )
+    explicit_zero_vision = recipe is not None and recipe.vision_lr is not None and vision_lr == 0.0
+    optim_lr = lm_lr if (explicit_lm_lr or lm_lr > 0.0) else connector_lr
+    default_zero = explicit_zero_lm or (optim_lr == 0.0 and explicit_zero_connector)
     optim_settings, module_settings = text_train_settings(text)
+
+    if v8:
+        assert model is not None and tokenizer is not None
+        group_overrides = [
+            *connector_group_overrides(model.connector, connector_lr),
+            OptimGroupOverride(
+                params=["*vision.*"],
+                opts={"lr": vision_lr, "weight_decay": 0.0, "scheduler_name": "vision"},
+            ),
+            *adapt_text_group_overrides(
+                text_lm_group_overrides(text),
+                isolate_embeddings=True,
+                include_lm_groups=phase == AlignmentPhase.joint,
+                embeddings_lr=connector_lr,
+            ),
+        ]
+        base_sched = LinearWithWarmup(warmup=policy.lm_warmup, alpha_f=0.0, t_max=horizon)
+        scheduler = PerGroupScheduler(
+            schedulers={
+                "connector": ConstantScheduler() if explicit_zero_connector else base_sched.copy(),
+                "vision": ConstantScheduler() if explicit_zero_vision else base_sched.copy(),
+                "embeddings": ConstantScheduler() if explicit_zero_connector else base_sched.copy(),
+            },
+            default=ConstantScheduler() if default_zero else base_sched,
+        )
+        microbatch_instances = (
+            1
+            if phase == AlignmentPhase.joint and sequence_length >= 16384
+            else policy.microbatch_instances
+        )
+        optim_extra: dict[str, Any] = {"skip_nonfinite_grad_steps": True}
+        module_extra: dict[str, Any] = {
+            "diagnostics_interval": 25 if phase == AlignmentPhase.bridge else 50,
+            "loss_group_weights": None,
+            "padding_input_token_id": tokenizer.eos_token_id,
+            "balance_vit_crops": True,
+        }
+    else:
+        group_overrides = [
+            OptimGroupOverride(
+                params=["*lm.embeddings.weight"],
+                opts={"lr": connector_lr, "weight_decay": 0.0, "scheduler_name": "connector"},
+            ),
+            OptimGroupOverride(
+                params=["*connector.*"],
+                opts={"lr": connector_lr, "weight_decay": 0.0, "scheduler_name": "connector"},
+            ),
+            OptimGroupOverride(
+                params=["*vision.*"],
+                opts={"lr": vision_lr, "weight_decay": 0.0, "scheduler_name": "vision"},
+            ),
+        ]
+        scheduler = PerGroupScheduler(
+            schedulers={
+                "connector": (
+                    ConstantScheduler()
+                    if explicit_zero_connector
+                    else CosWithWarmup(
+                        warmup=connector_warmup, alpha_f=0.1, t_max=connector_horizon
+                    )
+                ),
+                "vision": (
+                    ConstantScheduler()
+                    if explicit_zero_vision
+                    else CosWithWarmup(warmup=policy.vision_warmup, alpha_f=0.1, t_max=horizon)
+                ),
+            },
+            default=(
+                ConstantScheduler()
+                if default_zero
+                else CosWithWarmup(warmup=policy.lm_warmup, alpha_f=0.1, t_max=horizon)
+            ),
+        )
+        microbatch_instances = policy.microbatch_instances
+        optim_extra = {}
+        module_extra = {
+            "diagnostics_interval": 1,
+            "loss_group_weights": {"text": 0.35, "vision": 0.65}
+            if phase == AlignmentPhase.joint
+            else None,
+        }
+
     return MultimodalOLMoDDPTrainModuleConfig(
-        rank_microbatch_size=policy.microbatch_instances * sequence_length,
+        rank_microbatch_size=microbatch_instances * sequence_length,
         max_sequence_length=sequence_length,
         optim=MultimodalOLMoDDPOptimizerConfig(
-            lr=policy.lm_lr or connector_lr,
-            group_overrides=[
-                OptimGroupOverride(
-                    params=["*lm.embeddings.weight"],
-                    opts={
-                        "lr": connector_lr,
-                        "weight_decay": 0.0,
-                        "scheduler_name": "connector",
-                    },
-                ),
-                OptimGroupOverride(
-                    params=["*connector.*"],
-                    opts={
-                        "lr": connector_lr,
-                        "weight_decay": 0.0,
-                        "scheduler_name": "connector",
-                    },
-                ),
-                OptimGroupOverride(
-                    params=["*vision.*"],
-                    opts={"lr": policy.vision_lr, "weight_decay": 0.0, "scheduler_name": "vision"},
-                ),
-            ],
+            lr=optim_lr,
+            group_overrides=group_overrides,
             foreach_chunk_size=50_000_000,
             clip_grad_norm_by_scheduler_group=True,
+            **optim_extra,
             **optim_settings,
         ),
         freeze_params=list(policy.freeze_params),
@@ -827,24 +1091,11 @@ def _build_train_module(
         # Off on purpose: ``VisionConnector.apply_activation_checkpointing`` wraps the pooling and
         # projector modules in ``checkpoint_wrapper``, and ``reset_parameters`` then no longer
         # recognizes the projector (``isinstance`` on the wrapper fails), so a connector initialized
-        # after wrapping -- the OLMoDDP train module's order -- stays uninitialized (connector output
-        # RMS 0, step-1 grad norm 5e3 in the bridge check). The connector's activations are a
-        # negligible share of memory here, so checkpointing them buys nothing.
+        # after wrapping -- the OLMoDDP train module's order -- stays uninitialized.
         connector_activation_checkpointing=False,
         response_logits_only=True,
-        diagnostics_interval=1,
-        loss_group_weights={"text": 0.35, "vision": 0.65}
-        if phase == AlignmentPhase.joint
-        else None,
-        scheduler=PerGroupScheduler(
-            schedulers={
-                "connector": CosWithWarmup(
-                    warmup=connector_warmup, alpha_f=0.1, t_max=connector_horizon
-                ),
-                "vision": CosWithWarmup(warmup=policy.vision_warmup, alpha_f=0.1, t_max=horizon),
-            },
-            default=CosWithWarmup(warmup=policy.lm_warmup, alpha_f=0.1, t_max=horizon),
-        ),
+        scheduler=scheduler,
+        **module_extra,
         **module_settings,
     )
 
@@ -885,7 +1136,7 @@ def _restore_pretraining_router_lb(
             value["sequence_mixer"].pop("use_experimental_kernels", None)
         for name in ("routed_experts_router", "shared_experts_router"):
             if (router := value.get(name)) is not None:
-                for coefficient in ("lb_loss_weight", "z_loss_weight", "orth_loss_weight"):
+                for coefficient in ("lb_loss_weight", "z_loss_weight", "orth_loss_weight", "emo"):
                     router.pop(coefficient, None)
         return value
 
@@ -932,7 +1183,30 @@ def _restore_pretraining_router_lb(
         current.routed_experts_router.lb_loss_weight = coefficient
 
 
+_V8_JOINT_ONLY_FIELDS = (
+    "text_replay_mix",
+    "text_loss_share",
+    "sa1b_points_dir",
+    "extra_data_root",
+    "shard_sources",
+    "nemotron_caption_overrides",
+    "high_res_share",
+)
+_V8_ONLY_FIELDS = (*_V8_JOINT_ONLY_FIELDS, "visual_loss_shares")
+
+
 def _build_recipe(cli: CliContext) -> VisionAlignmentRecipeConfig:
+    overrides = _clean_opts(cli.overrides)
+    numeric_fields = {
+        "recipe.lm_lr",
+        "recipe.connector_lr",
+        "recipe.vision_lr",
+        "recipe.text_loss_share",
+        "recipe.high_res_max_crops",
+    }
+    for name, parsed in overrides:
+        if name in numeric_fields and isinstance(parsed, bool):
+            raise OLMoConfigurationError(f"{name} must be numeric, not a boolean")
     recipe = VisionAlignmentRecipeConfig().merge(
         [arg.replace("--recipe.", "--", 1) for arg in cli.overrides if arg.startswith("--recipe.")]
     )
@@ -953,7 +1227,25 @@ def _build_recipe(cli: CliContext) -> VisionAlignmentRecipeConfig:
         raise OLMoConfigurationError("recipe.router_lb_loss_weight must be finite and nonnegative")
     if recipe.steps is not None and (type(recipe.steps) is not int or recipe.steps < 1):
         raise OLMoConfigurationError("recipe.steps must be a positive integer")
-    resolve_hf_datasets_cache_dir(recipe, _clean_opts(cli.overrides))
+    if type(recipe.high_res_max_crops) is not int or recipe.high_res_max_crops < 1:
+        raise OLMoConfigurationError("recipe.high_res_max_crops must be a positive integer")
+    for lr_field in ("lm_lr", "connector_lr", "vision_lr"):
+        lr = getattr(recipe, lr_field)
+        if lr is not None and (isinstance(lr, bool) or not isfinite(lr) or lr < 0):
+            raise OLMoConfigurationError(f"recipe.{lr_field} must be finite and nonnegative")
+    if not _is_v8(recipe):
+        for field_name in _V8_ONLY_FIELDS:
+            value = getattr(recipe, field_name)
+            if value is not None and value != {}:
+                raise OLMoConfigurationError(f"recipe.{field_name} requires recipe.data=stage1_v8")
+    elif recipe.phase == AlignmentPhase.bridge:
+        for field_name in _V8_JOINT_ONLY_FIELDS:
+            value = getattr(recipe, field_name)
+            if value is not None and value != {}:
+                raise OLMoConfigurationError(
+                    f"recipe.{field_name} is only supported in the joint phase of stage1_v8"
+                )
+    resolve_hf_datasets_cache_dir(recipe, overrides)
     return recipe
 
 
@@ -974,6 +1266,95 @@ def _visual_sources(phase, sequence_length, artifact_root, **kwargs):
     return build_visual_sources(phase, sequence_length, artifact_root, **kwargs)
 
 
+def _build_v8_text_replay(
+    recipe: VisionAlignmentRecipeConfig,
+    checkpoint: str,
+    base_tokenizer: TokenizerConfig,
+    sequence_length: int,
+) -> PretrainingReplayConfig:
+    """Build document-masked, PAD-as-EOS text replay for ``stage1_v8`` joint alignment.
+
+    Defaults to ``DataMix.OLMo_midtraining_mix_0625_100B``; set
+    ``recipe.text_replay_mix="pretraining"`` to replay the pretraining checkpoint's dataset.
+    """
+    mix_name = (
+        recipe.text_replay_mix
+        if recipe.text_replay_mix is not None
+        else str(DataMix.OLMo_midtraining_mix_0625_100B)
+    )
+    if mix_name == "pretraining":
+        return PretrainingReplayConfig(
+            checkpoint=checkpoint,
+            sequence_length=sequence_length,
+            work_dir=recipe.work_dir,
+            document_masking=True,
+            pad_as_eos=True,
+        )
+    try:
+        mix = DataMix(mix_name)
+    except ValueError as exc:
+        raise OLMoConfigurationError(f"Unknown recipe.text_replay_mix: {mix_name!r}") from exc
+    text_dataset = NumpyFSLDatasetConfig(
+        mix=mix,
+        mix_base_dir=recipe.text_replay_mix_base_dir,
+        tokenizer=base_tokenizer.copy(),
+        sequence_length=sequence_length,
+        max_target_sequence_length=sequence_length,
+        work_dir=f"{recipe.work_dir}/text_replay",
+        instance_filter_config=InstanceFilterConfig(
+            repetition_min_period=1, repetition_max_period=13, repetition_max_count=32
+        ),
+    )
+    return PretrainingReplayConfig(
+        dataset=text_dataset,
+        sequence_length=sequence_length,
+        work_dir=f"{recipe.work_dir}/text_replay",
+        document_masking=True,
+        pad_as_eos=True,
+    )
+
+
+def _normalize_visual_loss_shares(
+    visual_sources: dict[str, Any], shares: dict[str, float]
+) -> dict[str, float]:
+    unknown = sorted(set(shares) - set(visual_sources))
+    if unknown:
+        raise OLMoConfigurationError(f"recipe.visual_loss_shares has unknown sources: {unknown}")
+    missing = sorted(set(visual_sources) - set(shares))
+    if missing:
+        raise OLMoConfigurationError(f"recipe.visual_loss_shares is missing sources: {missing}")
+    for name, value in shares.items():
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not isfinite(value)
+            or value <= 0
+        ):
+            raise OLMoConfigurationError(
+                f"recipe.visual_loss_shares.{name} must be finite and positive, got {value!r}"
+            )
+    total = sum(float(value) for value in shares.values())
+    return {name: float(value) / total for name, value in shares.items()}
+
+
+def _v8_joint_loss_targets(
+    visual_sources: dict[str, Any], recipe: VisionAlignmentRecipeConfig
+) -> dict[str, float]:
+    text_share = 0.35 if recipe.text_loss_share is None else recipe.text_loss_share
+    if isinstance(text_share, bool) or not isfinite(text_share) or not 0.0 < text_share < 1.0:
+        raise OLMoConfigurationError(
+            f"recipe.text_loss_share must be finite and in (0, 1), got {text_share}"
+        )
+    if recipe.visual_loss_shares:
+        vis_shares = _normalize_visual_loss_shares(visual_sources, recipe.visual_loss_shares)
+    else:
+        vis_shares = {name: 1.0 / len(visual_sources) for name in visual_sources}
+    return {
+        "native_text_replay": float(text_share),
+        **{name: (1.0 - float(text_share)) * share for name, share in vis_shares.items()},
+    }
+
+
 def _build_datasets(
     recipe: VisionAlignmentRecipeConfig,
     checkpoint: str,
@@ -983,25 +1364,63 @@ def _build_datasets(
     phase = recipe.phase
     policy = _PHASES[phase]
     stage1_v3 = recipe.data == AlignmentData.stage1_v3
+    stage1_v8 = _is_v8(recipe)
     if stage1_v3 and phase == AlignmentPhase.bridge:
         raise OLMoConfigurationError(
             "recipe.data=stage1_v3 selects perception and joint data; bridge is caption-only"
         )
-    replay = PretrainingReplayConfig(
+    if stage1_v8 and phase == AlignmentPhase.perception:
+        raise OLMoConfigurationError(
+            "recipe.data=stage1_v8 supports only the bridge and joint phases"
+        )
+    base_replay = PretrainingReplayConfig(
         checkpoint=checkpoint, sequence_length=sequence_length, work_dir=recipe.work_dir
     )
-    text = replay.resolve_dataset()
+    base_text = base_replay.resolve_dataset()
     lm_config = _read_checkpoint_config(checkpoint)["model"]
     # The phase's weights come from this checkpoint, so its layer types are the trained LM's.
     document_mode = _uses_document_mode(
         OLMoDDPModelConfig.from_dict(_checkpoint_lm_config(checkpoint))
     )
-    if stage1_v3:
+    if stage1_v8:
+        if phase == AlignmentPhase.bridge:
+            sources = build_stage1_v8_bridge_sources(sequence_length, recipe.artifact_root)
+            target_loss_mass = (
+                _normalize_visual_loss_shares(sources, recipe.visual_loss_shares)
+                if recipe.visual_loss_shares
+                else STAGE1_V8_BRIDGE_LOSS_TARGETS.copy()
+            )
+            replay = base_replay
+            text = base_text
+        else:
+            try:
+                sources = build_stage1_v8_joint_sources(
+                    sequence_length,
+                    recipe.artifact_root,
+                    sa1b_points_dir=recipe.sa1b_points_dir,
+                    extra_data_root=recipe.extra_data_root,
+                    shard_sources=recipe.shard_sources,
+                    nemotron_caption_overrides=recipe.nemotron_caption_overrides,
+                    high_res_share=recipe.high_res_share,
+                    high_res_max_crops=recipe.high_res_max_crops,
+                    annotation_sampling="all",
+                )
+            except ValueError as exc:
+                raise OLMoConfigurationError(str(exc)) from exc
+            target_loss_mass = _v8_joint_loss_targets(sources, recipe)
+            replay = _build_v8_text_replay(recipe, checkpoint, base_text.tokenizer, sequence_length)
+            text = replay.resolve_dataset()
+        mean_loss_weight: dict[str, float] = {}
+    elif stage1_v3:
+        replay = base_replay
+        text = base_text
         sources = build_stage1_v3_sources(phase, sequence_length, recipe.artifact_root)
         target_loss_mass = _stage1_v3_loss_targets(phase)
         # Measured with one annotation per example; a branch-packing LM needs its own means.
         mean_loss_weight = STAGE1_V3_MEAN_LOSS_WEIGHTS.copy() if document_mode else {}
     else:
+        replay = base_replay
+        text = base_text
         sources = _visual_sources(phase, sequence_length, recipe.artifact_root)
         target_loss_mass = ALIGNMENT_LOSS_TARGETS[phase].copy()
         mean_loss_weight = ALIGNMENT_MEAN_LOSS_WEIGHTS[phase].copy()
@@ -1016,8 +1435,8 @@ def _build_datasets(
         target_loss_mass=target_loss_mass,
         mean_loss_weight=mean_loss_weight,
     )
-    if document_mode:
-        _sample_one_annotation(dataset.sources)
+    if not stage1_v8 and document_mode:
+        set_annotation_sampling(dataset.sources, "one")
     if phase == AlignmentPhase.joint:
         if recipe.text_validation_size < 0:
             raise OLMoConfigurationError("recipe.text_validation_size cannot be negative")
@@ -1027,7 +1446,7 @@ def _build_datasets(
             replay.split_seed = recipe.text_validation_seed
         dataset.sources["native_text_replay"] = replay
         dataset.sources = dict(sorted(dataset.sources.items()))
-    if (
+    if not stage1_v8 and (
         text.tokenizer != TokenizerConfig.dolma2()
         or dataset.tokenizer_revision != _DOLMA2_REVISION
         # The stage-1 v3 means do not depend on the prepared artifacts' contents beyond the
@@ -1048,15 +1467,20 @@ def _build_datasets(
         if policy.validation_sequence_length is None
         else min(sequence_length, policy.validation_sequence_length)
     )
-    validation.sources = _visual_sources(
-        phase, validation_sequence_length, recipe.artifact_root, split="validation"
-    )
-    if stage1_v3:
-        validation.sources.update(
-            build_stage1_v3_validation_sources(validation_sequence_length, recipe.artifact_root)
+    if stage1_v8:
+        validation.sources = build_stage1_v8_validation_sources(
+            validation_sequence_length, recipe.artifact_root
         )
-    if document_mode:
-        _sample_one_annotation(validation.sources)
+    else:
+        validation.sources = _visual_sources(
+            phase, validation_sequence_length, recipe.artifact_root, split="validation"
+        )
+        if stage1_v3:
+            validation.sources.update(
+                build_stage1_v3_validation_sources(validation_sequence_length, recipe.artifact_root)
+            )
+        if document_mode:
+            set_annotation_sampling(validation.sources, "one")
     validation.target_loss_mass = {name: 1.0 for name in validation.sources}
     validation.mean_loss_weight = {}
     return dataset, validation, token_ids
@@ -1084,17 +1508,46 @@ def _build_data_loader(
     sequence_length: int,
     text: dict | None = None,
 ) -> MixtureDataLoaderConfig:
+    v8 = _is_v8(recipe)
     workers = 8
     if text is not None and "num_workers" in text.get("data_loader", {}):
         workers = int(text["data_loader"]["num_workers"])
+    if v8:
+        target_tokens = 128 * 8192
+        n_seqs = (
+            max(1, target_tokens // sequence_length)
+            if target_tokens % sequence_length == 0
+            else 128
+        )
+        global_batch_size = n_seqs * sequence_length
+        pack_buffer_size = max(48, 48 * sequence_length // 8192)
+        pack_max_crops = max(96, 96 * sequence_length // 8192)
+        loader_extra: dict[str, Any] = {
+            "defer_packed_image_copy": True,
+            "prefetch_workers": max(workers, 16),
+            "prefetch_max_in_flight": 512,
+            "prefetch_processes": True,
+            "batch_prefetch_process": True,
+            "group_sequence_quotas": None,
+        }
+    else:
+        global_batch_size = 128 * sequence_length
+        pack_buffer_size = 48
+        pack_max_crops = _PHASES[recipe.phase].pack_max_crops
+        loader_extra = {
+            "prefetch_workers": workers,
+            "group_sequence_quotas": {"text": 16, "vision": 112}
+            if recipe.phase == AlignmentPhase.joint
+            else None,
+        }
     return MixtureDataLoaderConfig(
-        global_batch_size=128 * sequence_length,
+        global_batch_size=global_batch_size,
         sequence_length=sequence_length,
         seed=95818,
         work_dir=f"{recipe.work_dir}/{cli.run_name}",
         pack=True,
-        pack_buffer_size=48,
-        pack_max_crops=_PHASES[recipe.phase].pack_max_crops,
+        pack_buffer_size=pack_buffer_size,
+        pack_max_crops=pack_max_crops,
         # Molmo2's Stage-1 packing objective, its continuous source stream (exact resume
         # from the checkpointed cursor) and the collator metadata the train module reads.
         pack_image_weight=1.0,
@@ -1104,13 +1557,10 @@ def _build_data_loader(
         image_dtype=DType.bfloat16,
         # Only the real crops are collated and copied (no padding to the batch's crop maximum).
         compact_images=True,
-        prefetch_workers=workers,
         batch_prefetch_depth=recipe.batch_prefetch_depth,
         max_consecutive_data_errors=0,
         max_total_data_errors=0,
-        group_sequence_quotas={"text": 16, "vision": 112}
-        if recipe.phase == AlignmentPhase.joint
-        else None,
+        **loader_extra,
     )
 
 
@@ -1186,12 +1636,17 @@ def _build_trainer(
     )
     for name, callback in inherited_callbacks.items():
         trainer = trainer.with_callback(name, callback)
+    v8 = _is_v8(recipe)
+    metrics_interval = (25 if phase == AlignmentPhase.bridge else 50) if v8 else 1
+    ablation_sources = (
+        ["v3_long_caption", "v3_transcript"] if v8 else ["pixmo_caption", "pixmo_transcript"]
+    )
     trainer = (
         trainer.with_callback("checkpointer", checkpointer)
         .with_callback(
             "metrics",
             MultimodalMetricSaverCallback(
-                save_interval=1, final_metrics_fname="metrics-final.json"
+                save_interval=metrics_interval, final_metrics_fname="metrics-final.json"
             ),
         )
         .with_callback("restore_metrics", RestoreMetricsCallback(metrics_callback="metrics"))
@@ -1212,8 +1667,8 @@ def _build_trainer(
                 eval_interval=500,
                 eval_on_startup=True,
                 eval_on_finish=True,
-                blank_image_sources=["pixmo_caption", "pixmo_transcript"],
-                matched_image_sources=["pixmo_caption", "pixmo_transcript"],
+                blank_image_sources=ablation_sources,
+                matched_image_sources=ablation_sources,
             ),
         )
     )
@@ -1327,17 +1782,19 @@ def _build_launch(
     # The parquet sources' Arrow caches on shared storage (also applied to a launcher-supplied
     # launch config by mixed midtraining).
     set_hf_datasets_cache(launch, hf_datasets_cache_dir)
-    if data == AlignmentData.stage1_v3:
+    if data in (AlignmentData.stage1_v3, AlignmentData.stage1_v8):
         launch.post_setup = " && ".join(
             step for step in (launch.post_setup, _STAGE1_V3_POST_SETUP) if step
         )
     launch.min_runtime = "8h"
     launch.follow = False
-    launch.env_secrets = [
-        secret
-        for secret in launch.env_secrets
-        if secret.name not in {"BEAKER_TOKEN", "WANDB_API_KEY"}
-    ] + [secret.copy() for secret in _ALIGNMENT_SECRETS]
+    # stage1_v8 keeps the caller's default Beaker/W&B secrets from build_launch_config.
+    if data != AlignmentData.stage1_v8:
+        launch.env_secrets = [
+            secret
+            for secret in launch.env_secrets
+            if secret.name not in {"BEAKER_TOKEN", "WANDB_API_KEY"}
+        ] + [secret.copy() for secret in _ALIGNMENT_SECRETS]
     launch.aws_config_secret = None
     launch.aws_credentials_secret = None
     return launch
@@ -1350,6 +1807,7 @@ def build_config(cli: CliContext) -> VisionAlignmentExperimentConfig:
     checkpoint, parent = _resolve_parent(recipe)
     text = _load_text_config(recipe.text_config) if recipe.text_config else None
     dataset, validation, token_ids = _build_datasets(recipe, checkpoint, parent, sequence_length)
+    model = _build_model(recipe, checkpoint, parent, token_ids, text=text)
     config = VisionAlignmentExperimentConfig(
         run_name=cli.run_name,
         launch=_build_launch(
@@ -1359,7 +1817,7 @@ def build_config(cli: CliContext) -> VisionAlignmentExperimentConfig:
             data=recipe.data,
             hf_datasets_cache_dir=recipe.hf_datasets_cache_dir,
         ),
-        model=_build_model(recipe, checkpoint, parent, token_ids, text=text),
+        model=model,
         dataset=dataset,
         data_loader=_build_data_loader(cli, recipe, sequence_length, text=text),
         train_module=_build_train_module(
@@ -1369,6 +1827,9 @@ def build_config(cli: CliContext) -> VisionAlignmentExperimentConfig:
             text=text,
             steps=recipe.steps,
             fresh_connector=recipe.parent_checkpoint is None,
+            recipe=recipe,
+            model=model,
+            tokenizer=dataset.tokenizer,
         ),
         trainer=_build_trainer(
             cli, recipe, checkpoint, validation, token_ids, sequence_length, text=text
@@ -1385,6 +1846,11 @@ def build_config(cli: CliContext) -> VisionAlignmentExperimentConfig:
             and name in {f.name for f in fields(VisionAlignmentExperimentConfig)}
         },
     ).merge(cli.overrides)
+    reconcile_connector_group_overrides(
+        config.train_module.optim,
+        config.model.connector,
+        overrides=_clean_opts(cli.overrides),
+    )
     _validate_config(config, cli, dataset, token_ids, checkpoint)
     return config
 
@@ -1446,12 +1912,15 @@ def _validate_config(
                 raise OLMoConfigurationError("Replay and visual tokenizers must agree")
             if replay_dataset.label_mask_paths is None:
                 expected_mean = float(replay_dataset.sequence_length - 1)
-                if config.dataset.mean_loss_weight.get(name, expected_mean) != expected_mean:
-                    raise OLMoConfigurationError(
-                        f"Unmasked replay source {name!r} has exact mean_loss_weight "
-                        f"{expected_mean} (sequence_length - 1)"
-                    )
-                config.dataset.mean_loss_weight[name] = expected_mean
+                if source.pad_as_eos:
+                    config.dataset.mean_loss_weight.setdefault(name, expected_mean)
+                else:
+                    if config.dataset.mean_loss_weight.get(name, expected_mean) != expected_mean:
+                        raise OLMoConfigurationError(
+                            f"Unmasked replay source {name!r} has exact mean_loss_weight "
+                            f"{expected_mean} (sequence_length - 1)"
+                        )
+                    config.dataset.mean_loss_weight[name] = expected_mean
     if sequence_length != policy.sequence_length:
         missing = sorted(set(config.dataset.sources) - set(config.dataset.mean_loss_weight))
         if missing:
@@ -1460,12 +1929,11 @@ def _validate_config(
                 f"for sources: {missing}. Use MultimodalMixtureConfig.estimate_mean_loss_weights() "
                 "for a bounded calibration sample."
             )
-    if recipe.data == AlignmentData.stage1_v3:
+    if recipe.data in (AlignmentData.stage1_v3, AlignmentData.stage1_v8):
         missing = sorted(set(config.dataset.sources) - set(config.dataset.mean_loss_weight))
         if missing:
             raise OLMoConfigurationError(
-                "recipe.data=stage1_v3 is calibrated for the dolma2 tokenizer, 8,192-token "
-                "sequences and one annotation per example (document-mode LMs); supply "
+                f"recipe.data={recipe.data} requires calibrated means; supply "
                 f"dataset.mean_loss_weight for sources: {missing}. Use "
                 "MultimodalMixtureConfig.estimate_mean_loss_weights() for a bounded sample."
             )
@@ -1474,8 +1942,10 @@ def _validate_config(
     config.train_module.source_loss_mass_targets = {
         k: v / sum(targets.values()) for k, v in targets.items()
     }
-    if phase == AlignmentPhase.joint and not any(
-        arg.startswith("--data_loader.source_groups") for arg in cli.overrides
+    if (
+        phase == AlignmentPhase.joint
+        and not _is_v8(recipe)
+        and not any(arg.startswith("--data_loader.source_groups") for arg in cli.overrides)
     ):
         config.data_loader.source_groups = {
             name: "text" if isinstance(source, PretrainingReplayConfig) else "vision"
@@ -1648,6 +2118,12 @@ def train(config: VisionAlignmentExperimentConfig) -> Trainer:
     barrier()
     trainer = config.trainer.build(train_module, data_loader)
     cast(ConfigSaverCallback, trainer.callbacks["config_saver"]).config = config.as_config_dict()
+    # Diversify training-time RNG (e.g. EMO document expert-pool draws, dropout) across DP ranks
+    # after deterministic weight initialization; resumed runs restore per-rank RNG state from the
+    # checkpoint.
+    dp_rank = get_rank(train_module.dp_process_group)
+    if dp_rank > 0:
+        seed_all(config.init_seed + dp_rank)
     trainer.fit()
     return trainer
 
