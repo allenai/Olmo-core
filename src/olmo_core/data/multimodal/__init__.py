@@ -36,6 +36,7 @@ from .finevision import (
     VisualWebInstructDatasetConfig,
 )
 from .gui_syn import GuiSynDataset, GuiSynDatasetConfig
+from .image_text_shards import ImageTextShardsDataset, ImageTextShardsDatasetConfig
 from .message_weight import MessageWeight, apply_message_weight_to_loss_masks
 from .mixture_data_loader import MixtureDataLoader
 from .mixture_weights import DatasetSource, SubMixture, compute_flat_mixture_weights
@@ -62,6 +63,7 @@ from .paths import (
     TORCH_DATASETS,
     TULU4_DATA,
 )
+from .pdfa_pages import PdfaPagesDataset, PdfaPagesDatasetConfig
 from .pixmo_ama import PixMoAmaDataset, PixMoAmaDatasetConfig
 from .pixmo_cap import PixMoCapDataset, PixMoCapDatasetConfig
 from .pixmo_cap_qa import PixMoCapQaDataset, PixMoCapQaDatasetConfig
@@ -142,6 +144,10 @@ __all__ = [
     "PixMoCountV2DatasetConfig",
     "GuiSynDataset",
     "GuiSynDatasetConfig",
+    "ImageTextShardsDataset",
+    "ImageTextShardsDatasetConfig",
+    "PdfaPagesDataset",
+    "PdfaPagesDatasetConfig",
     "OlmOcrMixDataset",
     "OlmOcrMixDatasetConfig",
     "OcrCaptionTarsDataset",
