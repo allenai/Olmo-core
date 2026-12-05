@@ -108,6 +108,9 @@ MULTIMODAL_OVERRIDES: dict[str, str] = {
         "the chunked weighted loss's per-chunk math under torch.compile (mixed mid-training only)"
     ),
     "model.sync_vit_crops": "the vision encoder pads its crops to the data-parallel maximum only under FSDP",
+    "model.bidirectional_image_attention": (
+        "optional bidirectional attention across each image's visual tokens"
+    ),
     "model.splice_before_embedding_norm": (
         "whether projected image features splice before embed_scale and embedding_norm"
     ),

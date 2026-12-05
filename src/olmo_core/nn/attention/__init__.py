@@ -58,8 +58,10 @@ from .backend import (
     FlashAttention2Backend,
     FlashAttention3Backend,
     FlashAttention4Backend,
+    FlexAttentionBackend,
     TEAttentionBackend,
     TorchAttentionBackend,
+    run_flex_attention,
 )
 from .ring import (
     RingAttentionLlama3LoadBalancer,
@@ -85,6 +87,7 @@ __all__ = [
     "FlashAttention2Backend",
     "FlashAttention3Backend",
     "FlashAttention4Backend",
+    "FlexAttentionBackend",
     "TEAttentionBackend",
     "AttentionConfig",
     "Attention",
@@ -844,50 +847,55 @@ class Attention(SequenceMixer):
         cache_leftpad: Optional[torch.Tensor] = None,
         or_mask: Optional[torch.Tensor] = None,
         and_mask: Optional[torch.Tensor] = None,
-        flex_attn_is_image: Optional[torch.Tensor] = None,
-        flex_attn_subsegment_ids: Optional[torch.Tensor] = None,
-        flex_attn_example_ids: Optional[torch.Tensor] = None,
         flex_attn_block_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.kv_cache_manager is not None:
             self.kv_cache_manager.record_leftpad(cache_leftpad)
-        if or_mask is not None and not self.backend.SUPPORTS_OR_MASK:
-            raise NotImplementedError(
-                f"'{type(self.backend).__name__}' does not support `or_mask` "
-                "(e.g. bidirectional image-token attention); use the 'torch' attention backend."
-            )
-        if and_mask is not None and not self.backend.SUPPORTS_AND_MASK:
-            raise NotImplementedError(
-                f"'{type(self.backend).__name__}' does not support `and_mask` "
-                "(e.g. subsegment / branch isolation); use the 'torch' attention backend."
-            )
-        # shape: (batch_size, seq_len, n_heads, head_dim)
-        backend_kwargs: Dict[str, Optional[torch.Tensor]] = dict(
-            or_mask=or_mask,
-            and_mask=and_mask,
-        )
-        from olmo_core.nn.attention.backend import FlexAttentionBackend
 
-        if isinstance(self.backend, FlexAttentionBackend):
-            backend_kwargs.update(
-                flex_attn_is_image=flex_attn_is_image,
-                flex_attn_subsegment_ids=flex_attn_subsegment_ids,
-                flex_attn_example_ids=flex_attn_example_ids,
-                flex_attn_block_mask=flex_attn_block_mask,
+        if flex_attn_block_mask is not None and not isinstance(self.backend, FlexAttentionBackend):
+            # Route BlockMask batches through FlexAttention when the primary backend does not consume it.
+            att = run_flex_attention(
+                (q, k, v),
+                flex_attn_block_mask,
+                scale=self.backend.scale,
+                n_heads=self.backend.n_heads,
+                n_kv_heads=self.backend.n_kv_heads,
+                dropout_p=self.backend.dropout_p,
+                cp_enabled=self.backend.cp_enabled,
+                kv_cache_manager=self.kv_cache_manager,
+                sinks=self.sinks,
             )
-        att = self.backend(
-            (q, k, v),
-            cu_doc_lens=cu_doc_lens,
-            cu_doc_lens_q=cu_doc_lens_q,
-            cu_doc_lens_k=cu_doc_lens_k,
-            max_doc_len=max_doc_len,
-            max_doc_len_q=max_doc_len_q,
-            max_doc_len_k=max_doc_len_k,
-            local_k_slice=local_k_slice,
-            kv_cache_manager=self.kv_cache_manager,
-            sinks=self.sinks,
-            **backend_kwargs,
-        )
+        else:
+            if or_mask is not None and not self.backend.SUPPORTS_OR_MASK:
+                raise NotImplementedError(
+                    f"'{type(self.backend).__name__}' does not support `or_mask` "
+                    "(e.g. bidirectional image-token attention); use the 'torch' attention backend."
+                )
+            if and_mask is not None and not self.backend.SUPPORTS_AND_MASK:
+                raise NotImplementedError(
+                    f"'{type(self.backend).__name__}' does not support `and_mask` "
+                    "(e.g. subsegment / branch isolation); use the 'torch' attention backend."
+                )
+            # shape: (batch_size, seq_len, n_heads, head_dim)
+            backend_kwargs: Dict[str, Optional[torch.Tensor]] = dict(
+                or_mask=or_mask,
+                and_mask=and_mask,
+            )
+            if isinstance(self.backend, FlexAttentionBackend):
+                backend_kwargs["flex_attn_block_mask"] = flex_attn_block_mask
+            att = self.backend(
+                (q, k, v),
+                cu_doc_lens=cu_doc_lens,
+                cu_doc_lens_q=cu_doc_lens_q,
+                cu_doc_lens_k=cu_doc_lens_k,
+                max_doc_len=max_doc_len,
+                max_doc_len_q=max_doc_len_q,
+                max_doc_len_k=max_doc_len_k,
+                local_k_slice=local_k_slice,
+                kv_cache_manager=self.kv_cache_manager,
+                sinks=self.sinks,
+                **backend_kwargs,
+            )
         if self.kv_cache_manager is not None:
             self.kv_cache_manager.update_seqlen(q.shape[1])
         return att
@@ -896,6 +904,9 @@ class Attention(SequenceMixer):
         self,
         q: torch.Tensor,
         cu_doc_lens: Optional[torch.Tensor],
+        *,
+        position_ids: Optional[torch.Tensor] = None,
+        image_span_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if not self.scalable_softmax:
             return q
@@ -904,17 +915,45 @@ class Attention(SequenceMixer):
         if self.kv_cache_manager is not None:
             raise NotImplementedError("Scalable-Softmax is not supported with KV caching")
 
-        if cu_doc_lens is None:
-            visible_lengths = torch.arange(1, q.shape[1] + 1, device=q.device)
-            visible_lengths = visible_lengths.unsqueeze(0).expand(q.shape[0], -1)
-        else:
+        pos_lengths: Optional[torch.Tensor] = None
+        if position_ids is not None:
+            pos_lengths = position_ids.to(device=q.device, dtype=torch.long) + 1
+
+        cu_lengths: Optional[torch.Tensor] = None
+        if cu_doc_lens is not None:
             boundaries = cu_doc_lens.to(device=q.device)
             token_indices = torch.arange(
                 q.shape[0] * q.shape[1], device=q.device, dtype=boundaries.dtype
             )
-            document_indices = torch.searchsorted(boundaries[1:], token_indices, right=True)
+            # Search full boundaries (starting at 0) so every token index is in bounds.
+            document_indices = torch.searchsorted(boundaries, token_indices, right=True) - 1
             document_starts = boundaries[document_indices]
-            visible_lengths = (token_indices - document_starts + 1).view(q.shape[0], q.shape[1])
+            cu_lengths = (
+                (token_indices - document_starts + 1)
+                .view(q.shape[0], q.shape[1])
+                .to(dtype=torch.long)
+            )
+
+        if pos_lengths is not None and cu_lengths is not None:
+            visible_lengths = torch.minimum(pos_lengths, cu_lengths)
+        elif pos_lengths is not None:
+            visible_lengths = pos_lengths
+        elif cu_lengths is not None:
+            visible_lengths = cu_lengths
+        else:
+            visible_lengths = torch.arange(1, q.shape[1] + 1, device=q.device, dtype=torch.long)
+            visible_lengths = visible_lengths.unsqueeze(0).expand(q.shape[0], -1)
+
+        if image_span_ids is not None:
+            # Bidirectional image spans attend up to their rightmost token; include_self=True
+            # over zeros is exact since visible_lengths >= 1.
+            span_ids = image_span_ids.to(device=q.device, dtype=torch.long)
+            span_max = visible_lengths.new_zeros((q.shape[0], q.shape[1] + 1)).scatter_reduce(
+                1, span_ids, visible_lengths, reduce="amax", include_self=True
+            )
+            visible_lengths = torch.where(
+                span_ids > 0, span_max.gather(1, span_ids), visible_lengths
+            )
 
         assert self.ssmax_scale is not None
         ssmax_scale = self.ssmax_scale
@@ -972,6 +1011,7 @@ class Attention(SequenceMixer):
         start_pos: Optional[int] = None,
         cu_doc_lens: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
+        image_span_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Project the input into per-head Q/K/V (with clip, QK norm, and RoPE applied), returning
@@ -1029,7 +1069,9 @@ class Attention(SequenceMixer):
                 q, k, start_pos, pos_sin, pos_cos, freqs_cis, cu_doc_lens, position_ids
             )
 
-        q = self._apply_scalable_softmax(q, cu_doc_lens)
+        q = self._apply_scalable_softmax(
+            q, cu_doc_lens, position_ids=position_ids, image_span_ids=image_span_ids
+        )
         return q, k, v
 
     def forward(
@@ -1049,9 +1091,7 @@ class Attention(SequenceMixer):
         or_mask: Optional[torch.Tensor] = None,
         and_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
-        flex_attn_is_image: Optional[torch.Tensor] = None,
-        flex_attn_subsegment_ids: Optional[torch.Tensor] = None,
-        flex_attn_example_ids: Optional[torch.Tensor] = None,
+        image_span_ids: Optional[torch.Tensor] = None,
         flex_attn_block_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
@@ -1087,6 +1127,7 @@ class Attention(SequenceMixer):
                     start_pos=start_pos,
                     cu_doc_lens=cu_doc_lens,
                     position_ids=position_ids,
+                    image_span_ids=image_span_ids,
                 ),
             )
         else:
@@ -1098,6 +1139,7 @@ class Attention(SequenceMixer):
                 start_pos=start_pos,
                 cu_doc_lens=cu_doc_lens,
                 position_ids=position_ids,
+                image_span_ids=image_span_ids,
             )
 
         # Optionally save Q/K/V for backward as MXFP8 to reduce the saved-activation footprint.
@@ -1128,9 +1170,6 @@ class Attention(SequenceMixer):
                 cache_leftpad=cache_leftpad,
                 or_mask=or_mask,
                 and_mask=and_mask,
-                flex_attn_is_image=flex_attn_is_image,
-                flex_attn_subsegment_ids=flex_attn_subsegment_ids,
-                flex_attn_example_ids=flex_attn_example_ids,
                 flex_attn_block_mask=flex_attn_block_mask,
             )
         self._mxfp8_saved_qkv_for_backward_last_pack_count = qkv_save_counter[0]
@@ -1411,24 +1450,15 @@ class NormalizedAttention(Attention):
         or_mask: Optional[torch.Tensor] = None,
         and_mask: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
-        flex_attn_is_image: Optional[torch.Tensor] = None,
-        flex_attn_subsegment_ids: Optional[torch.Tensor] = None,
-        flex_attn_example_ids: Optional[torch.Tensor] = None,
+        image_span_ids: Optional[torch.Tensor] = None,
         flex_attn_block_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        del image_span_ids
         if cache_leftpad:
             raise NotImplementedError(
                 "cache_leftpad is not supported for the normalized attention variant"
             )
-        if any(
-            m is not None
-            for m in (
-                flex_attn_is_image,
-                flex_attn_subsegment_ids,
-                flex_attn_example_ids,
-                flex_attn_block_mask,
-            )
-        ):
+        if flex_attn_block_mask is not None:
             raise NotImplementedError(
                 "flex attention masks are not supported for the normalized attention variant"
             )
@@ -1761,7 +1791,9 @@ class FusedAttentionV2(Attention):
         start_pos: Optional[int] = None,
         cu_doc_lens: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
+        image_span_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        del image_span_ids
         B, T, _ = x.shape
 
         qkv = self.w_qkv(x)
