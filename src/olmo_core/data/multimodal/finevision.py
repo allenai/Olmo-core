@@ -57,14 +57,21 @@ from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 from .fs_cache import maybe_cache_env
 from .message_sequence import encode_sft_example
 from .sft_common import (
+    AnnotationSampling,
+    EpochSeededExamples,
     SftMessageFormat,
     count_image_placeholders,
     decode_pil_image,
     get_example_with_skip,
     load_hf_dataset,
+    prepend_style_tag,
+    select_annotation,
     sft_example_rng,
     strip_image_placeholders,
     truncate_example,
+    validate_annotation_sampling,
+    validate_crop_config,
+    validate_max_turns_per_doc,
     validate_sft_message_format,
 )
 
@@ -253,11 +260,38 @@ class FineVisionDatasetConfig(Config):
     max_crops: int = 8
     """Max high-res crops *per image*. Rows with several images cost a multiple of this."""
 
+    p_high_res: float = 0.0
+    """Probability that a training example is cropped with :attr:`high_res_max_crops` instead of
+    :attr:`max_crops`."""
+
+    high_res_max_crops: int = 24
+
     max_images: int = 5
     """Max images per row (extra images are dropped, matching the stage-2 budget)."""
 
+    style: Optional[str] = None
+    """Optional style tag prefix (``"<style>: "``) prepended to the first user turn of each
+    branch."""
+
+    image_label_prefix: Optional[str] = None
+    """Optional per-image label prefix (e.g. ``"Page "`` -> ``"Page 1:"``, ``"Page 2:"``, ...).
+    ``None`` keeps :func:`encode_sft_example`'s default (``"Image {i+1}"`` for multi-image)."""
+
+    independent_turns: bool = False
+    """Treat each ``(user, assistant)`` turn in a row as an independent QA branch over the shared
+    image(s) rather than one sequential conversation."""
+
+    annotation_sampling: AnnotationSampling = "all"
+    """Branch layout when :attr:`independent_turns` is ``True`` (``"all"``, ``"one"``,
+    ``"documents"``, or ``"sequence"``)."""
+
+    max_turns_per_doc: Optional[int] = None
+    """With ``independent_turns=True`` and ``annotation_sampling="sequence"``, cap how many
+    independent QA turns share one document before resetting ``document_ids``."""
+
     max_sequence_length: int = 4096
     loss_token_weighting: str = "root_subsegments"
+    message_weight: Optional[float] = None
     token_ids: Molmo2TokenIds = field(default_factory=Molmo2TokenIds)
     message_format: SftMessageFormat = "qwen3"
     seed: int = 0
@@ -271,11 +305,18 @@ class FineVisionDatasetConfig(Config):
             return self.dataset_path
         return os.path.join(self.root, self.config_name)
 
+    def validate(self) -> None:
+        validate_sft_message_format(self.message_format)
+        validate_crop_config(self.max_crops, self.p_high_res, self.high_res_max_crops)
+        validate_annotation_sampling(self.annotation_sampling, self.loss_token_weighting)
+        validate_max_turns_per_doc(self.max_turns_per_doc, self.annotation_sampling)
+
     def build(self, tokenizer) -> "FineVisionDataset":
         """Construct the dataset.
 
         :param tokenizer: A Molmo2 chat tokenizer.
         """
+        self.validate()
         return FineVisionDataset(self, tokenizer)
 
 
@@ -286,13 +327,13 @@ class VisualWebInstructDatasetConfig(FineVisionDatasetConfig):
     config_name: str = "visualwebinstruct(filtered)"
 
 
-class FineVisionDataset:
+class FineVisionDataset(EpochSeededExamples):
     """Map-style dataset yielding packed FineVision instruction examples."""
 
     content_fingerprint_version = "finevision-runtime-v1"
 
     def __init__(self, config: FineVisionDatasetConfig, tokenizer):
-        validate_sft_message_format(config.message_format)
+        config.validate()
         self.config = config
         self.tokenizer = tokenizer
 
@@ -392,6 +433,20 @@ class FineVisionDataset:
             "selected_rows": len(selected),
             "selection_sha256": selection_sha256,
         }
+        # Include optional/extended controls when non-default so v1 fingerprints stay stable.
+        for key, default in (
+            ("p_high_res", 0.0),
+            ("high_res_max_crops", 24),
+            ("style", None),
+            ("image_label_prefix", None),
+            ("independent_turns", False),
+            ("annotation_sampling", "all"),
+            ("max_turns_per_doc", None),
+            ("message_weight", None),
+        ):
+            val = getattr(cfg, key)
+            if val != default:
+                payload[key] = val
         canonical = json.dumps(
             payload,
             sort_keys=True,
@@ -473,8 +528,9 @@ class FineVisionDataset:
             raise ValueError(f"FineVision image row {index} is not a list")
         return tuple(raw)
 
-    def _build(self, i: int, epoch: int = 0) -> Dict[str, np.ndarray]:
+    def _build(self, i: int, epoch: Optional[int] = None) -> Dict[str, np.ndarray]:
         cfg = self.config
+        resolved_epoch = self.resolve_epoch(epoch)
         row = self._row(i)
         raw_images = row.get(cfg.images_column) or []
         has_image = any(image is not None for image in raw_images)
@@ -488,24 +544,60 @@ class FineVisionDataset:
             raise ValueError("no usable (user, assistant) turn in row")
 
         pil_images = [decode_pil_image(im) for im in raw_images if im is not None]
+        if cfg.max_images is not None:
+            pil_images = pil_images[: cfg.max_images]
 
-        # One sequential conversation branch (turn k attends earlier turns).
+        image_labels = (
+            [f"{cfg.image_label_prefix}{k + 1}:" for k in range(len(pil_images))]
+            if cfg.image_label_prefix is not None and pil_images
+            else None
+        )
+
+        branch_kwargs: Dict[str, Any] = {}
+        if cfg.independent_turns:
+            if cfg.annotation_sampling == "one" and len(turns) > 1:
+                k = select_annotation(cfg.seed, i, resolved_epoch, len(turns))
+                turns = [turns[k]]
+            encoded_turns: Any = [(prepend_style_tag(cfg.style, u), a) for u, a in turns]
+            as_docs = cfg.annotation_sampling == "documents"
+            as_seq = cfg.annotation_sampling == "sequence"
+            branch_kwargs = dict(
+                branches_as_documents=as_docs,
+                branches_as_sequence=as_seq,
+                max_branches_per_doc=cfg.max_turns_per_doc,
+                document_token_budget=cfg.max_sequence_length if (as_docs or as_seq) else None,
+            )
+        else:
+            if cfg.style:
+                u0, a0 = turns[0]
+                turns[0] = (prepend_style_tag(cfg.style, u0), a0)
+            # One sequential conversation branch (turn k attends earlier turns).
+            encoded_turns = [turns]
+
         seq = encode_sft_example(
             self.tokenizer,
             pil_images,
-            [turns],
+            encoded_turns,
             max_crops=cfg.max_crops,
             max_images=cfg.max_images,
+            image_labels=image_labels,
+            p_high_res=cfg.p_high_res,
+            high_res_max_crops=cfg.high_res_max_crops,
             loss_token_weighting=cfg.loss_token_weighting,
+            message_weight=cfg.message_weight,
             token_ids=cfg.token_ids,
             message_format=cfg.message_format,
-            shuffle_rng=sft_example_rng(cfg.seed, i, epoch, cfg.message_format),
+            shuffle_rng=sft_example_rng(cfg.seed, i, resolved_epoch, cfg.message_format),
+            **branch_kwargs,
         )
         original_length = len(seq["input_ids"]) if cfg.strict_annotations else None
         example = truncate_example(
             seq,
             cfg.max_sequence_length,
             image_token_ids=cfg.token_ids.image_token_ids,
+            recompute_root_subsegments=(
+                cfg.independent_turns and cfg.loss_token_weighting == "root_subsegments"
+            ),
         )
         if cfg.strict_annotations:
             assert original_length is not None
@@ -519,9 +611,10 @@ class FineVisionDataset:
     def __getitem__(self, index: int) -> Dict[str, np.ndarray]:
         """Build the example at ``index``, skipping ahead over unusable rows.
 
-        See :func:`~olmo_core.data.multimodal.sft_common.get_example_with_skip`.
+        Uses the epoch last set via :meth:`set_epoch` (default ``0``). See
+        :func:`~olmo_core.data.multimodal.sft_common.get_example_with_skip`.
         """
-        return self.get(index, 0)
+        return self.get(index, self._epoch)
 
     def get(self, index: int, epoch: int = 0) -> Dict[str, np.ndarray]:
         """Build one example with epoch-aware augmentation and deterministic bad-row skips."""
