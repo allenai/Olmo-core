@@ -720,13 +720,33 @@ def _build_multimodal_ddp_train_module_for_checkpoint(
     *,
     freeze_vision: bool = True,
     freeze_lm_head: bool = False,
+    freeze_lm_head_all: bool = False,
     freeze_lm_blocks: bool = False,
+    freeze_lm_embedding_norm: bool = False,
+    ep_degree: Optional[int] = 2,
+    compile_model: bool = False,
+    recompute_each_block: bool = False,
+    eval_only: bool = False,
+    train_embedding_rows: Optional[list[int]] = None,
+    diagnostics_interval: Optional[int] = None,
+    group_overrides: Optional[list[OptimGroupOverride]] = None,
+    clip_grad_norm_by_scheduler_group: bool = False,
 ):
-    model = _tiny_multimodal_model_config(dtype=DType.bfloat16).build(init_device="meta")
+    model_cfg = _tiny_multimodal_model_config(dtype=DType.bfloat16)
+    if recompute_each_block:
+        model_cfg = dataclasses.replace(
+            model_cfg,
+            lm=dataclasses.replace(model_cfg.lm, recompute_each_block=True),
+        )
+    model = model_cfg.build(init_device="meta")
     freeze_params = []
     if freeze_vision:
         freeze_params.append("vision.*")
-    if freeze_lm_head:
+    if freeze_lm_embedding_norm:
+        freeze_params.append("lm.embedding_norm.*")
+    if freeze_lm_head_all:
+        freeze_params.append("lm.lm_head.*")
+    elif freeze_lm_head:
         freeze_params.append("lm.lm_head.w_out.weight")
     if freeze_lm_blocks:
         freeze_params.append("lm.blocks.*")
@@ -735,12 +755,21 @@ def _build_multimodal_ddp_train_module_for_checkpoint(
         max_sequence_length=8,
         # The multimodal train module needs its optimizer for partial master syncs
         # (reset_image_token_rows, vision loads).
-        optim=MultimodalOLMoDDPOptimizerConfig(lr=1e-3),
+        optim=MultimodalOLMoDDPOptimizerConfig(
+            lr=1e-3,
+            group_overrides=group_overrides,
+            clip_grad_norm_by_scheduler_group=clip_grad_norm_by_scheduler_group,
+        ),
+        compile_model=compile_model,
         freeze_params=freeze_params or None,
+        train_embedding_rows=train_embedding_rows,
+        diagnostics_interval=diagnostics_interval,
         dp_config=TransformerDataParallelConfig(name=DataParallelType.ddp),
-        ep_config=TransformerExpertParallelConfig(degree=2),
+        ep_config=(
+            TransformerExpertParallelConfig(degree=ep_degree) if ep_degree is not None else None
+        ),
     )
-    return config.build(model, device=torch.device("cuda"))
+    return config.build(model, device=torch.device("cuda"), eval_only=eval_only)
 
 
 def _run_native_checkpoint_into_multimodal(native_dir, hybrid_dir):
@@ -782,15 +811,6 @@ def _run_native_checkpoint_into_multimodal(native_dir, hybrid_dir):
     for name, param in unfrozen_model.connector.named_parameters():
         torch.testing.assert_close(param, unfrozen_connector_before[name], rtol=0, atol=0)
     unfrozen_hybrid._require_optimizer()._check_model_param_main_param_the_same()
-
-    # Frozen expert weights under expert parallelism are a documented limitation of this
-    # layer: expert sharding re-creates them as trainable parameters, so a model whose freeze
-    # patterns cover the routed experts is refused at construction.
-    with pytest.raises(NotImplementedError, match="frozen expert-parallel"):
-        _build_multimodal_ddp_train_module_for_checkpoint(
-            freeze_lm_head=True,
-            freeze_lm_blocks=True,
-        )
 
     hybrid = _build_multimodal_ddp_train_module_for_checkpoint(freeze_lm_head=True)
     multimodal = hybrid.multimodal_model
@@ -918,6 +938,249 @@ def test_native_checkpoint_loads_into_multimodal_and_roundtrips(tmp_path):
         backend="nccl",
         start_method="spawn",
         func_args=(str(tmp_path / "native"), str(tmp_path / "hybrid")),
+    )
+
+
+def _run_frozen_ep_bridge_lifecycle(native_dir, bridge_dir):
+    rank = dist.get_rank()
+
+    # 1. Save a native EP=2 text checkpoint with distinct per-EP-rank expert weights.
+    native = _build_ddp_train_module_for_checkpoint(ep_degree=2)
+    native_model = getattr(native.model_parts[0], "module", native.model_parts[0])
+    native_optim = native._require_optimizer()
+    assert native.moe_mesh is not None
+    ep_mp_rank = native.moe_mesh["ep_mp"].get_local_rank()
+    with torch.no_grad():
+        expert_idx = 0
+        for group in native_optim.param_groups:
+            for name, param in group["named_params"].items():
+                if ".routed_experts.w_" not in name:
+                    continue
+                # Small distinct values keep training steps well-conditioned while uniquely
+                # identifying every rank/layer/weight shard.
+                for local_e in range(param.shape[0]):
+                    val = 0.02 * (ep_mp_rank + 1) + 0.005 * (expert_idx + 1) + 0.001 * local_e
+                    param[local_e].fill_(val)
+                expert_idx += 1
+    assert expert_idx > 0
+    native_optim._copy_model_params_to_main_params()
+    expected_lm = {name: param.detach().clone() for name, param in native_model.named_parameters()}
+    native.save_state_dict_direct(native_dir)
+
+    # 2. Build a Bridge train module with frozen EP routed experts, compile + recompute enabled.
+    bridge = _build_multimodal_ddp_train_module_for_checkpoint(
+        freeze_vision=True,
+        freeze_lm_embedding_norm=True,
+        freeze_lm_blocks=True,
+        freeze_lm_head_all=True,
+        ep_degree=2,
+        compile_model=True,
+        recompute_each_block=True,
+        train_embedding_rows=[120, 121],
+        diagnostics_interval=1,
+        group_overrides=[
+            OptimGroupOverride(params=["*connector.*"], opts={"scheduler_name": "connector"}),
+            OptimGroupOverride(
+                params=["*lm.embeddings.weight"], opts={"scheduler_name": "embeddings"}
+            ),
+        ],
+        clip_grad_norm_by_scheduler_group=True,
+    )
+    bridge_model = bridge.multimodal_model
+    bridge_optim = bridge._require_multimodal_optimizer()
+    routed_params = [
+        (name, param)
+        for name, param in bridge_model.lm.named_parameters()
+        if ".routed_experts." in name
+    ]
+    assert routed_params
+    assert all(not param.requires_grad for _, param in routed_params)
+    assert all(group["pg"] != "ep_dp" for group in bridge_optim.param_groups)
+    assert not any(
+        ".routed_experts." in name
+        for group in bridge_optim.param_groups
+        for name in group["named_params"]
+    )
+    ddp_wrapper = bridge.model_parts[0]
+    assert all(
+        bucket.process_group is not bridge.ep_dp_group or bridge.ep_dp_group is bridge.dp_group
+        for bucket in ddp_wrapper._grad_buckets
+    )
+    assert all(
+        not any(p is param for _, param in routed_params)
+        for bucket in ddp_wrapper._grad_buckets
+        for p in bucket.params
+    )
+
+    connector_before_load = {
+        name: param.detach().clone() for name, param in bridge_model.connector.named_parameters()
+    }
+    with torch.no_grad():
+        for param in bridge_model.lm.parameters():
+            param.zero_()
+    bridge.load_state_dict_direct(native_dir, load_optim_state=False)
+    for name, param in bridge_model.lm.named_parameters():
+        torch.testing.assert_close(param, expected_lm[name], rtol=0, atol=0)
+    for name, param in bridge_model.connector.named_parameters():
+        torch.testing.assert_close(param, connector_before_load[name], rtol=0, atol=0)
+    bridge_optim._check_model_param_main_param_the_same()
+
+    # 3. Run 2 real Bridge training steps: grads must flow through frozen EP experts into the
+    #    connector and image embedding rows while every frozen EP expert stays bit-exact fixed.
+    connector_before_train = {
+        name: param.detach().clone() for name, param in bridge_model.connector.named_parameters()
+    }
+    embedding_before_train = bridge_model.lm.embeddings.weight.detach().clone()
+    frozen_before_train = {
+        name: param.detach().clone()
+        for name, param in bridge_model.named_parameters()
+        if not param.requires_grad
+    }
+    trainer = _LossTrainerStub()
+    bridge._trainer = trainer  # type: ignore[assignment]
+    for step in range(2):
+        trainer.global_step = step + 1
+        batch = _uneven_image_batch(rank)
+        bridge.zero_grads()
+        bridge.train_batch(batch)
+        bridge.optim_step()
+        assert torch.isfinite(trainer.metrics["train/CE loss"])
+        assert set(bridge_optim.latest_clip_group_grad_norms) == {"connector", "embeddings"}
+        assert set(bridge_optim.latest_component_grad_norms) == {"connector", "input embeddings"}
+        assert all(
+            torch.isfinite(norm) and norm > 0
+            for norm in bridge_optim.latest_component_grad_norms.values()
+        )
+        for _, param in routed_params:
+            assert param.grad is None
+            assert getattr(param, "_main_grad_fp32", None) is None
+
+    assert any(
+        not torch.equal(param, connector_before_train[name])
+        for name, param in bridge_model.connector.named_parameters()
+    )
+    assert not torch.equal(bridge_model.lm.embeddings.weight[120], embedding_before_train[120])
+    ordinary_rows = torch.ones(bridge_model.lm.vocab_size, dtype=torch.bool, device="cuda")
+    ordinary_rows[[120, 121]] = False
+    torch.testing.assert_close(
+        bridge_model.lm.embeddings.weight[ordinary_rows],
+        embedding_before_train[ordinary_rows],
+        rtol=0,
+        atol=0,
+    )
+    for name, param in bridge_model.named_parameters():
+        if not param.requires_grad:
+            torch.testing.assert_close(param, frozen_before_train[name], rtol=0, atol=0)
+
+    # 4. Save Bridge checkpoint: frozen EP experts must be written with full global shapes and
+    #    no optimizer entries.
+    saved_bridge = {name: param.detach().clone() for name, param in bridge_model.named_parameters()}
+    saved_bridge_optim_states = {
+        key: val.to_local().detach().clone() for key, val in bridge_optim.states.items()
+    }
+    bridge.save_state_dict_direct(bridge_dir)
+    bridge_meta = RemoteFileSystemReader(bridge_dir).read_metadata().state_dict_metadata
+    assert not any(".routed_experts." in key and key.endswith(".main") for key in bridge_meta)
+    for name, param in routed_params:
+        key = f"frozen_model.lm.{name}"
+        assert key in bridge_meta
+        expected_global_shape = (param.shape[0] * 2, *param.shape[1:])
+        assert tuple(bridge_meta[key].size) == expected_global_shape
+
+    # 5. Full Bridge resume (including optimizer moments) restores every frozen EP expert shard
+    #    and every FP32 optimizer state bit-exact.
+    with torch.no_grad():
+        for param in bridge_model.parameters():
+            param.fill_(-0.75)
+        for state_dt in bridge_optim.states.values():
+            state_dt.to_local().zero_()
+    bridge.load_state_dict_direct(bridge_dir, load_optim_state=True)
+    for name, param in bridge_model.named_parameters():
+        torch.testing.assert_close(param, saved_bridge[name], rtol=0, atol=0)
+    for key, saved_state in saved_bridge_optim_states.items():
+        torch.testing.assert_close(bridge_optim.states[key].to_local(), saved_state, rtol=0, atol=0)
+
+    # 6. Unfreeze in Joint (EP=2, model-only load): restores every EP expert into both model
+    #    params and FP32 ep_dp optimizer masters, then updates experts on a Joint training step.
+    joint = _build_multimodal_ddp_train_module_for_checkpoint(
+        freeze_vision=False,
+        freeze_lm_blocks=False,
+        freeze_lm_head=True,
+        ep_degree=2,
+    )
+    joint_model = joint.multimodal_model
+    joint_optim = joint._require_multimodal_optimizer()
+    with torch.no_grad():
+        for param in joint_model.parameters():
+            param.fill_(-0.5)
+    joint.load_state_dict_direct(bridge_dir, load_optim_state=False)
+    for name, param in joint_model.named_parameters():
+        torch.testing.assert_close(param, saved_bridge[name], rtol=0, atol=0)
+    # Newly unfrozen params (including all ep_dp routed experts) were resynced from BF16
+    # frozen_model.* entries into FP32 masters, so they match their masters exactly; already-
+    # trained Bridge params retain their full FP32 masters and round bit-exact to BF16.
+    newly_unfrozen_names = {
+        name
+        for group in joint_optim.param_groups
+        for name in group["named_params"]
+        if f"{name}.main" not in saved_bridge_optim_states
+    }
+    assert any(".routed_experts." in name for name in newly_unfrozen_names)
+    joint_optim._check_model_param_main_param_the_same(newly_unfrozen_names)
+    for key, saved_state in saved_bridge_optim_states.items():
+        if key.endswith(".main"):
+            torch.testing.assert_close(
+                joint_optim.states[key].to_local(), saved_state, rtol=0, atol=0
+            )
+
+    joint_routed_before = {
+        name: param.detach().clone()
+        for name, param in joint_model.lm.named_parameters()
+        if ".routed_experts." in name
+    }
+    joint._trainer = _LossTrainerStub()  # type: ignore[assignment]
+    joint.zero_grads()
+    joint.train_batch(_uneven_image_batch(rank))
+    joint.optim_step()
+    assert any(
+        not torch.equal(param, joint_routed_before[name])
+        for name, param in joint_model.lm.named_parameters()
+        if ".routed_experts." in name
+    )
+
+    # 7. Cross-EP eval load (EP=2 Bridge checkpoint -> EP=1 eval_only): gathers ALL expert shards.
+    eval_module = _build_multimodal_ddp_train_module_for_checkpoint(
+        freeze_vision=False,
+        freeze_lm_blocks=False,
+        freeze_lm_head=False,
+        ep_degree=None,
+        eval_only=True,
+    )
+    eval_model = eval_module.multimodal_model
+    with torch.no_grad():
+        for param in eval_model.parameters():
+            param.zero_()
+    eval_module.load_state_dict_direct(bridge_dir)
+    ep_mp_group = bridge.moe_mesh["ep_mp"].get_group()
+    for name, param in eval_model.lm.named_parameters():
+        bridge_tensor = saved_bridge[f"lm.{name}"]
+        if ".routed_experts." in name:
+            gathered = [torch.empty_like(bridge_tensor) for _ in range(2)]
+            dist.all_gather(gathered, bridge_tensor, group=ep_mp_group)
+            expected_full = torch.cat(gathered, dim=0)
+            torch.testing.assert_close(param, expected_full, rtol=0, atol=0)
+        else:
+            torch.testing.assert_close(param, bridge_tensor, rtol=0, atol=0)
+
+
+@requires_multi_gpu
+def test_frozen_ep_bridge_train_checkpoint_unfreeze_and_eval_roundtrip(tmp_path):
+    run_distributed_test(
+        _run_frozen_ep_bridge_lifecycle,
+        world_size=2,
+        backend="nccl",
+        start_method="spawn",
+        func_args=(str(tmp_path / "native"), str(tmp_path / "bridge")),
     )
 
 

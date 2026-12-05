@@ -35,7 +35,8 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dist_cp
 import torch.distributed.checkpoint.state_dict as dist_cp_sd
-from torch.distributed.checkpoint.metadata import Metadata
+from torch.distributed.checkpoint.metadata import Metadata, TensorStorageMetadata
+from torch.distributed.tensor import DTensor, Replicate, Shard
 from torch.optim import Optimizer
 
 from olmo_core.aliases import PathOrStr
@@ -61,6 +62,7 @@ from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.functional import weighted_cross_entropy_loss
 from olmo_core.nn.lm_head import LMOutputWithLoss
 from olmo_core.optim import OptimConfig
+from olmo_core.optim.moe_optimizer import _is_fp8_only_expert_anchor_param
 from olmo_core.optim.multimodal_optimizer import MultimodalOLMoDDPOptimizer
 from olmo_core.optim.scheduler import Scheduler
 from olmo_core.utils import get_default_device, move_to_device, warn_once
@@ -948,9 +950,9 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
         self._load_metadata: Optional[Metadata] = None
         super().__init__(model, *args, **kwargs)
 
-        # Expert parallelism re-creates the routed experts' parameters while it shards them, as
-        # trainable parameters, so a freeze pattern that covers them no longer holds. Refuse it
-        # instead of training "frozen" experts.
+        # Keep freeze_params as a strict invariant after parallelism, materialization, and
+        # optimizer setup (for example, catching any parameter recreated as trainable or an
+        # fp8_only_params weight store that remains optimizer-owned).
         if self.freeze_params:
             unfrozen = [
                 name
@@ -958,11 +960,19 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
                 if param.requires_grad
                 and any(fnmatch(name, pattern) for pattern in self.freeze_params)
             ]
+            if self.optim is not None:
+                for group in self.optim.param_groups:
+                    for name in group["named_params"]:
+                        stripped = self._strip_wrapper_prefixes(name)
+                        if stripped not in unfrozen and any(
+                            fnmatch(stripped, pattern) for pattern in self.freeze_params
+                        ):
+                            unfrozen.append(stripped)
             if unfrozen:
                 raise NotImplementedError(
-                    "Training with frozen expert-parallel expert weights is not supported: expert "
-                    f"sharding made {len(unfrozen)} frozen parameter(s) trainable again, e.g. "
-                    f"{unfrozen[:3]}; freeze them with expert parallelism off"
+                    f"freeze_params left {len(unfrozen)} matched parameter(s) trainable "
+                    f"(e.g. {unfrozen[:3]}); freezing fp8_only_params weight stores or "
+                    "parameters recreated as trainable is not supported"
                 )
 
         # Every rank holds the whole vision encoder and its own sequences (no TP, CP or PP here),
@@ -1659,25 +1669,87 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
 
     # -- checkpoints --------------------------------------------------------------------------
 
+    def _ep_sharded_param_ids(self) -> Set[int]:
+        """Collect ``id(param)`` for parameters owned by EP-sharded modules."""
+        ep_param_ids: Set[int] = set()
+        for model_part in getattr(self, "model_parts", ()):
+            modules_fn = getattr(model_part, "modules", None)
+            if not callable(modules_fn):
+                continue
+            for module in modules_fn():
+                if getattr(module, "_ep_sharded", False):
+                    for _, param in module.named_parameters(recurse=True):
+                        ep_param_ids.add(id(param))
+        return ep_param_ids
+
+    def _wrap_ep_param_for_dcp(
+        self,
+        name: str,
+        param: torch.nn.Parameter,
+        *,
+        flat: bool,
+        checkpoint_key: Optional[str] = None,
+    ) -> torch.Tensor:
+        """Wrap an EP-sharded parameter as a global ``[Replicate(), Shard(0)]`` DTensor for DCP."""
+        world_mesh = getattr(self, "world_mesh", None)
+        moe_mesh = world_mesh.get("moe") if isinstance(world_mesh, dict) else None
+        if moe_mesh is None:
+            raise RuntimeError(
+                f"Cannot checkpoint EP-sharded parameter '{name}' without an initialized "
+                "'moe' device mesh."
+            )
+        if not param.data.is_contiguous():
+            raise RuntimeError(f"Cannot checkpoint non-contiguous EP-sharded parameter '{name}'.")
+        ep_mp_size = moe_mesh["ep_mp"].size()
+        if flat:
+            local_tensor = param.data.view(-1)
+            global_shape: Tuple[int, ...] = (local_tensor.numel() * ep_mp_size,)
+        else:
+            local_tensor = param.data
+            if local_tensor.ndim == 0:
+                raise RuntimeError(f"Cannot checkpoint scalar EP-sharded parameter '{name}'.")
+            global_shape = (local_tensor.shape[0] * ep_mp_size, *local_tensor.shape[1:])
+
+        if checkpoint_key is not None and self._load_metadata is not None:
+            tensor_meta = self._load_metadata.state_dict_metadata.get(checkpoint_key)
+            if (
+                isinstance(tensor_meta, TensorStorageMetadata)
+                and tuple(tensor_meta.size) != global_shape
+            ):
+                raise RuntimeError(
+                    f"Cannot load checkpoint tensor '{checkpoint_key}' for EP-sharded parameter "
+                    f"'{name}': checkpoint has shape {tuple(tensor_meta.size)}, but local shape "
+                    f"{tuple(local_tensor.shape)} across EP-MP size {ep_mp_size:,d} expects "
+                    f"global shape {global_shape}."
+                )
+
+        return DTensor.from_local(
+            local_tensor,
+            device_mesh=moe_mesh["ep_dp", "ep_mp"],
+            placements=[Replicate(), Shard(0)],
+            shape=global_shape,
+            stride=self._contiguous_stride(global_shape),
+            run_check=False,
+        )
+
     def _frozen_model_param_state_dict(self) -> Dict[str, torch.Tensor]:
         """Map every frozen parameter to its stable ``frozen_model.<name>`` checkpoint key."""
+        ep_param_ids = self._ep_sharded_param_ids()
         frozen_state: Dict[str, torch.Tensor] = {}
         for model_part in self.model_parts:
             for name, param in model_part.named_parameters():
-                if param.requires_grad:
+                if param.requires_grad or _is_fp8_only_expert_anchor_param(param):
                     continue
-                if self.ep_enabled and ".routed_experts." in name:
-                    raise NotImplementedError(
-                        "Checkpointing frozen expert-parallel expert weights is not supported; "
-                        "train the experts or disable expert parallelism"
-                    )
                 key = self._FROZEN_MODEL_PARAM_KEY_PREFIX + self._strip_wrapper_prefixes(name)
                 if key in frozen_state:
                     raise RuntimeError(
                         f"Duplicate frozen parameter checkpoint key '{key}'; parameter names "
                         "collide across model parts."
                     )
-                frozen_state[key] = param.data
+                if id(param) in ep_param_ids:
+                    frozen_state[key] = self._wrap_ep_param_for_dcp(name, param, flat=False)
+                else:
+                    frozen_state[key] = param.data
         return frozen_state
 
     def save_state_dict_direct(
@@ -1797,6 +1869,8 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
         state: Dict[str, torch.nn.Parameter] = {}
         for model_part in self.model_parts:
             for name, param in model_part.named_parameters():
+                if _is_fp8_only_expert_anchor_param(param):
+                    continue
                 stable_key = self._FROZEN_MODEL_PARAM_KEY_PREFIX + self._strip_wrapper_prefixes(
                     name
                 )
@@ -1816,12 +1890,18 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
         self, checkpoint_keys: Collection[str]
     ) -> Dict[str, torch.Tensor]:
         """Map checkpointed frozen parameters onto the tensors that receive them in place."""
-        return {
-            key: param.data.view(-1) if key.endswith(".main") else param
-            for key, param in self._frozen_checkpoint_model_param_state_dict_for_load(
-                checkpoint_keys
-            ).items()
-        }
+        ep_param_ids = self._ep_sharded_param_ids()
+        state: Dict[str, torch.Tensor] = {}
+        for key, param in self._frozen_checkpoint_model_param_state_dict_for_load(
+            checkpoint_keys
+        ).items():
+            if id(param) in ep_param_ids:
+                state[key] = self._wrap_ep_param_for_dcp(
+                    key, param, flat=key.endswith(".main"), checkpoint_key=key
+                )
+            else:
+                state[key] = param.data.view(-1) if key.endswith(".main") else param
+        return state
 
     def _optimizer_state_dict_for_load(
         self, state_dict: Dict[str, Any], checkpoint_keys: Set[str]
@@ -1936,8 +2016,24 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
         if self._load_resync_names:
             optim = self._require_multimodal_optimizer()
             optim._copy_model_params_to_main_params(set(self._load_resync_names))
+            ep_dp_names = {
+                name
+                for group in optim.param_groups
+                if group.get("pg") == "ep_dp"
+                for name in group["named_params"]
+            }
             for name in self._load_resync_names:
-                out[f"{name}.main"] = optim.states[f"{name}.main"]
+                main_state = optim.states[f"{name}.main"]
+                out[f"{name}.main"] = (
+                    optim._ep_dp_state_to_checkpoint(main_state)
+                    if name in ep_dp_names
+                    else main_state
+                )
+        if self._load_in_place_keys:
+            for model_part in getattr(self, "model_parts", ()):
+                refresh = getattr(model_part, "refresh_rowwise_fp8_cache", None)
+                if callable(refresh):
+                    refresh()
         self._load_key_map = {}
         self._load_deferred = {}
         self._load_in_place_keys = set()
