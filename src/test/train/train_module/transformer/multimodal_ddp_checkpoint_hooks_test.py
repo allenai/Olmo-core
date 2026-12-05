@@ -16,6 +16,8 @@ from torch.distributed.checkpoint.metadata import (
     TensorStorageMetadata,
 )
 
+from olmo_core.config import DType
+from olmo_core.nn.moe.v2.routed_experts import RoutedExperts
 from olmo_core.optim.multimodal_optimizer import MultimodalOLMoDDPOptimizer
 from olmo_core.train.train_module.transformer.multimodal_train_module import (
     MultimodalOLMoDDPTrainModule,
@@ -134,15 +136,103 @@ def test_parameters_frozen_at_save_time_are_reloaded_and_resynchronized():
     assert set(after) == {"module.lm.blocks.0.w.main", "module.lm.blocks.1.w.main"}
 
 
-def test_frozen_parameters_are_saved_under_stable_keys_and_ep_experts_are_rejected():
+def test_frozen_parameters_are_saved_under_stable_keys_and_ep_requires_moe_mesh():
     module, named, _, _ = _module({"module.lm.blocks.0.w": True, "module.lm.lm_head.w": False})
     frozen = module._frozen_model_param_state_dict()
     assert list(frozen) == ["frozen_model.lm.lm_head.w"]
     assert frozen["frozen_model.lm.lm_head.w"].data_ptr() == named["module.lm.lm_head.w"].data_ptr()
 
-    module, _, _, _ = _module({"module.lm.blocks.0.routed_experts.w": False}, ep=True)
-    with pytest.raises(NotImplementedError, match="frozen expert-parallel"):
+    ep_child = torch.nn.Module()
+    ep_child.w_up_gate = torch.nn.Parameter(torch.zeros(2, 4, 4), requires_grad=False)
+    ep_child._ep_sharded = True
+    root = torch.nn.Module()
+    root.routed_experts = ep_child
+    module.model_parts = [root]
+    module._ep_config = object()
+    module.world_mesh = {"moe": None}
+    with pytest.raises(RuntimeError, match="without an initialized 'moe' device mesh"):
         module._frozen_model_param_state_dict()
+
+
+def test_routed_experts_apply_ep_preserves_requires_grad():
+    class _FakeMesh:
+        def __getitem__(self, key):
+            if key == "ep_mp":
+                return SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 0)
+            return SimpleNamespace(key=key)
+
+    for bias in (False, True):
+        experts = RoutedExperts(
+            d_model=8, hidden_size=16, num_experts=4, bias=bias, dtype=DType.bfloat16
+        )
+        experts.requires_grad_(False)
+        experts.apply_ep(_FakeMesh())  # type: ignore[arg-type]
+        assert experts._ep_sharded is True
+        assert experts.w_up_gate.shape == (2, 32, 8)
+        assert not experts.w_up_gate.requires_grad
+        assert not experts.w_down.requires_grad
+        if bias:
+            assert experts.b_up_gate is not None and not experts.b_up_gate.requires_grad
+            assert experts.b_down is not None and not experts.b_down.requires_grad
+
+
+def test_unfrozen_ep_dp_parameters_resync_via_ep_checkpoint_view_and_refresh_fp8_cache():
+    module, named, optim, synced = _module(
+        {
+            "module.lm.blocks.0.w": True,
+            "module.lm.blocks.0.routed_experts.w_up_gate": True,
+            "module.lm.lm_head.w": False,
+        }
+    )
+    refreshed = []
+    module.model_parts = [
+        SimpleNamespace(
+            named_parameters=lambda: list(named.items()),
+            refresh_rowwise_fp8_cache=lambda: refreshed.append(True),
+        )
+    ]
+    optim.param_groups = [
+        {"pg": "dp", "named_params": {"module.lm.blocks.0.w": named["module.lm.blocks.0.w"]}},
+        {
+            "pg": "ep_dp",
+            "named_params": {
+                "module.lm.blocks.0.routed_experts.w_up_gate": named[
+                    "module.lm.blocks.0.routed_experts.w_up_gate"
+                ]
+            },
+        },
+    ]
+    dp_master = torch.zeros(4)
+    ep_master = torch.ones(4)
+    ep_ckpt_view = torch.full((4,), 2.0)
+    optim.states["module.lm.blocks.0.w.main"] = dp_master
+    optim.states["module.lm.blocks.0.routed_experts.w_up_gate.main"] = ep_master
+    converted = []
+
+    def _to_ckpt(state):
+        converted.append(state)
+        return ep_ckpt_view
+
+    optim._ep_dp_state_to_checkpoint = _to_ckpt
+
+    checkpoint_keys = {
+        "frozen_model.lm.blocks.0.w",
+        "frozen_model.lm.blocks.0.routed_experts.w_up_gate",
+        "frozen_model.lm.lm_head.w",
+    }
+    state = {
+        "module.lm.blocks.0.w.main": torch.zeros(1),
+        "module.lm.blocks.0.routed_experts.w_up_gate.main": torch.ones(1),
+    }
+
+    to_load = module._optimizer_state_dict_for_load(state, checkpoint_keys)
+    after = module._optimizer_state_dict_after_load(to_load)
+
+    assert synced == [{"module.lm.blocks.0.w", "module.lm.blocks.0.routed_experts.w_up_gate"}]
+    assert converted == [ep_master]
+    assert after["module.lm.blocks.0.w.main"] is dp_master
+    assert after["module.lm.blocks.0.routed_experts.w_up_gate.main"] is ep_ckpt_view
+    assert refreshed == [True]
 
 
 def test_model_checkpoint_keys_resolve_with_and_without_the_lm_prefix():

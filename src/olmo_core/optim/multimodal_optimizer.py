@@ -275,7 +275,7 @@ class MultimodalOLMoDDPOptimizer(OLMoDDPOptimizer):
                     continue
                 if self.should_maintain_fp32_main_param:
                     assign_full_tensor_to_dtensor(
-                        dst=self.states[f"{name}.main"],
+                        dst=self._ensure_local_state_storage(f"{name}.main"),
                         src=param.data.float().reshape(-1),
                     )
                 copied.add(name)
