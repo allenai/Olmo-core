@@ -25,6 +25,7 @@ from typing import Any, Dict, Literal, Optional
 import numpy as np
 
 from olmo_core.config import Config
+from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_tokens import (
     N_PATCHES_SQ,
     PATCH_DIM,
@@ -35,15 +36,23 @@ from olmo_core.nn.vision.molmo2_tokens import (
 
 from .grounding import normalize_points, pointing_answer
 from .message_sequence import encode_sft_example
+from .paths import PIXMO_DATASETS
 from .qwen3_layout import branch_context_ids, image_prefix_ids
 from .sequence_builder import build_branched_sequence
 from .sft_common import (
+    AnnotationSampling,
     SftMessageFormat,
+    select_annotation,
     sft_example_rng,
     truncate_example,
+    validate_annotation_sampling,
+    validate_max_turns_per_doc,
     validate_sft_message_format,
 )
 from .sft_formatter import SftFormatter
+
+_validate_annotation_sampling = validate_annotation_sampling
+_validate_max_turns_per_doc = validate_max_turns_per_doc
 
 __all__ = [
     "CoSynPointDataset",
@@ -58,10 +67,6 @@ __all__ = [
     "select_annotation",
 ]
 
-from olmo_core.exceptions import OLMoConfigurationError
-
-from .paths import PIXMO_DATASETS
-
 #: ``audit_result`` values mm_olmo treats as a failed audit (``PixMoPointV2._keep``,
 #: ``CoSynPointConfigV2.FAILED``).
 FAILED_AUDIT_RESULTS = frozenset({"error", "clear_error"})
@@ -70,41 +75,6 @@ _CONTENT_FINGERPRINT_DOMAIN = b"pixmo-perception-adapter-v1\0"
 _SCALAR_COUNT_PROMPT = "How many {label} are there?"
 _TOKEN_FIELDS = ("input_ids", "labels", "loss_masks", "position_ids", "token_type_ids")
 _PERCENT_POINT_CLAMP_TOLERANCE = 2.0
-_ANNOTATION_SAMPLINGS = ("all", "one", "documents")
-_ANNOTATION_STREAM = 0x0A11  # spawn-key salt keeping the selection off the augmentation stream
-
-AnnotationSampling = Literal["all", "one", "documents"]
-
-
-def _validate_annotation_sampling(value: str) -> None:
-    if value not in _ANNOTATION_SAMPLINGS:
-        raise ValueError(
-            f"annotation_sampling must be one of {_ANNOTATION_SAMPLINGS}, got {value!r}"
-        )
-
-
-def select_annotation(seed: int, index: int, epoch: int, count: int) -> int:
-    """
-    Pick one of an example's ``count`` annotations for ``annotation_sampling="one"``.
-
-    The choice is deterministic per ``(seed, index, epoch)`` and drawn from its own stream, so
-    it does not perturb the example's augmentation stream and successive epochs can pick
-    different annotations of the same image.
-
-    :param seed: The dataset seed.
-    :param index: The example index.
-    :param epoch: The source epoch.
-    :param count: The number of annotations to choose from (positive).
-
-    :returns: The selected annotation's position, in ``[0, count)``.
-    """
-    from .rng import make_random_state
-
-    if count <= 0:
-        raise ValueError("count must be positive")
-    if count == 1:
-        return 0
-    return int(make_random_state(seed, index, epoch, _ANNOTATION_STREAM).randint(count))
 
 
 def _explicit_grounding_prompt(prompt: str, *, counting: bool = False) -> str:
@@ -165,8 +135,9 @@ def _adapter_fingerprint(
         ("prompt_templates", "uber_model_v2"),
         ("system_prompt", "demo_or_style_v2"),
         ("annotation_sampling", "all"),
+        ("max_turns_per_doc", None),
     ):
-        if fingerprint_config.get(key) == default:
+        if key in fingerprint_config and fingerprint_config[key] == default:
             fingerprint_config.pop(key)
     payload: dict[str, Any] = {
         "adapter": adapter_name,
@@ -444,6 +415,8 @@ def _build_example(
     seed: int = 0,
     branch_weights: Optional[Sequence[Optional[float]]] = None,
     branches_as_documents: bool = False,
+    branches_as_sequence: bool = False,
+    max_branches_per_doc: Optional[int] = None,
 ) -> Dict[str, np.ndarray]:
     """Preprocess the image and assemble a (possibly multi-branch) pointing example.
 
@@ -489,6 +462,8 @@ def _build_example(
             message_weight=message_weight,
             shuffle_rng=rng,
             branches_as_documents=branches_as_documents,
+            branches_as_sequence=branches_as_sequence,
+            max_branches_per_doc=max_branches_per_doc,
             document_token_budget=max_sequence_length,
         )
         return _finalize_example(
@@ -504,8 +479,11 @@ def _build_example(
 
     if message_format != "qwen3":
         raise ValueError("The branch-list convention serializes the qwen3 layout only")
-    if branches_as_documents:
-        raise ValueError("branches_as_documents needs the branch-building callable convention")
+    if branches_as_documents or branches_as_sequence or max_branches_per_doc is not None:
+        raise ValueError(
+            "branches_as_documents, branches_as_sequence, and max_branches_per_doc need the "
+            "branch-building callable convention"
+        )
     import torch
 
     from olmo_core.nn.vision.molmo2_image_processor import preprocess_image_molmo2
@@ -638,11 +616,13 @@ class PixMoPointsDatasetConfig(Config):
     """Sample one style per annotation, or expose both styles as separate examples."""
     annotation_sampling: AnnotationSampling = "all"
     """``"all"`` packs every annotation of an image as sibling branches of one example;
-    ``"one"`` keeps a single annotation per example, chosen per ``(seed, index, epoch)``.
-    Language models that can only isolate whole documents (no attention masks, e.g. Kimi Delta
-    Attention) cannot train on sibling branches and need ``"one"`` or ``"documents"``, which keeps
-    every annotation, each as its own document sharing the image's crops (the vision encoder runs
-    once for all of them)."""
+    ``"one"`` keeps a single annotation per ``(seed, index, epoch)``; ``"documents"`` emits
+    each annotation as its own document sharing the image's crops; ``"sequence"`` packs
+    annotations sequentially after one image prefix. ``"documents"`` and ``"sequence"`` require
+    ``loss_token_weighting="none"``."""
+    max_turns_per_doc: Optional[int] = None
+    """With ``annotation_sampling="sequence"``, cap how many annotations appear in each document
+    before resetting ``document_ids`` and repeating the image prefix (sharing the image crops)."""
     explicit_grounding_prompts: bool = False
     """Explicitly request point coordinates, including in count-style prompts."""
     max_points: int = 60
@@ -677,7 +657,8 @@ class PixMoPointsDataset:
             raise ValueError(f"Unknown PixMo points counting mode {config.counting!r}")
         if config.both_mode not in ("per_annotation", "duplicate"):
             raise ValueError(f"Unknown PixMo points both_mode {config.both_mode!r}")
-        _validate_annotation_sampling(config.annotation_sampling)
+        _validate_annotation_sampling(config.annotation_sampling, config.loss_token_weighting)
+        _validate_max_turns_per_doc(config.max_turns_per_doc, config.annotation_sampling)
         if not isinstance(config.split, str) or not config.split:
             raise ValueError("PixMo points split must be a non-empty string")
         if config.max_points < 0 or config.max_total_points_per_example <= 0:
@@ -911,6 +892,8 @@ class PixMoPointsDataset:
             message_format=self.config.message_format,
             rng=rng,
             branches_as_documents=self.config.annotation_sampling == "documents",
+            branches_as_sequence=self.config.annotation_sampling == "sequence",
+            max_branches_per_doc=self.config.max_turns_per_doc,
         )
 
 
@@ -1183,9 +1166,13 @@ class CoSynPointDatasetConfig(Config):
     treats every question alike, which is all the v1 build allows."""
     annotation_sampling: AnnotationSampling = "all"
     """``"all"`` packs every question of an image as sibling branches of one example; ``"one"``
-    keeps a single question per example, chosen per ``(seed, index, epoch)`` (needed by language
-    models that can only isolate whole documents, e.g. Kimi Delta Attention); ``"documents"``
-    keeps every question, each as its own document sharing the image's crops."""
+    keeps a single question per ``(seed, index, epoch)``; ``"documents"`` emits each question
+    as its own document sharing the image's crops; ``"sequence"`` packs questions sequentially
+    after one image prefix. ``"documents"`` and ``"sequence"`` require
+    ``loss_token_weighting="none"``."""
+    max_turns_per_doc: Optional[int] = None
+    """With ``annotation_sampling="sequence"``, cap how many annotations appear in each document
+    before resetting ``document_ids`` and repeating the image prefix (sharing the image crops)."""
 
     def build(self, tokenizer) -> CoSynPointDataset:
         return CoSynPointDataset(self, tokenizer)
@@ -1201,7 +1188,8 @@ class CoSynPointDataset:
             raise ValueError("CoSyn Point split must be a non-empty string")
         if config.max_crops <= 0 or config.high_res_max_crops <= 0:
             raise ValueError("CoSyn crop limits must be positive")
-        _validate_annotation_sampling(config.annotation_sampling)
+        _validate_annotation_sampling(config.annotation_sampling, config.loss_token_weighting)
+        _validate_max_turns_per_doc(config.max_turns_per_doc, config.annotation_sampling)
         if not 0.0 <= config.p_high_res <= 1.0:
             raise ValueError("p_high_res must be in [0, 1]")
         if config.max_sequence_length is not None and config.max_sequence_length <= 0:
@@ -1346,4 +1334,6 @@ class CoSynPointDataset:
             message_format=self.config.message_format,
             rng=sft_example_rng(self.config.seed, i, epoch, self.config.message_format),
             branches_as_documents=cfg.annotation_sampling == "documents",
+            branches_as_sequence=cfg.annotation_sampling == "sequence",
+            max_branches_per_doc=cfg.max_turns_per_doc,
         )

@@ -102,6 +102,7 @@ def test_prompt_options_preserve_default_source_identity(config_type):
     saved.pop("prompt_templates")
     saved.pop("system_prompt")
     saved.pop("annotation_sampling", None)
+    saved.pop("max_turns_per_doc", None)
     payload = {
         "adapter": "example",
         "config": saved,

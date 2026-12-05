@@ -450,7 +450,9 @@ class SftFormatter:
             prompt, output = self._format_multi_image_points(example, rng, is_training)
             if is_training and (output is None or not str(output).strip()):
                 raise ValueError("No valid output in example")
-            return [[(prompt, cast(str, output))]]  # eval examples may have no output
+            prefix = self.style_prefix(style)
+            user_text = f"{prefix} {prompt}" if prefix and prompt else (prefix or prompt)
+            return [[(user_text, cast(str, output))]]  # eval examples may have no output
         elif "prompt" in example:
             # mm_olmo honors an explicit "prompt" before any templating
             # (data_formatter.py:1753-1755).

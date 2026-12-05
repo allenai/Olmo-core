@@ -30,8 +30,14 @@ def _multi_image_prefix_ids(
     *,
     message_format: SftMessageFormat,
     token_ids: Molmo2TokenIds,
+    image_labels: Optional[Sequence[str]] = None,
 ) -> List[int]:
-    """Build a format-specific prefix with model-specific image structural IDs."""
+    """Build a format-specific prefix with model-specific image structural IDs.
+
+    Each image is preceded by its label: ``image_labels[i]`` when given (for example
+    ``"Page 12:"`` for the pages of a document), else ``"Image {i + 1}"`` when there is more than
+    one image and nothing for a single image.
+    """
     if message_format == "qwen3":
         from .qwen3_layout import user_header_ids
 
@@ -42,8 +48,12 @@ def _multi_image_prefix_ids(
         ids = [int(tokenizer.eos_token_id)]
 
     multi = len(image_grids) > 1
+    if image_labels is not None and len(image_labels) != len(image_grids):
+        raise ValueError(f"{len(image_labels)} image labels for {len(image_grids)} images")
     for image_index, grid in enumerate(image_grids):
-        if multi:
+        if image_labels is not None:
+            ids.extend(tokenizer.encode(image_labels[image_index], add_special_tokens=False))
+        elif multi:
             ids.extend(tokenizer.encode(f"Image {image_index + 1}", add_special_tokens=False))
         resized_h, resized_w, height, width = (int(grid[i]) for i in range(4))
         ids.extend(
@@ -65,6 +75,8 @@ def encode_sft_example(
     *,
     max_crops: int = 8,
     max_images: int = 5,
+    image_labels: Optional[Sequence[str]] = None,
+    per_image_max_crops: Optional[Sequence[int]] = None,
     p_high_res: float = 0.0,
     high_res_max_crops: int = 24,
     loss_token_weighting: str = "root_subsegments_root_tokens",
@@ -74,6 +86,8 @@ def encode_sft_example(
     seed: int = 0,
     shuffle_rng: Optional[np.random.RandomState] = None,
     branches_as_documents: bool = False,
+    branches_as_sequence: bool = False,
+    max_branches_per_doc: Optional[int] = None,
     document_token_budget: Optional[int] = None,
 ) -> Dict[str, np.ndarray]:
     """Build a branched Molmo2 SFT example from (user, assistant) turn pairs.
@@ -85,16 +99,29 @@ def encode_sft_example(
     image, crops concatenated along the crop axis, and each image's pooled patch
     indices offset by the running crop-patch count.
 
+    :param image_labels: Text written before each image in place of ``"Image {i+1}"``, one per
+        image (for example the page numbers of a document's pages). Must not be longer than
+        ``max_images``.
+    :param per_image_max_crops: Crop budget of each image in place of ``max_crops``, one per
+        image, so that context pages can be read at a lower resolution than a target page.
     :param branches_as_documents: Serialize each branch as its own document (prefix + that
-        branch, exactly the single-branch example) instead of sibling branches of one shared
-        prefix, with a per-token ``document_ids`` array numbering them. The documents share the
-        image's crops: every document's pooled rows index the same crops, so the vision encoder
-        runs once for all of them. For language models that isolate packed examples only by
-        document boundaries (Kimi Delta Attention). Requires ``loss_token_weighting="none"``,
-        under which each document weights its tokens as the sibling-branch layout does.
-    :param document_token_budget: With ``branches_as_documents``, stop adding documents (in the
-        shuffled branch order) once the next would take the example past this many tokens. The
-        first document is always kept.
+        branch) instead of sibling branches of one shared prefix, with a per-token
+        ``document_ids`` array numbering them. The documents share the image's crops so the
+        vision encoder runs once. Requires ``loss_token_weighting="none"``.
+    :param branches_as_sequence: Serialize every branch after one copy of the prefix, in the
+        shuffled branch order, as a single document: each later branch follows the previous
+        branch's answer and an EOS token (opening a new user turn in ``"qwen3"`` layout), so the
+        image's tokens appear once. Every branch keeps its per-token loss weights (answer tokens
+        plus EOS), while later branches attend to earlier ones. Requires
+        ``loss_token_weighting="none"``.
+    :param max_branches_per_doc: With ``branches_as_sequence``, cap how many shuffled branches
+        are packed into a single document before resetting ``document_ids`` and repeating the
+        image prefix (still sharing the single copy of ``images`` so the vision encoder runs
+        once). ``1`` matches ``branches_as_documents``; ``None`` packs all branches into one
+        document.
+    :param document_token_budget: With ``branches_as_documents`` or ``branches_as_sequence``,
+        stop adding branches (in the shuffled branch order) once the next would take the
+        example past this many tokens. The first branch is always kept.
     """
     import torch
 
@@ -105,17 +132,25 @@ def encode_sft_example(
 
     pil_images = pil_image if isinstance(pil_image, (list, tuple)) else [pil_image]
     pil_images = list(pil_images)[:max_images]
+    for name, values in (
+        ("image_labels", image_labels),
+        ("per_image_max_crops", per_image_max_crops),
+    ):
+        if values is not None and len(values) != len(pil_images):
+            raise ValueError(f"{name} has {len(values)} entries for {len(pil_images)} images")
 
     grids = []
     crops_list = []
     pooling_list = []
     pooled_offset = 0
-    for img in pil_images:
+    for image_index, img in enumerate(pil_images):
         images_t, pooling_t, image_grid = preprocess_image_molmo2(
             img,
             dtype=torch.float32,
             device=torch.device("cpu"),
-            max_crops=max_crops,
+            max_crops=(
+                max_crops if per_image_max_crops is None else per_image_max_crops[image_index]
+            ),
             p_high_res=p_high_res,
             high_res_max_crops=high_res_max_crops,
             is_training=True,
@@ -155,6 +190,7 @@ def encode_sft_example(
         grids,
         message_format=message_format,
         token_ids=resolved_token_ids,
+        image_labels=image_labels,
     )
     multi_branch = len(branch_turns) > 1
 
@@ -193,7 +229,49 @@ def encode_sft_example(
     # (mm_olmo DatasetWithArgs.message_weight can disable root_length /
     # root_subsegments too); with_overrides handles both.
     mw = MessageWeight.from_string(loss_token_weighting).with_overrides(message_weight)
-    if branches_as_documents and len(branches) > 1:
+    if branches_as_documents and branches_as_sequence:
+        raise ValueError("branches_as_documents and branches_as_sequence are exclusive")
+    if max_branches_per_doc is not None:
+        if (
+            isinstance(max_branches_per_doc, bool)
+            or not isinstance(max_branches_per_doc, int)
+            or max_branches_per_doc < 1
+        ):
+            raise ValueError(
+                f"max_branches_per_doc must be a positive integer, got {max_branches_per_doc!r}"
+            )
+        if branches_as_documents and max_branches_per_doc != 1:
+            raise ValueError(
+                "max_branches_per_doc > 1 cannot be combined with branches_as_documents=True; "
+                "use branches_as_sequence=True"
+            )
+        if not branches_as_sequence and not branches_as_documents:
+            raise ValueError("max_branches_per_doc requires branches_as_sequence=True")
+    if branches_as_sequence and len(branches) > 1:
+        branch_context_prefix: Sequence[int] = ()
+        if message_format == "qwen3":
+            from .qwen3_layout import user_header_ids
+
+            im_end_nl = tokenizer.encode("<|im_end|>\n", add_special_tokens=False)
+            post_eos = (
+                im_end_nl[1:]
+                if im_end_nl
+                and tokenizer.eos_token_id is not None
+                and im_end_nl[0] == int(tokenizer.eos_token_id)
+                else []
+            )
+            branch_context_prefix = post_eos + user_header_ids(tokenizer)
+        seq, n_documents = _build_sequence(
+            prefix,
+            branches,
+            mw,
+            eos_id=tokenizer.eos_token_id,
+            image_token_ids=resolved_token_ids.image_token_ids,
+            token_budget=document_token_budget,
+            max_branches_per_doc=max_branches_per_doc,
+            branch_context_prefix=branch_context_prefix,
+        )
+    elif branches_as_documents and len(branches) > 1:
         seq, n_documents = _build_documents(
             prefix,
             branches,
@@ -237,6 +315,125 @@ def encode_sft_example(
     return seq
 
 
+def _concat_documents(
+    documents: Sequence[Dict[str, np.ndarray]],
+) -> Tuple[Dict[str, np.ndarray], int]:
+    if len(documents) == 1:
+        return documents[0], 1
+    seq = {key: np.concatenate([d[key] for d in documents], axis=0) for key in documents[0]}
+    seq["document_ids"] = np.concatenate(
+        [np.full(len(d["input_ids"]), i, dtype=np.int64) for i, d in enumerate(documents)]
+    )
+    return seq, len(documents)
+
+
+def _build_sequence_doc(
+    prefix: Sequence[int],
+    branches: Sequence[Any],
+    message_weight: MessageWeight,
+    *,
+    eos_id: int,
+    image_token_ids: frozenset,
+    token_budget: Optional[int],
+    branch_context_prefix: Sequence[int] = (),
+) -> Tuple[Dict[str, np.ndarray], int]:
+    turns: List[Tuple[List[int], List[int]]] = []
+    n_tokens, consumed = len(prefix), 0
+    for branch in branches:
+        segments = [(list(context), list(response)) for context, response in branch]
+        if turns and branch_context_prefix:
+            first_ctx, first_resp = segments[0]
+            segments[0] = (list(branch_context_prefix) + first_ctx, first_resp)
+        # +1 when turns is non-empty: the EOS input token inserted to close the previous branch.
+        length = sum(len(c) + len(r) for c, r in segments) + (1 if turns else 0)
+        if turns and token_budget is not None and n_tokens + length > token_budget:
+            break
+        if turns:
+            context, response = turns[-1]
+            turns[-1] = (context, response + [int(eos_id)])
+        turns.extend(segments)
+        n_tokens += length
+        consumed += 1
+    seq = build_branched_sequence(
+        prefix,
+        [turns],
+        eos_id=eos_id,
+        image_token_ids=image_token_ids,
+        loss_token_weighting="none",
+    )
+    seq["loss_masks"] = apply_message_weight_to_loss_masks(
+        seq["loss_masks"], None, message_weight, branch_scaling_already_applied=True
+    )
+    return seq, consumed
+
+
+def _build_sequence(
+    prefix: Sequence[int],
+    branches: Sequence[Any],
+    message_weight: MessageWeight,
+    *,
+    eos_id: int,
+    image_token_ids: frozenset,
+    token_budget: Optional[int],
+    max_branches_per_doc: Optional[int] = None,
+    branch_context_prefix: Sequence[int] = (),
+) -> Tuple[Dict[str, np.ndarray], int]:
+    """Serialize branches sequentially after ``prefix``, optionally chunked into documents of at
+    most ``max_branches_per_doc`` branches each (sharing the single copy of ``images``)."""
+    if max_branches_per_doc == 1:
+        return _build_documents(
+            prefix,
+            branches,
+            message_weight,
+            eos_id=eos_id,
+            image_token_ids=image_token_ids,
+            token_budget=token_budget,
+        )
+    if loss_token_weighting_for_build(message_weight) != "none":
+        raise ValueError(
+            "branches_as_sequence requires loss_token_weighting='none': branch scaling by "
+            "count has no equivalent in one sequential document"
+        )
+    if max_branches_per_doc is None or len(branches) <= max_branches_per_doc:
+        seq, _ = _build_sequence_doc(
+            prefix,
+            branches,
+            message_weight,
+            eos_id=eos_id,
+            image_token_ids=image_token_ids,
+            token_budget=token_budget,
+            branch_context_prefix=branch_context_prefix,
+        )
+        return seq, 1
+
+    documents: List[Dict[str, np.ndarray]] = []
+    n_tokens = 0
+    for start in range(0, len(branches), max_branches_per_doc):
+        chunk = branches[start : start + max_branches_per_doc]
+        remaining = None if token_budget is None else token_budget - n_tokens
+        doc, consumed = _build_sequence_doc(
+            prefix,
+            chunk,
+            message_weight,
+            eos_id=eos_id,
+            image_token_ids=image_token_ids,
+            token_budget=remaining,
+            branch_context_prefix=branch_context_prefix,
+        )
+        if (
+            documents
+            and token_budget is not None
+            and n_tokens + len(doc["input_ids"]) > token_budget
+        ):
+            break
+        documents.append(doc)
+        n_tokens += len(doc["input_ids"])
+        if consumed < len(chunk):
+            break
+
+    return _concat_documents(documents)
+
+
 def _build_documents(
     prefix: Sequence[int],
     branches: Sequence[Any],
@@ -271,8 +468,4 @@ def _build_documents(
             break
         documents.append(document)
         n_tokens += length
-    seq = {key: np.concatenate([d[key] for d in documents], axis=0) for key in documents[0]}
-    seq["document_ids"] = np.concatenate(
-        [np.full(len(d["input_ids"]), i, dtype=np.int64) for i, d in enumerate(documents)]
-    )
-    return seq, len(documents)
+    return _concat_documents(documents)

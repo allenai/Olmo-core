@@ -43,18 +43,17 @@ from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 from .message_sequence import encode_sft_example
 from .paths import TEXT_RICH_CAPTION
 from .pixmo_cap import style_tag_prompt
-from .pixmo_points import (
-    AnnotationSampling,
-    _load_split,
-    _open_image,
-    _validate_annotation_sampling,
-    select_annotation,
-)
+from .pixmo_points import _load_split, _open_image
 from .sft_common import (
+    AnnotationSampling,
     EpochSeededExamples,
     SftMessageFormat,
     get_example_with_skip,
+    select_annotation,
     truncate_for_format,
+    validate_annotation_sampling,
+    validate_max_turns_per_doc,
+    validate_sft_message_format,
 )
 
 __all__ = [
@@ -110,11 +109,12 @@ class TextRichCaptionDatasetConfig(Config):
     """``"qwen3"`` (the released Molmo2 chat layout) or ``"document"`` (plain pretraining
     documents, for a language model trained without a chat template)."""
     annotation_sampling: AnnotationSampling = "all"
-    """``"all"`` trains every level as a sibling branch of one example; ``"one"`` keeps a single
-    level per example, chosen per ``(seed, index, epoch)`` (for language models that isolate
-    packed examples only by document boundaries, e.g. Kimi Delta Attention); ``"documents"`` keeps
-    every level, each as its own document sharing the image's crops (the vision encoder runs once
-    for all of them)."""
+    """``"all"`` trains every level as sibling branches of one example; ``"one"`` keeps a single
+    level per ``(seed, index, epoch)``; ``"documents"`` emits each level as its own document
+    sharing the image's crops; ``"sequence"`` packs levels sequentially after one image prefix."""
+    max_turns_per_doc: Optional[int] = None
+    """With ``annotation_sampling="sequence"``, cap how many annotations appear in each document
+    before resetting ``document_ids`` and repeating the image prefix (sharing the image crops)."""
 
     seed: int = 0
 
@@ -131,7 +131,9 @@ class TextRichCaptionDatasetConfig(Config):
             )
         if len(set(self.levels)) != len(self.levels):
             raise OLMoConfigurationError(f"levels has duplicates: {self.levels}")
-        _validate_annotation_sampling(self.annotation_sampling)
+        validate_sft_message_format(self.message_format)
+        validate_annotation_sampling(self.annotation_sampling, self.loss_token_weighting)
+        validate_max_turns_per_doc(self.max_turns_per_doc, self.annotation_sampling)
 
     @property
     def hf_path(self) -> str:
@@ -209,7 +211,7 @@ class TextRichCaptionDataset(EpochSeededExamples):
         cfg = self.config
         row = self._data[i]
         rng = self.epoch_rng(i, epoch)
-        image = _open_image(self.image_path(row)).convert("RGB")
+        image = _open_image(self.image_path(row))
         turns = self.turns(row)
         if cfg.annotation_sampling == "one" and len(turns) > 1:
             k = select_annotation(cfg.seed, i, self.resolve_epoch(epoch), len(turns))
@@ -225,6 +227,8 @@ class TextRichCaptionDataset(EpochSeededExamples):
             message_format=cfg.message_format,
             shuffle_rng=rng,
             branches_as_documents=cfg.annotation_sampling == "documents",
+            branches_as_sequence=cfg.annotation_sampling == "sequence",
+            max_branches_per_doc=cfg.max_turns_per_doc,
             document_token_budget=cfg.max_sequence_length,
         )
         return truncate_for_format(seq, cfg.max_sequence_length, cfg.token_ids, cfg.message_format)
