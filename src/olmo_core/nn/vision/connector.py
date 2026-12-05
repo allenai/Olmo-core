@@ -10,6 +10,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 
 from olmo_core.config import DType, StrEnum
 from olmo_core.nn.config import ModuleConfig
+from olmo_core.nn.layer_norm import RMSNorm
 from olmo_core.nn.vision.config import VisionEncoderConfig
 from olmo_core.nn.vision.sdpa import vision_scaled_dot_product_attention
 
@@ -269,6 +270,9 @@ class VisionConnectorConfig(ModuleConfig):
     initializer_range: float = 0.02
     """Standard deviation for normal-distribution weight initialisation."""
 
+    pre_norm: bool = False
+    """Apply RMSNorm before pooling and before the projector."""
+
     dtype: DType = DType.float32
     """Default parameter dtype."""
 
@@ -343,6 +347,19 @@ class VisionConnector(nn.Module):
         self.cfg = cfg
         dtype = cfg.dtype.as_pt()
 
+        def _rms_norm(size: int) -> Optional[RMSNorm]:
+            if not cfg.pre_norm:
+                return None
+            return RMSNorm(
+                size=size,
+                eps=1e-6,
+                bias=False,
+                full_precision=True,
+                dtype=dtype,
+                init_device=init_device,
+            )
+
+        self.input_norm: Optional[RMSNorm] = _rms_norm(cfg.pooling_input_dim)
         self.pooling: Optional[_PoolingCrossAttention] = None
         if cfg.pooling_type == ImagePoolingType.attention_meanq:
             self.pooling = _PoolingCrossAttention(
@@ -357,6 +374,9 @@ class VisionConnector(nn.Module):
             )
 
         proj_in = cfg.projector_input_dim
+        self.projector_input_norm: Optional[RMSNorm] = (
+            _rms_norm(proj_in) if self.pooling is not None else None
+        )
         if cfg.projector_type == ImageProjectorType.mlp:
             hidden = cfg.mlp_hidden_size or 4 * cfg.image_emb_dim
             self.projector: nn.Module = _ConnectorMLP(
@@ -378,12 +398,23 @@ class VisionConnector(nn.Module):
 
     def reset_parameters(self):
         """Re-initialise all parameters."""
+
+        def _unwrap(module: nn.Module) -> nn.Module:
+            return getattr(module, "_checkpoint_wrapped_module", module)
+
+        if self.input_norm is not None:
+            self.input_norm.reset_parameters()
         if self.pooling is not None:
-            self.pooling.reset_parameters()
-        if isinstance(self.projector, _ConnectorMLP):
-            self.projector.reset_parameters()
-        elif isinstance(self.projector, nn.Linear):
-            nn.init.normal_(self.projector.weight, std=self.cfg.initializer_range)
+            pooling = _unwrap(self.pooling)
+            if isinstance(pooling, _PoolingCrossAttention):
+                pooling.reset_parameters()
+        if self.projector_input_norm is not None:
+            self.projector_input_norm.reset_parameters()
+        projector = _unwrap(self.projector)
+        if isinstance(projector, _ConnectorMLP):
+            projector.reset_parameters()
+        elif isinstance(projector, nn.Linear):
+            nn.init.normal_(projector.weight, std=self.cfg.initializer_range)
 
     def apply_activation_checkpointing(self) -> None:
         """Checkpoint pooling + projector (mm_olmo ``connector_activation_checkpointing``)."""
@@ -425,6 +456,8 @@ class VisionConnector(nn.Module):
         :returns: ``(B, n_pooled, output_dim)``.
         """
         cfg = self.cfg
+        if self.input_norm is not None:
+            image_features = self.input_norm(image_features)
         B, _, dim = image_features.shape
         n_pooled, pool_size = pooled_patches_idx.shape[1], pooled_patches_idx.shape[2]
         valid = pooled_patches_idx >= 0
@@ -466,4 +499,6 @@ class VisionConnector(nn.Module):
         else:
             raise NotImplementedError(f"Unsupported pooling type: {cfg.pooling_type}")
 
+        if self.projector_input_norm is not None:
+            pooled = self.projector_input_norm(pooled)
         return self.projector(pooled)

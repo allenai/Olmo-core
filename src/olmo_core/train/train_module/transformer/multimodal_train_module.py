@@ -1059,8 +1059,6 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
             model_kwargs.pop(key, None)
         if not compact:
             model_kwargs.pop("image_crop_counts", None)
-        # The router token mask only feeds the divisor and data metrics; the LM ignores it.
-        model_kwargs.pop("router_token_mask", None)
         # Response-only logits are specific to multimodal batches carrying loss weights.
         # Ordinary downstream LM evaluators do not provide ``loss_masks`` and require full
         # sequence logits, even when the training module uses response-only logits for Stage 1.
@@ -1253,6 +1251,10 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
             (source_stats["loss_weight"] for source_stats in stats.values()),
             start=global_stats.new_zeros(()),
         ).clamp_min(1.0)
+        total_active_loss_weight = sum(
+            (source_stats["active_loss_weight"] for source_stats in stats.values()),
+            start=global_stats.new_zeros(()),
+        ).clamp_min(1.0)
         for source_name, target in self.source_loss_mass_targets.items():
             metric_stats = stats[source_name]
             for metric_name, value in metric_stats.items():
@@ -1267,6 +1269,12 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
             self.record_metric(
                 f"source/{source_name}/loss_mass_share",
                 realized_share,
+                ReduceType.mean,
+                namespace="data",
+            )
+            self.record_metric(
+                f"source/{source_name}/active_loss_mass_share",
+                metric_stats["active_loss_weight"] / total_active_loss_weight,
                 ReduceType.mean,
                 namespace="data",
             )

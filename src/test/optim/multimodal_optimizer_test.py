@@ -30,6 +30,7 @@ def _stub_optimizer(*, by_group: bool, grads: dict, groups: list) -> MultimodalO
     optim.check_nan_inf_grad = False
     optim.clip_grad_norm_by_scheduler_group = by_group
     optim.skip_nonfinite_grad_steps = False
+    optim.skip_spike_steps = True
     optim.latest_component_grad_norms = {}
     optim.latest_clip_group_grad_norms = {}
     optim.latest_clip_group_coefficients = {}
@@ -228,8 +229,12 @@ def test_partial_master_check_compares_only_the_requested_parameters():
 
 def test_config_builds_the_subclass_and_round_trips():
     config = MultimodalOLMoDDPOptimizerConfig(
-        lr=1e-3, clip_grad_norm_by_scheduler_group=True, foreach_chunk_size=32
+        lr=1e-3,
+        clip_grad_norm_by_scheduler_group=True,
+        foreach_chunk_size=32,
     )
+    assert config.skip_spike_steps is False
+    assert OLMoDDPOptimizerConfig().skip_spike_steps is True
     assert config.optimizer() is MultimodalOLMoDDPOptimizer
     assert OLMoDDPOptimizerConfig.optimizer() is not MultimodalOLMoDDPOptimizer
     restored = Config.from_dict(config.as_config_dict())
@@ -238,3 +243,78 @@ def test_config_builds_the_subclass_and_round_trips():
         "clip_grad_norm_by_scheduler_group",
         "foreach_chunk_size",
     }
+
+
+@pytest.mark.parametrize(
+    ("skip_spike_steps", "loss_val", "grad_val", "expected_factor", "expected_flags"),
+    [
+        (False, 5.0, 0.5, 1.0, (0.0, 0.0, 0.0)),
+        (False, 1.0, float("nan"), 0.0, (1.0, 0.0, 0.0)),
+        (True, 5.0, 0.1, 0.0, (0.0, 1.0, 0.0)),
+        (True, 1.01, 5.0, 0.0, (0.0, 0.0, 1.0)),
+    ],
+    ids=["spike-disabled", "nonfinite-when-spike-disabled", "loss-spike", "grad-spike"],
+)
+def test_step_skip_flags(skip_spike_steps, loss_val, grad_val, expected_factor, expected_flags):
+    params, grads = _params_and_grads()
+    optim = _stub_optimizer(by_group=True, grads=grads, groups=_groups(params))
+    optim.skip_nonfinite_grad_steps = True
+    optim.skip_spike_steps = skip_spike_steps
+    _history(optim)
+
+    optim._losses.append(torch.tensor(loss_val))
+    optim._grad_norms.append(torch.tensor(grad_val))
+    assert optim.get_step_factor().item() == expected_factor
+    assert (
+        optim.step_skipped_nonfinite.item(),
+        optim.step_skipped_loss_spike.item(),
+        optim.step_skipped_grad_spike.item(),
+    ) == expected_flags
+
+
+def test_global_group_override_validation_catches_stale_and_duplicate_patterns():
+    from olmo_core.optim import OptimGroupOverride
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lm = torch.nn.Module()
+            self.lm.embeddings = torch.nn.Embedding(4, 4)
+            self.lm.experts = torch.nn.Linear(4, 4, bias=False)
+            self.lm.experts._ep_sharded = True
+            self.vision = torch.nn.Linear(4, 4, bias=False)
+            self.vision.weight.requires_grad_(False)
+
+    model = _FakeModel()
+
+    # Valid patterns spanning DP-only, EP-only, and frozen-only pass strict global validation.
+    cfg_ok = MultimodalOLMoDDPOptimizerConfig(
+        lr=1e-3,
+        group_overrides=[
+            OptimGroupOverride(params=["*lm.embeddings.weight"], opts={"weight_decay": 0.0}),
+            OptimGroupOverride(params=["*lm.experts.weight"], opts={"lr": 2e-3}),
+            OptimGroupOverride(params=["*vision.*"], opts={"lr": 1e-4}),
+        ],
+    )
+    cfg_ok._validate_group_overrides_globally([model], strict=True)
+
+    # Stale unprefixed 'embeddings.weight' fails fast under strict=True.
+    cfg_stale = MultimodalOLMoDDPOptimizerConfig(
+        lr=1e-3,
+        group_overrides=[
+            OptimGroupOverride(params=["embeddings.weight"], opts={"weight_decay": 0.0}),
+        ],
+    )
+    with pytest.raises(OLMoConfigurationError, match="does not match any parameters"):
+        cfg_stale._validate_group_overrides_globally([model], strict=True)
+
+    # Duplicate match across two override groups fails fast.
+    cfg_dup = MultimodalOLMoDDPOptimizerConfig(
+        lr=1e-3,
+        group_overrides=[
+            OptimGroupOverride(params=["*lm.embeddings.weight"], opts={"scheduler_name": "emb"}),
+            OptimGroupOverride(params=["*lm.embeddings.weight"], opts={"weight_decay": 0.0}),
+        ],
+    )
+    with pytest.raises(OLMoConfigurationError, match="matches multiple optim group overrides"):
+        cfg_dup._validate_group_overrides_globally([model], strict=True)

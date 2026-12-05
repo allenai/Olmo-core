@@ -169,6 +169,14 @@ class OLMoDDPOptimizerConfig(Config):
     The number of standard deviations above the mean loss to skip a step.
     """
 
+    skip_spike_steps: bool = True
+    """
+    When ``True``, skip optimizer updates whose loss or gradient norm exceeds
+    ``sigma_factor`` standard deviations above the rolling mean. Set ``False`` to disable
+    statistical spike skipping (e.g., on heterogeneous multimodal batches) while keeping
+    optional non-finite gradient skipping active.
+    """
+
     max_grad_norm: float = 1.0
 
     use_distributed: bool = True
@@ -196,6 +204,7 @@ class OLMoDDPOptimizerConfig(Config):
         frozen_param_names: Set[str],
         g_idx: int,
         strict: bool = True,
+        warn_unmatched: bool = True,
     ) -> OptimGroupOverride:
         param_names: List[str] = []
         for pattern in go.params:
@@ -208,21 +217,62 @@ class OLMoDDPOptimizerConfig(Config):
             if matches == 0:
                 for name in frozen_param_names:
                     if fnmatch(name, pattern):
-                        log.warning(
-                            f"optim group {g_idx} override pattern '{pattern}' matches a frozen parameter and will be ignored"
-                        )
+                        if warn_unmatched:
+                            log.warning(
+                                f"optim group {g_idx} override pattern '{pattern}' matches a frozen parameter and will be ignored"
+                            )
                         break
                 else:
-                    msg = f"optim group {g_idx} override pattern '{pattern}' does not match any parameters"  # TODO: might be false alarm, param can match patterns in other groups
+                    msg = f"optim group {g_idx} override pattern '{pattern}' does not match any parameters"
                     if strict:
                         raise OLMoConfigurationError(msg)
-                    else:
+                    elif warn_unmatched:
                         log.warning(msg)
 
         return OptimGroupOverride(param_names, go.opts.copy())
 
+    @staticmethod
+    def _iter_fp8_weight_stores(module: nn.Module):
+        named_stores = getattr(module, "named_fp8_weight_stores", None)
+        if named_stores is None:
+            named_stores = getattr(module, "named_mxfp8_expert_weights", None)
+        if named_stores is None:
+            return
+        for name, param in named_stores():
+            if getattr(param, "optimizer_enabled", False):
+                yield name, param
+
+    @classmethod
+    def _collect_named_params(
+        cls, model_parts: List[nn.Module], param_filter=None
+    ) -> Tuple[OrderedDict[str, Any], Set[str]]:
+        all_params: OrderedDict[str, Any] = OrderedDict()
+        frozen_params: Set[str] = set()
+        for part in model_parts:
+            for n, p in part.named_parameters():
+                if _is_fp8_only_expert_anchor_param(p):
+                    continue
+                if p.requires_grad:
+                    if param_filter is None or param_filter(p):
+                        all_params[n] = p
+                else:
+                    frozen_params.add(n)
+            logical_prefix = (
+                "module."
+                if isinstance(getattr(part, "_modules", None), dict) and "module" in part._modules
+                else ""
+            )
+            for n, p in cls._iter_fp8_weight_stores(part):
+                if param_filter is None or param_filter(p):
+                    all_params[f"{logical_prefix}{n}"] = p
+        return all_params, frozen_params
+
     def build_groups(
-        self, model_parts: List[nn.Module], strict: bool = True, param_filter=None
+        self,
+        model_parts: List[nn.Module],
+        strict: bool = True,
+        param_filter=None,
+        warn_unmatched: bool = True,
     ) -> Union[Iterable[torch.Tensor], List[Dict[str, Any]]]:
         """
         Build parameters groups.
@@ -231,40 +281,19 @@ class OLMoDDPOptimizerConfig(Config):
         :param strict: If ``True`` an error is raised if a pattern in ``group_overrides`` doesn't
             match any parameter.
         """
-        all_params: Dict[str, Any] = OrderedDict()
-        frozen_params: set = set()
-        for part in model_parts:
-            for n, p in part.named_parameters():
-                if _is_fp8_only_expert_anchor_param(p):
-                    continue
-                if p.requires_grad:
-                    if param_filter is None:  # No filter applied
-                        all_params[n] = p
-                    else:
-                        # Apply the parameter filter
-                        if param_filter(p):
-                            all_params[n] = p
-
-                else:
-                    frozen_params.add(n)
-            named_fp8_weight_stores = getattr(part, "named_fp8_weight_stores", None)
-            if named_fp8_weight_stores is None:
-                named_fp8_weight_stores = getattr(part, "named_mxfp8_expert_weights", None)
-            if named_fp8_weight_stores is not None:
-                logical_prefix = (
-                    "module."
-                    if isinstance(getattr(part, "_modules", None), dict)
-                    and "module" in part._modules
-                    else ""
-                )
-                for n, p in named_fp8_weight_stores():
-                    if not getattr(p, "optimizer_enabled", False):
-                        continue
-                    if param_filter is None or param_filter(p):
-                        all_params[f"{logical_prefix}{n}"] = p
+        all_params, frozen_params = self._collect_named_params(
+            model_parts, param_filter=param_filter
+        )
 
         group_overrides = [
-            self._expand_param_globs(go, all_params, frozen_params, g_idx, strict=strict)
+            self._expand_param_globs(
+                go,
+                all_params,
+                frozen_params,
+                g_idx,
+                strict=strict,
+                warn_unmatched=warn_unmatched,
+            )
             for g_idx, go in enumerate(self.group_overrides or [])
         ]
 
@@ -307,14 +336,47 @@ class OLMoDDPOptimizerConfig(Config):
                         if _is_fp8_only_expert_anchor_param(p):
                             continue
                         ep_param_ids.add(id(p))
-                    named_fp8_weight_stores = getattr(m, "named_fp8_weight_stores", None)
-                    if named_fp8_weight_stores is None:
-                        named_fp8_weight_stores = getattr(m, "named_mxfp8_expert_weights", None)
-                    if named_fp8_weight_stores is not None:
-                        for _, p in named_fp8_weight_stores():
-                            if getattr(p, "optimizer_enabled", False):
-                                ep_param_ids.add(id(p))
+                    for _, p in self._iter_fp8_weight_stores(m):
+                        ep_param_ids.add(id(p))
         return ep_param_ids
+
+    def _validate_group_overrides_globally(
+        self, model_parts: List[nn.Module], strict: bool = True
+    ) -> None:
+        """
+        Validate ``group_overrides`` once across all parameters (dense + EP + frozen) so patterns
+        targeting a single partition pass while stale patterns fail fast when ``strict=True``, and
+        reject trainable parameters matching multiple override groups.
+        """
+        if not self.group_overrides:
+            return
+        all_params_map, frozen_params = self._collect_named_params(model_parts)
+        all_params = set(all_params_map)
+
+        matched_group: Dict[str, int] = {}
+        for g_idx, go in enumerate(self.group_overrides):
+            group_matches: Set[str] = set()
+            for pattern in go.params:
+                matches = [name for name in all_params if fnmatch(name, pattern)]
+                if not matches:
+                    if any(fnmatch(name, pattern) for name in frozen_params):
+                        log.warning(
+                            f"optim group {g_idx} override pattern '{pattern}' matches only frozen parameter(s) and will be ignored"
+                        )
+                    else:
+                        msg = f"optim group {g_idx} override pattern '{pattern}' does not match any parameters"
+                        if strict:
+                            raise OLMoConfigurationError(msg)
+                        log.warning(msg)
+                for name in matches:
+                    if name in matched_group and matched_group[name] != g_idx:
+                        raise OLMoConfigurationError(
+                            f"parameter '{name}' matches multiple optim group overrides "
+                            f"(groups {matched_group[name]} and {g_idx})"
+                        )
+                    group_matches.add(name)
+            for name in group_matches:
+                matched_group[name] = g_idx
 
     def build(  # type: ignore[override]
         self,
@@ -341,23 +403,28 @@ class OLMoDDPOptimizerConfig(Config):
         kwargs.pop("compile")
         kwargs.pop("fixed_fields")
 
+        # Validate override patterns once across both partitions (dense + EP + frozen) so patterns
+        # that live in only one partition succeed while unmatched patterns fail fast when strict=True.
+        self._validate_group_overrides_globally(model_parts, strict=strict)
+
         # Stable parameter order (by name) for each partition, used by all ranks for packing/broadcast.
         ep_param_ids = self._collect_ep_param_ids(model_parts)
 
-        # Build param groups for the two PGs by filtering.
-        # TODO(moe-optim-group-overrides-strict): each build_groups() call sees only one partition
-        # (dense vs. EP), so with strict=True a `group_overrides` pattern that matches only EP params
-        # (or only dense params) raises in the other partition's pass even though it does match
-        # globally. Collect matches across both partitions before enforcing strict. This becomes
-        # reachable once the MoE train module drives build().
+        # Build param groups for the two PGs by filtering (strictness/warnings handled globally above).
         dp_groups = self.build_groups(
-            model_parts, strict=strict, param_filter=lambda p: id(p) not in ep_param_ids
+            model_parts,
+            strict=False,
+            param_filter=lambda p: id(p) not in ep_param_ids,
+            warn_unmatched=False,
         )
         for g in dp_groups:
             g["pg"] = "dp"  # type: ignore
 
         ep_groups = self.build_groups(
-            model_parts, strict=strict, param_filter=lambda p: id(p) in ep_param_ids
+            model_parts,
+            strict=False,
+            param_filter=lambda p: id(p) in ep_param_ids,
+            warn_unmatched=False,
         )
         for g in ep_groups:
             g["pg"] = "ep_dp"  # type: ignore
@@ -501,6 +568,7 @@ class OLMoDDPOptimizer:
         weight_decay: float = 1e-2,
         rolling_interval_length: int = 128,
         sigma_factor: int = 6,
+        skip_spike_steps: bool = True,
         max_grad_norm: float = 1.0,
         dtype: Optional[Union[torch.dtype, DType]] = None,
         device: Optional[torch.device] = None,
@@ -564,6 +632,7 @@ class OLMoDDPOptimizer:
 
         self.rolling_interval_length = rolling_interval_length
         self.sigma_factor = sigma_factor
+        self.skip_spike_steps = skip_spike_steps
         self._losses: List[torch.Tensor] = []
         self._grad_norms: List[torch.Tensor] = []
         self._device: Optional[torch.device] = device
@@ -576,6 +645,9 @@ class OLMoDDPOptimizer:
         self.main_grad_dtype = torch.float32
 
         self._step_skipped: Optional[torch.Tensor] = None
+        self._step_skipped_nonfinite: Optional[torch.Tensor] = None
+        self._step_skipped_loss_spike: Optional[torch.Tensor] = None
+        self._step_skipped_grad_spike: Optional[torch.Tensor] = None
         self.do_not_shard_tensor_smaller_than = do_not_shard_tensor_smaller_than
         # MultiGroupDDP owns normal-parameter gradient synchronization. Its
         # default is all-reduce, and the opt-in reduce-scatter path still enters
@@ -1008,6 +1080,21 @@ class OLMoDDPOptimizer:
             return self._step_skipped
         else:
             return torch.tensor(0.0)
+
+    @property
+    def step_skipped_nonfinite(self) -> torch.Tensor:
+        val: Optional[torch.Tensor] = getattr(self, "_step_skipped_nonfinite", None)
+        return val if val is not None else torch.tensor(0.0)
+
+    @property
+    def step_skipped_loss_spike(self) -> torch.Tensor:
+        val: Optional[torch.Tensor] = getattr(self, "_step_skipped_loss_spike", None)
+        return val if val is not None else torch.tensor(0.0)
+
+    @property
+    def step_skipped_grad_spike(self) -> torch.Tensor:
+        val: Optional[torch.Tensor] = getattr(self, "_step_skipped_grad_spike", None)
+        return val if val is not None else torch.tensor(0.0)
 
     def normal_params_with_sharded_optimizer_state(self) -> set[torch.nn.Parameter]:
         """Return normal model parameters whose FP32 main state is sharded.
@@ -2048,20 +2135,28 @@ class OLMoDDPOptimizer:
         The tensor can be used within the optimizer's step computation to essentially skip a step
         without a host-device sync.
         """
-        if len(self._losses) < max(2, self.rolling_interval_length // 2):
-            return move_to_device(torch.tensor(1.0), self.device)
+        target_device = self._losses[-1].device if self._losses else self.device
+        if not self.skip_spike_steps or len(self._losses) < max(
+            2, self.rolling_interval_length // 2
+        ):
+            zero = torch.zeros((), device=target_device)
+            self._step_skipped_loss_spike = zero
+            self._step_skipped_grad_spike = zero
+            return torch.ones((), device=target_device)
 
         loss_std, loss_mean = torch.std_mean(torch.stack(self._losses[:-1]))
         assert self.latest_loss is not None
+        loss_ok = (self.latest_loss - loss_mean) <= self.sigma_factor * loss_std
+        self._step_skipped_loss_spike = (~loss_ok).float()
         if self._grad_norms:
             assert self.latest_grad_norm is not None
             grad_norm_std, grad_norm_mean = torch.std_mean(torch.stack(self._grad_norms[:-1]))
-            step_factor = torch.logical_and(
-                (self.latest_loss - loss_mean) <= self.sigma_factor * loss_std,
-                (self.latest_grad_norm - grad_norm_mean) <= self.sigma_factor * grad_norm_std,
-            )
+            grad_ok = (self.latest_grad_norm - grad_norm_mean) <= self.sigma_factor * grad_norm_std
+            self._step_skipped_grad_spike = (~grad_ok).float()
+            step_factor = torch.logical_and(loss_ok, grad_ok)
         else:
-            step_factor = (self.latest_loss - loss_mean) <= self.sigma_factor * loss_std
+            self._step_skipped_grad_spike = torch.zeros_like(self._step_skipped_loss_spike)
+            step_factor = loss_ok
 
         return step_factor.float()
 

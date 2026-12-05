@@ -57,11 +57,33 @@ def test_plan_gives_every_rank_a_crop_when_every_rank_holds_one():
     assert all(sum(send[src][dst] for src in range(5)) >= 1 for dst in range(5))
 
 
+@pytest.mark.parametrize(
+    ("counts", "expected_inter_node"),
+    [
+        ([260, 10, 120, 10, 15, 285, 5, 95], 0),
+        ([300, 100, 150, 50, 10, 190, 0, 0], 200),
+    ],
+    ids=["balanced-nodes", "cross-node-surplus"],
+)
+def test_plan_keeps_crops_local_and_prefers_intra_node(counts, expected_inter_node):
+    send = plan_crop_balance(counts, len(counts), local_world_size=4)
+    shares = [sum(send[s][d] for s in range(len(counts))) for d in range(len(counts))]
+    assert shares == [100] * 8
+    for r, count in enumerate(counts):
+        assert send[r][r] == min(count, shares[r])
+    inter_node = sum(
+        send[s][d] for s in range(len(counts)) for d in range(len(counts)) if s // 4 != d // 4
+    )
+    assert inter_node == expected_inter_node
+
+
 def test_plan_rejects_bad_counts():
     with pytest.raises(ValueError, match="Expected 3"):
         plan_crop_balance([1, 2], 3)
     with pytest.raises(ValueError, match="non-negative"):
         plan_crop_balance([1, -1], 2)
+    with pytest.raises(ValueError, match="local_world_size"):
+        plan_crop_balance([1, 2], 2, local_world_size=0)
 
 
 def _encoder(frozen: bool) -> nn.Module:

@@ -10,6 +10,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
+from torch.utils.checkpoint import checkpoint
 
 from olmo_core.config import Config, DType
 from olmo_core.distributed.utils import barrier, is_distributed
@@ -137,6 +138,14 @@ class MultimodalLMConfig(Config):
     an attention LM keeps the mask path.
     """
 
+    splice_before_embedding_norm: bool = False
+    """
+    When ``True``, splice projected image features into ``<im_patch>`` positions before applying
+    ``lm.embed_scale`` and ``lm.embedding_norm``. Defaults to ``False`` so checkpoints saved
+    before this field existed retain post-norm splicing; fresh vision stacks
+    (:meth:`molmo2_vision_stack`) and v8 recipes set ``True``.
+    """
+
     loss_chunk_size: int = 4096
     """
     Tokens scored per chunk by the OLMoDDP model's weighted loss, so that a micro-batch's
@@ -160,6 +169,7 @@ class MultimodalLMConfig(Config):
         connector_mlp_hidden_size: int,
         response_residual_dropout: float = 0.0,
         image_patch_token_id: int = IM_PATCH_ID,
+        connector_pre_norm: bool = False,
         **kwargs,
     ) -> "MultimodalLMConfig":
         """
@@ -211,6 +221,7 @@ class MultimodalLMConfig(Config):
                 pooling_attention_mask=True,
                 projector_type=ImageProjectorType.mlp,
                 mlp_hidden_size=connector_mlp_hidden_size,
+                pre_norm=connector_pre_norm,
             ),
             image_patch_token_id=image_patch_token_id,
             vit_layers=(24, 18),
@@ -220,25 +231,38 @@ class MultimodalLMConfig(Config):
 
     @classmethod
     def molmo2_vision_stack(
-        cls, lm: TransformerConfig, *, image_patch_token_id: int, **kwargs
+        cls,
+        lm: TransformerConfig,
+        *,
+        image_patch_token_id: int,
+        connector_pre_norm: bool = True,
+        splice_before_embedding_norm: bool = True,
+        **kwargs,
     ) -> "MultimodalLMConfig":
         """
         Molmo2's vision tower and connector around an already-built language model.
 
         The vision encoder and the connector are those of :meth:`molmo2_4B` (SigLIP2-SO400M/14
         truncated to 25 blocks, two-layer attention-pooling connector with a 9,728-wide MLP),
-        with the connector projecting into ``lm.d_model``. This is the configuration for
-        aligning a vision tower to a language model from another checkpoint; the connector
-        is freshly initialised rather than loaded from a Molmo2 checkpoint.
+        with connector pre-norm and pre-norm splicing enabled by default and the connector
+        projecting into ``lm.d_model``. This is the configuration for aligning a vision tower
+        to a language model from another checkpoint; the connector is freshly initialised
+        rather than loaded from a Molmo2 checkpoint.
 
         :param lm: The already-built language-model config.
         :param image_patch_token_id: The token id in ``lm``'s vocabulary that marks image
             patch positions.
+        :param connector_pre_norm: Enable RMSNorm pre-norm on the freshly initialised connector
+            (default ``True``).
+        :param splice_before_embedding_norm: Splice projected image features before
+            ``lm.embed_scale`` and ``lm.embedding_norm`` (default ``True``).
         """
         return cls._molmo2_like(
             lm,
             connector_mlp_hidden_size=9728,
             image_patch_token_id=image_patch_token_id,
+            connector_pre_norm=connector_pre_norm,
+            splice_before_embedding_norm=splice_before_embedding_norm,
             **kwargs,
         )
 
@@ -466,7 +490,9 @@ class MultimodalLM(nn.Module):
         """Whether any LM block routes with EMO document pools, which need document ids."""
         if self._emo_routers is None:
             self._emo_routers = any(
-                getattr(getattr(block, "routed_experts_router", None), "requires_segment_ids", False)
+                getattr(
+                    getattr(block, "routed_experts_router", None), "requires_segment_ids", False
+                )
                 for block in self.lm.blocks.values()
             )
         return self._emo_routers
@@ -604,17 +630,59 @@ class MultimodalLM(nn.Module):
         return int(vit + connector)
 
     def _vit_crop_microbatch(self) -> int:
-        """
-        Max crops per ViT forward per batch row (0, the default: no chunking). Env:
-        ``VIT_CROP_MICROBATCH``.
+        """Max crops per ViT forward per batch row (default 256; ``0`` disables chunking).
 
-        Chunks bound the encoder's working memory (under activation checkpointing, one block's
-        recomputed activations for one chunk instead of all crops: about 10 GB at 400 crops), but
-        small ones leave the GPU waiting on kernel launches: with 16-crop chunks it sat idle for
-        about 38% of the encoder's time on B300s.
+        Controlled by ``VIT_CROP_MICROBATCH``. Chunking bounds working memory and avoids 32-bit
+        indexing fallbacks on large crop batches.
         """
-        raw = os.environ.get("VIT_CROP_MICROBATCH", "0")
-        return int(raw)
+        return int(os.environ.get("VIT_CROP_MICROBATCH", "256"))
+
+    _DEFAULT_VIT_UNCHECKPOINTED_CROPS: int = 768
+
+    def _vit_uncheckpointed_crop_limit(self) -> Optional[int]:
+        """Maximum cumulative crops kept uncheckpointed before ViT chunks use whole-chunk
+        activation checkpointing during training (env: ``VIT_CHECKPOINT_CHUNKS``; unset uses
+        ``_DEFAULT_VIT_UNCHECKPOINTED_CROPS``, ``"0"`` disables, ``"1"`` checkpoints all chunks,
+        or an integer >= 2 sets a custom cap).
+        """
+        raw = os.environ.get("VIT_CHECKPOINT_CHUNKS")
+        if raw is None or raw == "":
+            return self._DEFAULT_VIT_UNCHECKPOINTED_CROPS
+        if raw == "0":
+            return None
+        if raw == "1":
+            return 0
+        try:
+            limit = int(raw)
+        except ValueError as e:
+            raise ValueError(
+                f"Invalid VIT_CHECKPOINT_CHUNKS={raw!r}; expected '0', '1', or a non-negative int"
+            ) from e
+        if limit < 0:
+            raise ValueError(
+                f"Invalid VIT_CHECKPOINT_CHUNKS={raw!r}; expected '0', '1', or a non-negative int"
+            )
+        return limit
+
+    def _vit_chunk_features(self, images: torch.Tensor, *, checkpoint_chunk: bool) -> torch.Tensor:
+        """:meth:`_vit_forward_features`, checkpointed as a whole when ``checkpoint_chunk`` is set."""
+        if not (checkpoint_chunk and self.training and torch.is_grad_enabled()):
+            return self._vit_forward_features(images)
+        vision_cfg = getattr(self.vision, "cfg", None)
+        # Replay dropout masks on recompute only when the ViT actually uses dropout.
+        uses_dropout = (
+            getattr(vision_cfg, "attention_dropout", 1.0) != 0.0
+            or getattr(vision_cfg, "residual_dropout", 1.0) != 0.0
+        )
+        return cast(
+            torch.Tensor,
+            checkpoint(
+                self._vit_forward_features,
+                images,
+                use_reentrant=False,
+                preserve_rng_state=uses_dropout,
+            ),
+        )
 
     def _vit_forward_features(self, images: torch.Tensor) -> torch.Tensor:
         """Run ViT on ``images`` ``(B*T, N, patch_dim)`` and return ``(B*T, n_patches, dim)``."""
@@ -706,14 +774,27 @@ class MultimodalLM(nn.Module):
 
         # ``VIT_CROP_MICROBATCH`` counts crops per batch row, as it did on the padded layout.
         chunk = microbatch * B
+        uncheckpointed_limit = self._vit_uncheckpointed_crop_limit()
 
         def encode(crops: torch.Tensor) -> torch.Tensor:
-            if chunk <= 0 or crops.shape[0] <= chunk:
-                return self._vit_forward_features(crops)
+            step = chunk if chunk > 0 else crops.shape[0]
+            if crops.shape[0] <= step:
+                return self._vit_chunk_features(
+                    crops,
+                    checkpoint_chunk=(
+                        uncheckpointed_limit is not None and crops.shape[0] > uncheckpointed_limit
+                    ),
+                )
             return torch.cat(
                 [
-                    self._vit_forward_features(crops[start : start + chunk])
-                    for start in range(0, crops.shape[0], chunk)
+                    self._vit_chunk_features(
+                        crops[start : start + step],
+                        checkpoint_chunk=(
+                            uncheckpointed_limit is not None
+                            and min(start + step, crops.shape[0]) > uncheckpointed_limit
+                        ),
+                    )
+                    for start in range(0, crops.shape[0], step)
                 ]
             )
 
@@ -818,6 +899,72 @@ class MultimodalLM(nn.Module):
         if self.sync_vit_crops and is_distributed() and self._active_crop_balance_group() is None:
             barrier()
         return image_features  # (total_valid, d)
+
+    def embed_and_splice(
+        self,
+        input_ids: torch.Tensor,
+        image_features: Optional[torch.Tensor] = None,
+        *,
+        input_ids_host: Optional[torch.Tensor] = None,
+        tie_image_features: bool = False,
+    ) -> torch.Tensor:
+        """Embed ``input_ids`` and splice projected ``image_features`` at ``<im_patch>`` tokens.
+
+        Applies ``lm.embed_scale`` and ``lm.embedding_norm`` after splicing when
+        :attr:`MultimodalLMConfig.splice_before_embedding_norm` is ``True``, or before splicing
+        when ``False`` (default).
+        """
+        assert (
+            self.lm.embeddings is not None
+        ), "MultimodalLM requires the LM to have an embedding table"
+        device = input_ids.device
+        emb = self.lm.embeddings
+
+        def _full(weight: torch.Tensor) -> torch.Tensor:
+            return weight.full_tensor() if isinstance(weight, DTensor) else weight
+
+        def _apply_scale_and_norm(x: torch.Tensor) -> torch.Tensor:
+            if self.lm.embed_scale is not None:
+                x = x * self.lm.embed_scale
+            if self.lm.embedding_norm is not None:
+                x = self.lm.embedding_norm(x)
+            return x
+
+        if isinstance(emb, SplitVocabEmbedding):
+            # Image-special token IDs live in the *extra* block, so the lookup spans both.
+            emb_weight = torch.cat([_full(emb.weight), _full(emb.extra_weight)], dim=0)
+        else:
+            emb_weight = _full(emb.weight)
+        h = F.embedding(input_ids, emb_weight, padding_idx=emb.padding_idx)
+        if not self.cfg.splice_before_embedding_norm:
+            h = _apply_scale_and_norm(h)
+
+        if image_features is not None:
+            if tie_image_features:
+                # Keep vision/connector collectives in lockstep on all-text microbatches.
+                h = h + 0.0 * image_features.sum().to(h.dtype)
+            image_features = image_features.to(device)
+            ids = input_ids_host if input_ids_host is not None else input_ids
+            positions = (ids.view(-1) == self.cfg.image_patch_token_id).nonzero().squeeze(1)
+            n_patches_in_seq = positions.numel()
+            n_features = image_features.shape[0]
+            if n_patches_in_seq != n_features:
+                raise ValueError(
+                    f"Number of <im_patch> tokens in input_ids ({n_patches_in_seq}) does not "
+                    f"match the number of projected image features ({n_features}). The data "
+                    f"preprocessor must insert exactly one <im_patch> per pooled feature."
+                )
+            if n_features > 0:
+                d = h.shape[-1]
+                h = h.contiguous()
+                flat = h.view(-1, d)
+                flat.index_add_(
+                    0, positions.to(device), image_features.reshape(-1, d).to(flat.dtype)
+                )
+
+        if self.cfg.splice_before_embedding_norm:
+            h = _apply_scale_and_norm(h)
+        return h
 
     def forward(
         self,
@@ -977,29 +1124,7 @@ class MultimodalLM(nn.Module):
                 example_id=flex_eid,
             )
 
-        # Compute LM token embeddings with any configured scale / norm. We embed here
-        # (rather than inside ``self.lm``) so image features can be spliced in below.
-        # Under FSDP the embedding weight is a sharded ``DTensor`` that only the LM's own
-        # forward would unshard, so gather it to a full tensor for the lookup (a no-op for
-        # DDP / single-GPU where the weight is already a plain tensor).
-        emb = self.lm.embeddings
-
-        def _full(weight: torch.Tensor) -> torch.Tensor:
-            return weight.full_tensor() if isinstance(weight, DTensor) else weight
-
-        if isinstance(emb, SplitVocabEmbedding):
-            # The image-special token IDs live in the *extra* block, so the lookup must span
-            # both parameters — `emb.weight` alone covers only the base vocab. Gradients still
-            # reach both blocks through the concatenation.
-            emb_weight = torch.cat([_full(emb.weight), _full(emb.extra_weight)], dim=0)
-        else:
-            emb_weight = _full(emb.weight)
-        h = F.embedding(input_ids, emb_weight, padding_idx=emb.padding_idx)
-        if self.lm.embed_scale is not None:
-            h = h * self.lm.embed_scale
-        if self.lm.embedding_norm is not None:
-            h = self.lm.embedding_norm(h)
-
+        # Compute LM token embeddings and splice projected image features.
         if images is not None and encoded_image_features is not None:
             raise ValueError("Pass either `images` or `encoded_image_features`, not both")
 
@@ -1009,40 +1134,19 @@ class MultimodalLM(nn.Module):
                 raise ValueError("`pooled_patches_idx` is required when `images` is provided")
             image_features = self.encode_images(images, pooled_patches_idx, image_crop_counts)
 
-            # Tie the connector output into the autograd graph on *every* forward that ran
-            # the vision path, even when no rows are spliced below (e.g. an all-text
-            # microbatch handed a dummy zero crop by the collator). This adds exactly 0 to
-            # the activations but keeps the connector's FSDP reduce-scatter — and the vision
-            # all-gather — firing on every rank each step, so collectives stay in lockstep
-            # across ranks regardless of how text-only vs image examples are distributed.
-            h = h + 0.0 * image_features.sum().to(h.dtype)
-
-        is_image_patch: Optional[torch.Tensor] = None
-        if image_features is not None:
-            # Splice into LM embeddings at every <im_patch> position. The positions are found
-            # on the host copy of the ids when there is one, so nothing waits on the device.
-            image_features = image_features.to(device)
-            ids = input_ids_host if input_ids_host is not None else input_ids
-            positions = (ids.view(-1) == self.cfg.image_patch_token_id).nonzero().squeeze(1)
-            n_patches_in_seq = positions.numel()
-            n_features = image_features.shape[0]
-            if n_patches_in_seq != n_features:
-                raise ValueError(
-                    f"Number of <im_patch> tokens in input_ids ({n_patches_in_seq}) does not "
-                    f"match the number of projected image features ({n_features}). The data "
-                    f"preprocessor must insert exactly one <im_patch> per pooled feature."
-                )
-            d = h.shape[-1]
-            # ``.contiguous()`` guards against a non-contiguous ``h`` (e.g. from a fused
-            # embedding_norm), for which ``.view()`` would raise. ``flat`` is a view of
-            # the contiguous ``h``, so the in-place add below propagates back into ``h``.
-            h = h.contiguous()
-            flat = h.view(-1, d)
-            flat.index_add_(0, positions.to(device), image_features.reshape(-1, d).to(flat.dtype))
-            if self._collect_input_diagnostics:
-                is_image_patch = input_ids.view(-1) == self.cfg.image_patch_token_id
+        h = self.embed_and_splice(
+            input_ids,
+            image_features,
+            input_ids_host=input_ids_host,
+            tie_image_features=images is not None,
+        )
 
         if self._collect_input_diagnostics:
+            is_image_patch = (
+                input_ids.view(-1) == self.cfg.image_patch_token_id
+                if image_features is not None
+                else None
+            )
             valid_tokens = torch.ones_like(input_ids, dtype=torch.bool)
             if token_type_ids is not None:
                 valid_tokens = valid_tokens & (token_type_ids.to(device) == 0)
@@ -1235,11 +1339,9 @@ class MultimodalOLMoDDPModel(MultimodalLM):
     the language model's plain per-token loss, and without labels it returns logits like the
     parent.
 
-    The router token mask of #868 is **not** carried: ``router_token_mask`` only feeds the train
-    module's router-loss divisor and data metrics, while the routers themselves see every
-    position, so their load-balancing and z-loss statistics include packed padding tokens. The
-    bridge phase trains with a zero load-balancing weight; this matters once the language model
-    itself trains (perception/joint and mid-training).
+    ``router_token_mask`` is forwarded to the language model's routed MoE/EMo routers so that
+    packed padding tokens are excluded from router load-balancing loss, z-loss, expert load
+    metrics, and EMo document expert pools (matching the train module's valid-token divisor).
     """
 
     _olmo_ddp_compatible = True
@@ -1507,12 +1609,12 @@ class MultimodalOLMoDDPModel(MultimodalLM):
         :param loss_weight_div_factor: Divisor for the weighted CE and z-loss.
         :param response_logits_only: Compute logits only where ``loss_masks > 0``. Always on
             when ``labels`` are given; opt-in otherwise.
-        :param router_token_mask: Accepted from the collator for the train module (router loss
-            divisor, data metrics) and dropped here: the router token mask of #868 is not
-            carried, so the language model's routers see every position and their
-            load-balancing and z-loss statistics include padding tokens (see the class docstring).
+        :param router_token_mask: Optional boolean mask of shape ``(B, seq_len)`` marking valid
+            (non-padding) tokens, forwarded to the language model's routed MoE/EMo routers so
+            pack-padding tokens do not affect auxiliary losses, expert load metrics, or EMo pools.
         """
-        del router_token_mask
+        if router_token_mask is not None:
+            kwargs["router_token_mask"] = router_token_mask
         # The response positions are found on the host copy of the weights when there is one
         # (the trainer hands them over on the host), so the selections below never wait on
         # the device.
@@ -1547,21 +1649,30 @@ class MultimodalOLMoDDPModel(MultimodalLM):
                 f"{type(self).__name__} computes a weighted sum loss; got "
                 f"loss_reduction={loss_reduction!r}"
             )
+        # Skip ignore_index positions from LM-head scoring when logits are not requested.
+        filter_ignored = not return_logits
+        labels_host = labels if labels.device.type == "cpu" else None
         labels = labels.to(self.lm.device)
+        active_masks = (
+            loss_masks.masked_fill(labels == ignore_index, 0.0) if filter_ignored else loss_masks
+        )
         positions: Optional[torch.Tensor] = None
-        if masks_host is not None:
-            positions = (masks_host.reshape(-1) > 0).nonzero().squeeze(1).to(self.lm.device)
+        if masks_host is not None and (not filter_ignored or labels_host is not None):
+            active_host = masks_host.reshape(-1) > 0
+            if filter_ignored and labels_host is not None:
+                active_host = active_host & (labels_host.reshape(-1) != ignore_index)
+            positions = active_host.nonzero().squeeze(1).to(self.lm.device)
             flat_labels = labels.reshape(-1).index_select(0, positions)
             flat_weights = loss_masks.reshape(-1).index_select(0, positions)
         else:
-            response_mask = loss_masks > 0
+            response_mask = active_masks > 0
             flat_labels = labels.reshape(-1)[response_mask.reshape(-1)]
             flat_weights = loss_masks.reshape(-1)[response_mask.reshape(-1)]
         logits: Optional[torch.Tensor] = None
         if return_logits or self.cfg.loss_chunk_size <= 0:
             # Response logits are ``(N_response, vocab)`` in row-major mask order.
             logits = super().forward(
-                input_ids, loss_masks=loss_masks, response_logits_only=True, **kwargs
+                input_ids, loss_masks=active_masks, response_logits_only=True, **kwargs
             )
             assert isinstance(logits, torch.Tensor)
             ce_loss, z_loss = weighted_cross_entropy_loss(
@@ -1577,7 +1688,7 @@ class MultimodalOLMoDDPModel(MultimodalLM):
             # chunk at a time so the micro-batch's logits never exist at once.
             with self._lm_head_hidden_states(positions):
                 hidden = super().forward(
-                    input_ids, loss_masks=loss_masks, response_logits_only=True, **kwargs
+                    input_ids, loss_masks=active_masks, response_logits_only=True, **kwargs
                 )
             assert isinstance(hidden, torch.Tensor) and self.lm.lm_head is not None
             ce_loss, z_loss = chunked_weighted_cross_entropy_loss(

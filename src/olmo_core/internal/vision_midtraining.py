@@ -66,10 +66,12 @@ from .vision_alignment import (
     _restore_pretraining_router_lb,
     _set_annotation_sampling,
     _uses_document_mode,
+    adapt_text_group_overrides,
     parse_cli_args,
     resolve_hf_datasets_cache_dir,
     run,
     set_hf_datasets_cache,
+    text_lm_group_overrides,
     text_train_settings,
 )
 from .vision_alignment_data import (
@@ -663,6 +665,7 @@ def _build_train_module(
     *,
     text_only: bool,
     text: dict | None = None,
+    lm: OLMoDDPModelConfig | None = None,
     padding_input_token_id: int | None = None,
     balance_vit_crops: bool = False,
     skip_nonfinite_grad_steps: bool = False,
@@ -690,26 +693,20 @@ def _build_train_module(
         lm_lr = float(text_optim["lr"])
         connector_lr, vision_lr = _CONNECTOR_LR_SCALE * lm_lr, lm_lr / _VISION_LR_DIVISOR
         scheduler = Scheduler.from_dict(text["train_module"]["scheduler"])
-        lm_groups = [
-            OptimGroupOverride.from_dict(group) for group in text_optim.get("group_overrides") or []
-        ]
+        lm_groups = text_lm_group_overrides(text)
     else:
         lm_lr, connector_lr, vision_lr = 1e-5, 2e-5, 1e-6
         scheduler = CosWithWarmup(
             warmup=200 * batch_size, alpha_f=0.1, t_max=budget, units=SchedulerUnits.tokens
         )
         optim_settings.update(eps=1e-8, weight_decay=0.1)
-        lm_groups = [
-            OptimGroupOverride(
-                params=[
-                    "*lm.embeddings.weight",
-                    "*lm.embedding_norm.*",
-                    "*lm.blocks.*norm*.weight",
-                    "*lm.lm_head.norm.*",
-                ],
-                opts={"weight_decay": 0.0},
-            )
-        ]
+        no_decay_params = ["*lm.embeddings.weight"]
+        if lm is None or lm.embedding_norm is not None:
+            no_decay_params.append("*lm.embedding_norm.*")
+        no_decay_params.append("*lm.blocks.*norm*.weight")
+        if lm is None or (lm.lm_head is not None and lm.lm_head.layer_norm is not None):
+            no_decay_params.append("*lm.lm_head.norm.*")
+        lm_groups = [OptimGroupOverride(params=no_decay_params, opts={"weight_decay": 0.0})]
     return MultimodalOLMoDDPTrainModuleConfig(
         rank_microbatch_size=microbatch,
         max_sequence_length=sequence_length,
@@ -732,16 +729,9 @@ def _build_train_module(
                         "scheduler_name": "vision",
                     },
                 ),
-                *(
-                    [
-                        OptimGroupOverride(
-                            params=["*lm.embeddings.weight"], opts={"scheduler_name": "embeddings"}
-                        )
-                    ]
-                    if padding_input_token_id is not None
-                    else []
+                *adapt_text_group_overrides(
+                    lm_groups, isolate_embeddings=padding_input_token_id is not None
                 ),
-                *lm_groups,
             ],
             foreach_chunk_size=50_000_000,
             clip_grad_norm_by_scheduler_group=True,
@@ -1296,6 +1286,7 @@ def build_config(
             loader.global_batch_size,
             text_only=recipe.text_loss_share == 1.0,
             text=text,
+            lm=model.lm if isinstance(model.lm, OLMoDDPModelConfig) else None,
             padding_input_token_id=tokenizer.eos_token_id if text_source is not None else None,
             balance_vit_crops=recipe.balance_vit_crops,
             skip_nonfinite_grad_steps=recipe.skip_nonfinite_grad_steps,

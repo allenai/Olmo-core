@@ -108,6 +108,9 @@ MULTIMODAL_OVERRIDES: dict[str, str] = {
         "the chunked weighted loss's per-chunk math under torch.compile (mixed mid-training only)"
     ),
     "model.sync_vit_crops": "the vision encoder pads its crops to the data-parallel maximum only under FSDP",
+    "model.splice_before_embedding_norm": (
+        "whether projected image features splice before embed_scale and embedding_norm"
+    ),
     "model.lm.block*.routed_experts_router.lb_loss_weight": (
         "router load balancing off while the LM is frozen (bridge, perception, also when "
         "started from the pretraining checkpoint); joint restores the pretrained coefficients"
@@ -137,6 +140,12 @@ MULTIMODAL_OVERRIDES: dict[str, str] = {
     "train_module.optim.foreach_chunk_size": "optimizer memory with the vision tower resident",
     "train_module.optim.clip_grad_norm_by_scheduler_group": (
         "connector and vision gradients are on different scales"
+    ),
+    "train_module.optim.skip_nonfinite_grad_steps": (
+        "optionally skip steps with non-finite gradient norm"
+    ),
+    "train_module.optim.skip_spike_steps": (
+        "statistical spike skipping disabled on heterogeneous multimodal batches"
     ),
     "trainer.save_folder": "alignment output folder",
     "trainer.work_dir": "alignment dataset cache",
@@ -700,6 +709,57 @@ def text_train_settings(text: dict | None) -> tuple[dict[str, Any], dict[str, An
             ep_config=TransformerExpertParallelConfig(degree=8),
         )
     return optim_settings, module_settings
+
+
+def adapt_lm_param_pattern(pattern: str) -> str:
+    """Prefix a text-LM parameter pattern with ``*lm.`` for :class:`MultimodalLM`."""
+    pattern = pattern.removeprefix("module.")
+    if pattern.startswith("*lm."):
+        return pattern
+    return f"*{pattern}" if pattern.startswith("lm.") else f"*lm.{pattern}"
+
+
+def text_lm_group_overrides(text: dict | None) -> list[OptimGroupOverride]:
+    """Extract LM optimizer group overrides from a text config dict."""
+    if text is None:
+        return []
+    return [
+        OptimGroupOverride.from_dict(group)
+        for group in text["train_module"]["optim"].get("group_overrides") or []
+    ]
+
+
+def adapt_text_group_overrides(
+    lm_groups: list[OptimGroupOverride],
+    *,
+    isolate_embeddings: bool,
+    include_lm_groups: bool = True,
+    embeddings_lr: float | None = None,
+) -> list[OptimGroupOverride]:
+    """Prefix text-LM override patterns with ``*lm.`` and optionally isolate
+    ``*lm.embeddings.weight`` into its own ``"embeddings"`` clip/scheduler group with zero weight
+    decay."""
+    embedding_patterns = {"*lm.embeddings.weight", "*lm.*embeddings.weight"}
+    adapted: list[OptimGroupOverride] = []
+    embeddings_opts: dict[str, Any] = {}
+    for group in lm_groups:
+        patterns = [adapt_lm_param_pattern(p) for p in group.params]
+        if isolate_embeddings and any(p in embedding_patterns for p in patterns):
+            embeddings_opts.update(group.opts)
+            remaining = [p for p in patterns if p not in embedding_patterns]
+            if remaining and include_lm_groups:
+                adapted.append(OptimGroupOverride(params=remaining, opts=dict(group.opts)))
+        elif include_lm_groups:
+            adapted.append(OptimGroupOverride(params=patterns, opts=dict(group.opts)))
+    if isolate_embeddings:
+        embeddings_opts["weight_decay"] = 0.0
+        if embeddings_lr is not None:
+            embeddings_opts["lr"] = embeddings_lr
+        embeddings_opts["scheduler_name"] = "embeddings"
+        adapted.insert(
+            0, OptimGroupOverride(params=["*lm.embeddings.weight"], opts=embeddings_opts)
+        )
+    return adapted
 
 
 def _build_train_module(

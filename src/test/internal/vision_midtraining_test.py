@@ -882,7 +882,8 @@ def test_text_config_inherits_the_text_midtraining_recipe(mixed_recipe, text_con
     assert groups[("*connector.*",)]["weight_decay"] == 0.0
     assert groups[("*vision.*",)]["weight_decay"] == 0.0
     for group in text_module["optim"]["group_overrides"]:
-        assert groups[tuple(group["params"])] == group["opts"]
+        expected_params = tuple(vision_alignment.adapt_lm_param_pattern(p) for p in group["params"])
+        assert groups[expected_params] == group["opts"]
     for name in ("betas", "eps", "weight_decay", "sigma_factor", "compile"):
         assert getattr(optim, name) == (
             tuple(text_module["optim"][name]) if name == "betas" else text_module["optim"][name]
@@ -1736,12 +1737,20 @@ def test_merged_stage_runs_on_the_given_nodes(merged_stage):
 
 
 def test_merged_stage_isolates_dead_embedding_rows(merged_stage, mixed_recipe):
-    """Padding feeds EOS and the input embeddings clip on their own; the 8K recipe is unchanged."""
+    """Padding feeds EOS and the input embeddings clip on their own with wd=0; the 8K recipe is unchanged."""
     config = merged_stage.build()
     eos = TokenizerConfig.dolma2().eos_token_id
     assert config.train_module.padding_input_token_id == eos
     groups = {tuple(g.params): g.opts for g in config.train_module.optim.group_overrides}
-    assert groups[("*lm.embeddings.weight",)] == {"scheduler_name": "embeddings"}
+    assert groups[("*lm.embeddings.weight",)] == {
+        "weight_decay": 0.0,
+        "scheduler_name": "embeddings",
+    }
+    assert ("embeddings.weight",) not in groups
+    assert (
+        sum("*lm.embeddings.weight" in g.params for g in config.train_module.optim.group_overrides)
+        == 1
+    )
     schedulers = config.train_module.scheduler.schedulers
     assert schedulers["embeddings"] == config.train_module.scheduler.default
     eight_k = mixed_recipe.build()
@@ -1826,3 +1835,136 @@ def test_mixed_stage_routers_take_the_text_stage_emo(text_config, text_emo):
         else:
             assert router.emo is not None and router.emo.causal_pool is True
             assert router.emo.max_document_expert_pool == router.num_experts
+
+
+def test_midtraining_group_overrides_pass_strict_validation(text_config):
+    """Normalized midtraining overrides validate strictly against DDP-wrapped MultimodalOLMoDDPModel."""
+    import torch.nn as nn
+
+    from olmo_core.config import DType
+    from olmo_core.internal.vision_midtraining import _build_train_module
+    from olmo_core.nn.layer_norm import LayerNormConfig, LayerNormType
+    from olmo_core.nn.moe.v2.shared_experts import SharedExpertsConfig
+    from olmo_core.nn.transformer import TransformerBlockType, TransformerType
+
+    class _DDPWrapper(nn.Module):
+        def __init__(self, module: nn.Module):
+            super().__init__()
+            self.module = module
+
+        def named_fp8_weight_stores(self):
+            return self.module.named_fp8_weight_stores()
+
+    vision = VisionEncoderConfig(
+        image_default_input_size=(28, 28),
+        image_patch_size=14,
+        image_emb_dim=32,
+        image_num_heads=2,
+        image_num_key_value_heads=2,
+        image_num_layers=1,
+        image_head_dim=16,
+        image_mlp_dim=64,
+        image_num_pos=5,
+    )
+
+    # 1. Fixture OLMo 3.5 model (has embedding_norm, lm_head.norm, routed experts).
+    lm_fixture = OLMoDDPModelConfig.from_dict(text_config.config["model"])
+    lm_fixture.n_layers = 2
+    lm_fixture.block_overrides = {0: lm_fixture.block_overrides[0]}
+    for block in (lm_fixture.block, *lm_fixture.block_overrides.values()):
+        if hasattr(block.sequence_mixer, "use_experimental_kernels"):
+            block.sequence_mixer.use_experimental_kernels = False
+    wrapped_fixture = _DDPWrapper(
+        MultimodalLMConfig(
+            lm=lm_fixture,
+            vision=vision,
+            connector=VisionConnectorConfig.from_vision_encoder(
+                vision, output_dim=lm_fixture.d_model
+            ),
+            image_patch_token_id=100280,
+        ).build(init_device="meta")
+    )
+
+    # Inherited text config with bare 'embeddings.weight' (standard + merged stage).
+    for pad_id in (None, 100257):
+        tm = _build_train_module(
+            8192,
+            100_000,
+            8192,
+            text_only=False,
+            text=text_config.config,
+            lm=lm_fixture,
+            padding_input_token_id=pad_id,
+        )
+        tm.optim._validate_group_overrides_globally([wrapped_fixture], strict=True)
+
+    # Wildcard-prefixed text config (e.g. OLMoE3-dev '*embeddings.weight') with isolated embeddings.
+    wildcard_text = json.loads(json.dumps(text_config.config))
+    wildcard_text["train_module"]["optim"]["group_overrides"] = [
+        {
+            "params": ["*embeddings.weight", "*embedding_norm.weight"],
+            "opts": {"weight_decay": 0.0},
+            "_CLASS_": "olmo_core.optim.config.OptimGroupOverride",
+        }
+    ]
+    tm_wildcard = _build_train_module(
+        8192,
+        100_000,
+        8192,
+        text_only=False,
+        text=wildcard_text,
+        lm=lm_fixture,
+        padding_input_token_id=100257,
+    )
+    tm_wildcard.optim._validate_group_overrides_globally([wrapped_fixture], strict=True)
+
+    # text=None on fixture model (standard + merged stage).
+    for pad_id in (None, 100257):
+        tm = _build_train_module(
+            8192,
+            100_000,
+            8192,
+            text_only=False,
+            text=None,
+            lm=lm_fixture,
+            padding_input_token_id=pad_id,
+        )
+        tm.optim._validate_group_overrides_globally([wrapped_fixture], strict=True)
+
+    # 2. Minimal OLMoDDPModel without embedding_norm or lm_head.layer_norm.
+    lm_minimal = OLMoDDPModelConfig(
+        name=TransformerType.moe_fused_v2,
+        d_model=64,
+        vocab_size=128,
+        n_layers=2,
+        block=OLMoDDPTransformerBlockConfig(
+            name=TransformerBlockType.moe_fused_v2,
+            sequence_mixer=AttentionConfig(n_heads=4),
+            layer_norm=LayerNormConfig(name=LayerNormType.rms, bias=False),
+            shared_experts=SharedExpertsConfig(
+                d_model=64, hidden_size=64, num_experts=1, bias=False, dtype=DType.float32
+            ),
+        ),
+        lm_head=LMHeadConfig(),
+    )
+    wrapped_minimal = _DDPWrapper(
+        MultimodalLMConfig(
+            lm=lm_minimal,
+            vision=vision,
+            connector=VisionConnectorConfig.from_vision_encoder(
+                vision, output_dim=lm_minimal.d_model
+            ),
+            image_patch_token_id=1,
+        ).build(init_device="meta")
+    )
+    for pad_id in (None, 100):
+        tm = _build_train_module(
+            8192,
+            100_000,
+            8192,
+            text_only=False,
+            text=None,
+            lm=lm_minimal,
+            padding_input_token_id=pad_id,
+        )
+        tm.optim._validate_group_overrides_globally([wrapped_minimal], strict=True)
