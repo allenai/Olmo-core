@@ -336,7 +336,11 @@ def test_batch_index_spans_shards_and_batches(tmp_path):
                 writer.write_batch(pa.record_batch([ids, [b"x"] * 250], schema=schema))
                 k += 250
     assert nv.write_batch_index(str(out)) == 3000
+    bidx = json.loads((out / nv.BATCH_INDEX).read_text())
+    assert isinstance(bidx["id_sha256"], str) and len(bidx["id_sha256"]) == 64
     indexed = nv._IndexedArrow(str(out))
+    assert indexed.id_sha256 == bidx["id_sha256"]
+    assert indexed.ordered_id_sha256() == bidx["id_sha256"]
     assert [indexed[i]["id"] for i in (0, 249, 250, 999, 1000, 2999)] == [
         "0000",
         "0249",
@@ -345,3 +349,468 @@ def test_batch_index_spans_shards_and_batches(tmp_path):
         "1000",
         "2999",
     ]
+    # Legacy batch_index.json without id_sha256 computes the exact same digest across shards.
+    bidx.pop("id_sha256")
+    (out / nv.BATCH_INDEX).write_text(json.dumps(bidx))
+    legacy = nv._IndexedArrow(str(out))
+    assert legacy.id_sha256 is None
+    assert legacy.ordered_id_sha256() == indexed.id_sha256
+
+    # Shards without an id column omit id_sha256 from batch_index.json.
+    no_id = tmp_path / "no_id"
+    no_id.mkdir()
+    no_id_schema = pa.schema([("image", pa.binary())])
+    with pa.ipc.new_stream(str(no_id / "data-00000-of-00001.arrow"), no_id_schema) as writer:
+        writer.write_batch(pa.record_batch([[b"x", b"y"]], schema=no_id_schema))
+    assert nv.write_batch_index(str(no_id)) == 2
+    assert "id_sha256" not in json.loads((no_id / nv.BATCH_INDEX).read_text())
+
+
+def test_keep_rows_trains_on_the_listed_rows_only(tmp_path, monkeypatch):
+    rows = [
+        _row(name, "1.png", [(f"Question {name}?", f"<think>t</think>{name}")]) for name in "abc"
+    ]
+    root, _ = _prepare(tmp_path, monkeypatch, rows, {"1.png": _png()})
+    keep = tmp_path / "keep.json"
+    keep.write_text(json.dumps({"prepared_rows": 3, "rows": [2, 0]}))
+    tok = _PromptTok()
+    ds = NemotronImageDatasetConfig(
+        subset="nemotron_ecd", dataset_path=str(root), max_crops=1, keep_rows_path=str(keep)
+    ).build(tok)
+    assert len(ds) == 2
+    ds[0], ds[1]
+    asked = [p for p in tok.prompts if p]
+    assert asked == ["chart_reasoning: Question c?", "chart_reasoning: Question a?"]
+
+
+@pytest.mark.parametrize(
+    "keep",
+    [
+        {"prepared_rows": 4, "rows": [0]},
+        {"prepared_rows": 3, "rows": [3]},
+        {"prepared_rows": 3, "rows": []},
+        {"prepared_rows": 3, "rows": [0], "id_sha256": ""},
+        {"prepared_rows": 3, "rows": [0], "id_sha256": 123},
+        {"prepared_rows": 3, "rows": [0], "id_sha256": "0" * 64},
+    ],
+)
+def test_keep_rows_made_for_another_preparation_is_refused(tmp_path, monkeypatch, keep):
+    rows = [_row(name, "1.png", [("Q?", "<think>t</think>A")]) for name in "abc"]
+    root, _ = _prepare(tmp_path, monkeypatch, rows, {"1.png": _png()})
+    path = tmp_path / "keep.json"
+    path.write_text(json.dumps(keep))
+    with pytest.raises(OLMoConfigurationError):
+        NemotronImageDatasetConfig(
+            subset="nemotron_ecd", dataset_path=str(root), keep_rows_path=str(path)
+        ).build(_PromptTok())
+
+
+def test_keep_rows_id_sha256_catches_same_count_reordering(tmp_path, monkeypatch, caplog):
+    from olmo_core.data.multimodal.dataset_compat import IndexedArrow
+    from olmo_core.data.multimodal.sft_common import load_keep_rows, write_keep_rows
+
+    rows = [
+        _row(name, "1.png", [(f"Question {name}?", f"<think>t</think>{name}")]) for name in "abc"
+    ]
+    prep1, prep2 = tmp_path / "prep1", tmp_path / "prep2"
+    prep1.mkdir()
+    prep2.mkdir()
+    root1, _ = _prepare(prep1, monkeypatch, rows, {"1.png": _png()})
+    digest1 = IndexedArrow(str(root1 / "nemotron_ecd")).ordered_id_sha256()
+    keep = tmp_path / "keep_bound.json"
+    write_keep_rows(str(keep), [2, 0], prepared_rows=3, id_sha256=digest1)
+
+    tok = _PromptTok()
+    with caplog.at_level("WARNING"):
+        ds = NemotronImageDatasetConfig(
+            subset="nemotron_ecd", dataset_path=str(root1), max_crops=1, keep_rows_path=str(keep)
+        ).build(tok)
+    assert len(ds) == 2
+    assert "has no 'id_sha256'" not in caplog.text
+
+    # Rebuilt preparation with the exact same row count but reversed row order is refused.
+    root2, _ = _prepare(prep2, monkeypatch, list(reversed(rows)), {"1.png": _png()})
+    with pytest.raises(OLMoConfigurationError, match="row IDs do not match"):
+        NemotronImageDatasetConfig(
+            subset="nemotron_ecd", dataset_path=str(root2), max_crops=1, keep_rows_path=str(keep)
+        ).build(_PromptTok())
+
+    # A caller that cannot verify 'id_sha256' refuses a digest-bound keep file rather than ignoring it.
+    with pytest.raises(OLMoConfigurationError, match="cannot be verified"):
+        load_keep_rows(str(keep), 3, "no_id_source")
+
+    # Legacy file without 'id_sha256' loads with a warning by default, or fails if required.
+    legacy = tmp_path / "keep_legacy.json"
+    write_keep_rows(str(legacy), [0, 2], prepared_rows=3)
+    with caplog.at_level("WARNING"):
+        assert load_keep_rows(str(legacy), 3, "prep1", expected_id_sha256=digest1).tolist() == [
+            0,
+            2,
+        ]
+    assert "has no 'id_sha256'" in caplog.text
+    with pytest.raises(OLMoConfigurationError, match="missing 'id_sha256'"):
+        load_keep_rows(str(legacy), 3, "prep1", expected_id_sha256=digest1, require_id_sha256=True)
+
+
+# ---------------------------------------------------------------------------
+# Caption overrides
+# ---------------------------------------------------------------------------
+
+
+def _caption_rows(captions):
+    return [
+        _row(f"row{k}", f"{k}.png", [("Describe this image.", caption)])
+        for k, caption in enumerate(captions)
+    ]
+
+
+def _prepare_captions(tmp_path, monkeypatch, captions, name="nemotron_openimages_1"):
+    tmp_path.mkdir(exist_ok=True)
+    images = {f"{k}.png": _png((64 + 8 * k, 48)) for k in range(len(captions))}
+    root, stats = _prepare(tmp_path, monkeypatch, _caption_rows(captions), images, name=name)
+    assert stats["rows"] == len(captions)
+    return root
+
+
+def _captions_dataset(root, overrides=None, name="nemotron_openimages_1", **kwargs):
+    return NemotronImageDatasetConfig(
+        subset=name,
+        dataset_path=str(root),
+        max_crops=1,
+        caption_overrides=None if overrides is None else str(overrides),
+        **kwargs,
+    ).build(_PromptTok())
+
+
+def _assert_same_example(a, b):
+    import numpy as np
+
+    assert set(a) == set(b)
+    for key in a:
+        np.testing.assert_array_equal(a[key], b[key], err_msg=key)
+
+
+OLD_CAPTIONS = ["An old caption of a dog.", "An old caption of a cat.", "An old one of a bird."]
+NEW_CAPTIONS = ["A photograph of a brown dog on grass.", "A drawing of a cat.", "A chart of birds."]
+
+
+def _expected_override_example(ds, index: int, caption: str, epoch: int = 0, *, row_index=None):
+    from PIL import Image
+
+    from olmo_core.data.multimodal.message_sequence import encode_sft_example
+    from olmo_core.data.multimodal.sft_common import truncate_for_format
+
+    k = index if row_index is None else row_index
+    row = ds._data[k]
+    cfg = ds.config
+    seq = encode_sft_example(
+        ds.tokenizer,
+        Image.open(io.BytesIO(row["image"])).convert("RGB"),
+        [(f"{ds.style}:", caption)],
+        max_crops=cfg.max_crops,
+        loss_token_weighting=cfg.loss_token_weighting,
+        message_weight=cfg.message_weight,
+        token_ids=cfg.token_ids,
+        message_format=cfg.message_format,
+        shuffle_rng=ds.epoch_rng(index, epoch),
+    )
+    return truncate_for_format(seq, cfg.max_sequence_length, cfg.token_ids, cfg.message_format)
+
+
+def test_caption_overrides_replace_the_prepared_captions(tmp_path, monkeypatch):
+    """With the option, each row uses the override caption behind the bare style tag (dropping
+    the stale prepared question)."""
+    import pickle
+
+    old = _prepare_captions(tmp_path / "old", monkeypatch, OLD_CAPTIONS)
+    store = tmp_path / "captions.arrow"
+    written = nv.write_caption_overrides(
+        str(store),
+        "nemotron_openimages_1",
+        [(f"row{k}", caption) for k, caption in enumerate(NEW_CAPTIONS)],
+        batch_rows=2,  # two record batches
+    )
+    assert written == {"rows": 3, "captions": 3}
+    overridden = _captions_dataset(old, store)
+    plain = _captions_dataset(old)
+    assert len(overridden) == 3
+    for k in range(3):
+        expected = _expected_override_example(overridden, k, NEW_CAPTIONS[k])
+        overridden.tokenizer.prompts.clear()
+        got = overridden[k]
+        _assert_same_example(got, expected)
+        assert [p for p in overridden.tokenizer.prompts if p] == ["detailed_caption:"]
+        assert len(got["input_ids"]) != len(plain[k]["input_ids"])
+    # As the mixture loader reads it, and from a data worker's copy.
+    _assert_same_example(
+        overridden.get(2, 1), _expected_override_example(overridden, 2, NEW_CAPTIONS[2], epoch=1)
+    )
+    clone = pickle.loads(pickle.dumps(overridden))
+    assert clone._captions._reader is None
+    _assert_same_example(clone[1], _expected_override_example(overridden, 1, NEW_CAPTIONS[1]))
+
+
+def test_without_caption_overrides_examples_are_the_prepared_rows(tmp_path, monkeypatch):
+    """The option unset: each example is the prepared row's own turns, built as before."""
+    from PIL import Image
+
+    from olmo_core.data.multimodal.message_sequence import encode_sft_example
+    from olmo_core.data.multimodal.sft_common import truncate_for_format
+
+    root = _prepare_captions(tmp_path / "old", monkeypatch, OLD_CAPTIONS)
+    ds = _captions_dataset(root)
+    assert ds.config.caption_overrides is None and ds._captions is None
+    cfg = ds.config
+    for k in range(3):
+        row = ds._data[k]
+        assert row["responses"] == [OLD_CAPTIONS[k]]
+        seq = encode_sft_example(
+            ds.tokenizer,
+            Image.open(io.BytesIO(row["image"])).convert("RGB"),
+            [(f"detailed_caption: {row['prompts'][0]}", row["responses"][0])],
+            max_crops=cfg.max_crops,
+            loss_token_weighting=cfg.loss_token_weighting,
+            message_weight=cfg.message_weight,
+            token_ids=cfg.token_ids,
+            message_format=cfg.message_format,
+            shuffle_rng=ds.epoch_rng(k),
+        )
+        expected = truncate_for_format(
+            seq, cfg.max_sequence_length, cfg.token_ids, cfg.message_format
+        )
+        _assert_same_example(ds[k], expected)
+
+
+@pytest.mark.parametrize("missing", [None, "", "  \n"])
+def test_caption_overrides_skip_rows_without_a_caption(tmp_path, monkeypatch, missing):
+    """A row the file has no caption for is never trained on its prepared caption: the next
+    usable row is built in its place, as for any unusable row."""
+    old = _prepare_captions(tmp_path / "old", monkeypatch, OLD_CAPTIONS)
+    store = tmp_path / "captions.arrow"
+    captions = [NEW_CAPTIONS[0], missing, NEW_CAPTIONS[2]]
+    written = nv.write_caption_overrides(
+        str(store), "nemotron_openimages_1", [(f"row{k}", c) for k, c in enumerate(captions)]
+    )
+    assert written == {"rows": 3, "captions": 2}
+    overridden = _captions_dataset(old, store)
+    assert len(overridden) == 3
+    _assert_same_example(overridden[0], _expected_override_example(overridden, 0, NEW_CAPTIONS[0]))
+    with pytest.raises(ValueError, match="no caption for row 1"):
+        overridden._build(1)
+    # Row 1 is built as row 2 (using row 2's image, override caption, and RNG stream).
+    row2 = _expected_override_example(overridden, 2, NEW_CAPTIONS[2])
+    _assert_same_example(overridden[1], row2)
+    _assert_same_example(overridden.get(1, 0), row2)
+
+
+def test_caption_overrides_follow_keep_rows(tmp_path, monkeypatch):
+    """The captions are looked up by prepared row, also when a keep-rows file reorders them."""
+    old = _prepare_captions(tmp_path / "old", monkeypatch, OLD_CAPTIONS)
+    store = tmp_path / "captions.arrow"
+    nv.write_caption_overrides(
+        str(store), "nemotron_openimages_1", [(f"row{k}", c) for k, c in enumerate(NEW_CAPTIONS)]
+    )
+    keep = tmp_path / "keep.json"
+    keep.write_text(json.dumps({"prepared_rows": 3, "rows": [2, 0]}))
+    overridden = _captions_dataset(old, store, keep_rows_path=str(keep))
+    assert len(overridden) == 2
+    for pos, row_idx in enumerate((2, 0)):
+        _assert_same_example(
+            overridden[pos],
+            _expected_override_example(overridden, pos, NEW_CAPTIONS[row_idx], row_index=row_idx),
+        )
+
+
+@pytest.mark.parametrize(
+    "case, message",
+    [
+        ("missing", "does not exist"),
+        ("not_a_store", "not a caption overrides file"),
+        ("other_subset", "not of 'nemotron_openimages_1'"),
+        ("fewer_rows", "was made for 2 rows"),
+        ("other_order", "row IDs do not match"),
+    ],
+)
+def test_caption_overrides_made_for_another_preparation_are_refused(
+    tmp_path, monkeypatch, case, message
+):
+    import pyarrow as pa
+
+    root = _prepare_captions(tmp_path / "old", monkeypatch, OLD_CAPTIONS)
+    store = tmp_path / "captions.arrow"
+    rows = [(f"row{k}", caption) for k, caption in enumerate(NEW_CAPTIONS)]
+    if case == "not_a_store":
+        table = pa.table({"id": ["row0"], "text": ["x"]})
+        with pa.OSFile(str(store), "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+            writer.write_table(table)
+    elif case == "other_subset":
+        nv.write_caption_overrides(str(store), "nemotron_openimages_2", rows)
+    elif case == "fewer_rows":
+        nv.write_caption_overrides(str(store), "nemotron_openimages_1", rows[:2])
+    elif case == "other_order":
+        nv.write_caption_overrides(str(store), "nemotron_openimages_1", rows[::-1])
+    with pytest.raises(OLMoConfigurationError, match=message):
+        _captions_dataset(root, store)
+
+
+def _write_legacy_caption_overrides(path, subset: str, rows, *, batch_rows: int = 2) -> None:
+    """Write a pre-digest caption overrides Arrow IPC file (no batch custom_metadata)."""
+    import pyarrow as pa
+
+    schema = pa.schema(
+        [("id", pa.string()), ("caption", pa.string())],
+        metadata={"subset": subset, "batch_rows": str(batch_rows)},
+    )
+    with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_file(sink, schema) as writer:
+        for start in range(0, len(rows), batch_rows):
+            chunk = rows[start : start + batch_rows]
+            writer.write_batch(
+                pa.record_batch(
+                    [[str(r[0]) for r in chunk], [r[1] for r in chunk]],
+                    schema=schema,
+                )
+            )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["indexed_with_digest", "legacy_batch_index", "legacy_overrides", "unindexed_hf_dataset"],
+)
+@pytest.mark.parametrize("batch_rows", [2, 5])
+def test_caption_overrides_validate_every_interior_row_id(tmp_path, monkeypatch, mode, batch_rows):
+    """Interior row-ID mismatches (even when rows 0, N//2, and N-1 match) are rejected at init."""
+    captions = [f"Caption {k}." for k in range(5)]
+    root = _prepare_captions(tmp_path / "prep", monkeypatch, captions)
+    prepared_dir = root / "nemotron_openimages_1"
+    if mode == "legacy_batch_index":
+        bidx = json.loads((prepared_dir / nv.BATCH_INDEX).read_text())
+        bidx.pop("id_sha256", None)
+        (prepared_dir / nv.BATCH_INDEX).write_text(json.dumps(bidx))
+    elif mode == "unindexed_hf_dataset":
+        (prepared_dir / nv.BATCH_INDEX).unlink()
+
+    good_rows = [(f"row{k}", f"New {k}.") for k in range(5)]
+    # Rows 0, 2 (5 // 2), and 4 (5 - 1) still match; only interior rows 1 and 3 are swapped.
+    bad_rows = [good_rows[0], good_rows[3], good_rows[2], good_rows[1], good_rows[4]]
+
+    good_store = tmp_path / "good.arrow"
+    bad_store = tmp_path / "bad.arrow"
+    if mode == "legacy_overrides":
+        _write_legacy_caption_overrides(
+            good_store, "nemotron_openimages_1", good_rows, batch_rows=batch_rows
+        )
+        _write_legacy_caption_overrides(
+            bad_store, "nemotron_openimages_1", bad_rows, batch_rows=batch_rows
+        )
+    else:
+        nv.write_caption_overrides(
+            str(good_store), "nemotron_openimages_1", good_rows, batch_rows=batch_rows
+        )
+        nv.write_caption_overrides(
+            str(bad_store), "nemotron_openimages_1", bad_rows, batch_rows=batch_rows
+        )
+
+    ds = _captions_dataset(root, good_store)
+    assert len(ds) == 5
+    if mode == "indexed_with_digest":
+        # O(1) validation using stored digests opens zero prepared Arrow shards at init.
+        assert ds._data._buffers == {}
+
+    with pytest.raises(OLMoConfigurationError, match="row IDs do not match"):
+        _captions_dataset(root, bad_store)
+
+
+def test_caption_overrides_runtime_id_mismatch_is_not_skipped(tmp_path, monkeypatch):
+    """A runtime override ID mismatch raises OLMoConfigurationError instead of silently skipping."""
+    root = _prepare_captions(tmp_path / "old", monkeypatch, OLD_CAPTIONS)
+    good_store = tmp_path / "good.arrow"
+    bad_store = tmp_path / "bad.arrow"
+    nv.write_caption_overrides(
+        str(good_store),
+        "nemotron_openimages_1",
+        [(f"row{k}", c) for k, c in enumerate(NEW_CAPTIONS)],
+    )
+    nv.write_caption_overrides(
+        str(bad_store),
+        "nemotron_openimages_1",
+        [("row0", NEW_CAPTIONS[0]), ("wrong_id", NEW_CAPTIONS[1]), ("row2", NEW_CAPTIONS[2])],
+    )
+    ds = _captions_dataset(root, good_store)
+    # Swap the backing overrides post-init to simulate stale/forged metadata.
+    ds._captions = nv._CaptionOverrides(str(bad_store), "nemotron_openimages_1", len(ds._data))
+    with pytest.raises(OLMoConfigurationError, match="caption overrides row 1 is 'wrong_id'"):
+        _ = ds[1]
+    assert getattr(ds, "_row_skip_count", 0) == 0
+
+
+def test_caption_overrides_are_for_caption_subsets(tmp_path, monkeypatch):
+    rows = [_row("row0", "1.png", [("Q?", "<think>t</think>A")])]
+    root, _ = _prepare(tmp_path, monkeypatch, rows, {"1.png": _png()})
+    store = tmp_path / "captions.arrow"
+    nv.write_caption_overrides(str(store), "nemotron_ecd", [("row0", "A caption.")])
+    with pytest.raises(OLMoConfigurationError, match="not a caption subset"):
+        _captions_dataset(root, store, name="nemotron_ecd")
+    with pytest.raises(OLMoConfigurationError, match="unknown Nemotron subset"):
+        nv.write_caption_overrides(str(store), "no_such_subset", [("row0", "A caption.")])
+
+
+def test_strip_think_tags_defaults_on_for_reasoning(tmp_path, monkeypatch):
+    from ._helpers import FakeTokenizer
+
+    assert (
+        nv.strip_think_tags("<think>\nStep 1.\n</think>\n\\boxed{42}") == "Step 1.\n\n\\boxed{42}"
+    )
+    assert nv.strip_think_tags("Plain caption text.") == "Plain caption text."
+
+    rows = [_row("a", "1.png", [("How many?", "<think>Count 1, 2.</think>2")])]
+    root, _ = _prepare(tmp_path, monkeypatch, rows, {"1.png": _png()})
+
+    tok_default = FakeTokenizer()
+    ds_default = NemotronImageDatasetConfig(
+        subset="nemotron_ecd", dataset_path=str(root), max_crops=1
+    ).build(tok_default)
+    assert ds_default.config.strip_think_tags is True
+    _ = ds_default[0]
+    joined_default = "".join(tok_default.encoded)
+    assert "<think>" not in joined_default and "</think>" not in joined_default
+    assert "Count 1, 2.\n\n2" in joined_default
+
+    tok_keep = FakeTokenizer()
+    ds_keep = NemotronImageDatasetConfig(
+        subset="nemotron_ecd", dataset_path=str(root), max_crops=1, strip_think_tags=False
+    ).build(tok_keep)
+    _ = ds_keep[0]
+    assert "<think>" in "".join(tok_keep.encoded)
+
+
+def test_style_override_and_high_res_validation(tmp_path, monkeypatch):
+    root = _prepare_captions(tmp_path / "old", monkeypatch, OLD_CAPTIONS)
+    store = tmp_path / "ln.arrow"
+    nv.write_caption_overrides(
+        str(store),
+        "nemotron_openimages_1",
+        [(f"row{k}", c) for k, c in enumerate(NEW_CAPTIONS)],
+    )
+    tok = _PromptTok()
+    ds = NemotronImageDatasetConfig(
+        subset="nemotron_openimages_1",
+        dataset_path=str(root),
+        caption_overrides=str(store),
+        style="localized_narrative",
+        max_crops=1,
+        p_high_res=0.5,
+        high_res_max_crops=4,
+    ).build(tok)
+    assert ds.style == "localized_narrative"
+    assert ds[0]["loss_masks"].sum() > 0
+    assert "localized_narrative:" in tok.prompts
+
+    for bad in (
+        dict(style=""),
+        dict(style="  "),
+        dict(p_high_res=-0.1),
+        dict(p_high_res=1.5),
+        dict(high_res_max_crops=0),
+    ):
+        with pytest.raises(OLMoConfigurationError):
+            NemotronImageDatasetConfig(subset="nemotron_openimages_1", **bad).validate()

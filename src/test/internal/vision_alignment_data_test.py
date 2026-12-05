@@ -73,3 +73,50 @@ def test_pinned_manifests_are_the_default_artifacts():
     for name, digest in ALIGNMENT_ARTIFACT_MANIFESTS.items():
         path = Path(DEFAULT_ALIGNMENT_ARTIFACT_ROOT) / name
         assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, name
+
+
+def test_build_stage1_v3_sources_pointing_audit_toggle(tmp_path):
+    import json
+
+    from olmo_core.internal.vision_alignment_data import build_stage1_v3_sources
+
+    folder = tmp_path / "perception-provenance-v2"
+    folder.mkdir()
+    entry = {"physical_split": "train", "selection": {"path": "train.indices"}}
+    (folder / "vision-alignment-perception-provenance.json").write_text(
+        json.dumps(
+            {"sources": {"pixmo_caption": {"train": entry}, "pixmo_transcript": {"train": entry}}}
+        )
+    )
+
+    v6 = build_stage1_v3_sources("joint", 65536, str(tmp_path))
+    assert (
+        v6["pixmo_points_v2"].filter_audit,
+        v6["pixmo_points_v2"].n_easy_samples,
+        v6["pixmo_points_v2"].p_paired_negatives,
+        v6["pixmo_points_v2"].audit_style,
+    ) == (False, 2, 0.25, ("aux_point_count", "aux_pointing"))
+    assert (v6["pixmo_count_v2"].filter_audit, v6["pixmo_count_v2"].audit_style) == (
+        False,
+        ("aux_point_count", "aux_pointing"),
+    )
+    assert (v6["cosyn_point_v2"].filter_audit, v6["cosyn_point_v2"].audit_style) == (
+        False,
+        "aux_cosyn_point",
+    )
+
+    filtered = build_stage1_v3_sources("joint", 65536, str(tmp_path), filter_pointing_audit=True)
+    assert (
+        filtered["pixmo_points_v2"].filter_audit,
+        filtered["pixmo_points_v2"].n_easy_samples,
+        filtered["pixmo_points_v2"].p_paired_negatives,
+        filtered["pixmo_points_v2"].audit_style,
+    ) == (True, 1, 0.125, None)
+    assert (filtered["pixmo_count_v2"].filter_audit, filtered["pixmo_count_v2"].audit_style) == (
+        True,
+        None,
+    )
+    assert (filtered["cosyn_point_v2"].filter_audit, filtered["cosyn_point_v2"].audit_style) == (
+        True,
+        None,
+    )

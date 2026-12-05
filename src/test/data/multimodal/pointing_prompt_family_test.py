@@ -169,6 +169,54 @@ def test_audit_style_needs_an_audited_build(tmp_path):
         CoSynPointDatasetConfig(
             dataset_path=_write_cosyn_point(tmp_path), audit_style="aux_cosyn_point"
         ).build(_PromptTok())
+    with pytest.raises(OLMoConfigurationError, match="audit_result"):
+        CoSynPointDatasetConfig(dataset_path=_write_cosyn_point(tmp_path), filter_audit=True).build(
+            _PromptTok()
+        )
+
+
+def test_audited_cosyn_filter_audit_drops_failed_questions_and_rows(tmp_path):
+    """With ``filter_audit=True``, failed-audit questions are dropped and rows whose every
+    question failed are omitted."""
+    from datasets import Dataset, DatasetDict
+    from PIL import Image
+
+    from olmo_core.data.multimodal import CoSynPointDatasetConfig
+    from olmo_core.exceptions import OLMoConfigurationError
+
+    img0, img1 = str(tmp_path / "c0.png"), str(tmp_path / "c1.png")
+    Image.new("RGB", (64, 48), color=(30, 80, 140)).save(img0)
+    Image.new("RGB", (64, 48), color=(140, 80, 30)).save(img1)
+    rows = {
+        "image": [img0, img1],
+        "questions": [
+            ["Find the date.", "Find the signature."],
+            ["Find the title.", "Find the footer."],
+        ],
+        "answer_points": [
+            [{"x": [10.0], "y": [20.0]}, {"x": [30.0], "y": [40.0]}],
+            [{"x": [15.0], "y": [25.0]}, {"x": [], "y": []}],
+        ],
+        "names": [["Date", "Signature"], ["Title", "Footer"]],
+        "audit_result": [["error", "clear_error"], ["correct", "clear_error"]],
+    }
+    path = tmp_path / "cosyn-v2-filter"
+    DatasetDict({"train": Dataset.from_dict(rows)}).save_to_disk(str(path))
+    tok = _PromptTok()
+    ds = CoSynPointDatasetConfig(
+        dataset_path=str(path), filter_audit=True, require_split=True, max_crops=1, **STAGE1
+    ).build(tok)
+    assert len(ds) == 1
+    assert ds.raw_image_references(0) == (img1,)
+    ds.validate_required_annotations()
+    ex = ds[0]
+    assert ex["loss_masks"].sum() > 0
+    assert [p for p in tok.prompts if p] == ["cosyn_point: Find the title."]
+
+    with pytest.raises(OLMoConfigurationError, match="mutually exclusive"):
+        CoSynPointDatasetConfig(
+            dataset_path=str(path), filter_audit=True, audit_style="aux_cosyn_point"
+        ).build(tok)
 
 
 def test_stage1_v2_pointing_uses_the_audited_cosyn_build():

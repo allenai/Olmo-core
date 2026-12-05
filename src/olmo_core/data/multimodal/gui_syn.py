@@ -61,6 +61,7 @@ from .sft_common import (
     EpochSeededExamples,
     SftMessageFormat,
     validate_annotation_sampling,
+    validate_crop_config,
     validate_max_turns_per_doc,
 )
 from .sft_formatter import SftFormatter
@@ -137,6 +138,10 @@ class GuiSynDatasetConfig(Config):
     (mm_olmo ``p_intent``)."""
 
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that a training example is cropped with :attr:`high_res_max_crops` instead of
+    :attr:`max_crops`."""
+    high_res_max_crops: int = 24
     loss_token_weighting: str = "none"
     """``"none"`` weights every response token equally, like the other v2 pointing sources."""
     message_weight: Optional[float] = None
@@ -169,6 +174,7 @@ class GuiSynDatasetConfig(Config):
             raise OLMoConfigurationError("p_intent must be in [0, 1]")
         validate_annotation_sampling(self.annotation_sampling, self.loss_token_weighting)
         validate_max_turns_per_doc(self.max_turns_per_doc, self.annotation_sampling)
+        validate_crop_config(self.max_crops, self.p_high_res, self.high_res_max_crops)
 
     def build(self, tokenizer) -> "GuiSynDataset":
         self.validate()
@@ -268,6 +274,8 @@ class GuiSynDataset(EpochSeededExamples):
                 image,
                 branches,
                 max_crops=cfg.max_crops,
+                p_high_res=cfg.p_high_res,
+                high_res_max_crops=cfg.high_res_max_crops,
                 loss_token_weighting=cfg.loss_token_weighting,
                 message_weight=cfg.message_weight,
                 shuffle_rng=rng,

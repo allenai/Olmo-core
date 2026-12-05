@@ -241,10 +241,9 @@ def test_points_v2_config_validation(tmp_path):
 
 
 @pytest.mark.parametrize("config_cls", [PixMoPointsV2DatasetConfig, PixMoCountV2DatasetConfig])
-@pytest.mark.parametrize("knob", ["prompt_templates", "system_prompt", "p_high_res"])
+@pytest.mark.parametrize("knob", ["prompt_templates", "system_prompt"])
 def test_v2_configs_are_stage1_only(config_cls, knob):
-    """The prompt family is fixed to the released pretrain's (bare label behind ``"<style>:"``),
-    so no default or override can change it."""
+    """The prompt family is fixed to the stage-1 bare-label style prefix."""
     assert STAGE1_PROMPT_FAMILY == {
         "prompt_templates": "none",
         "system_prompt": "style_and_length_v2",
@@ -692,3 +691,31 @@ def test_stage1_rejects_empty_mixture_sources():
     with pytest.raises(OLMoConfigurationError) as e:
         mod._size_fractions([0, 3], "sqrt")
     assert "['0']" in str(e.value)
+
+
+def _write_large_image(tmp_path, size=(1200, 900)):
+    """Replace the fixtures' 64x48 image with one that fills more crops than ``max_crops``."""
+    from PIL import Image
+
+    Image.new("RGB", size, color=(30, 200, 30)).save(tmp_path / "img.png")
+
+
+@pytest.mark.parametrize("cfg_fn", [_points_cfg, _count_cfg])
+def test_v2_high_res_share_draws_the_larger_crop_budget(tmp_path, cfg_fn):
+    from ._helpers import assert_high_res_sampling
+
+    path = (_write_points_v2 if cfg_fn is _points_cfg else _write_count_v2)(tmp_path)
+    _write_large_image(tmp_path)
+    tok = _FakeTok()
+
+    def build(**kw):
+        kw.setdefault("high_res_max_crops", 6)
+        cfg = cfg_fn(path, **kw)
+        cfg.max_crops = 2
+        return cfg.build(tok)
+
+    assert_high_res_sampling(build, use_get=False)
+
+    for bad in (dict(p_high_res=1.5), dict(p_high_res=-0.1), dict(high_res_max_crops=0)):
+        with pytest.raises(OLMoConfigurationError, match="high_res"):
+            cfg_fn(path, **bad).validate()

@@ -65,6 +65,7 @@ from .sft_common import (
     select_annotation,
     truncate_for_format,
     validate_annotation_sampling,
+    validate_crop_config,
     validate_max_turns_per_doc,
 )
 from .sft_formatter import SftFormatter
@@ -223,6 +224,10 @@ class PixMoPointsV2DatasetConfig(Config):
     (mm_olmo ``PixMoPointV2.format_example``)."""
 
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that a training example is cropped with :attr:`high_res_max_crops` instead of
+    :attr:`max_crops`."""
+    high_res_max_crops: int = 24
     loss_token_weighting: str = "none"
     """``"none"`` weights every response token equally, as the released Molmo2 pretrain does for
     its pointing sources (``loss_token_weighting: None``)."""
@@ -262,6 +267,7 @@ class PixMoPointsV2DatasetConfig(Config):
             raise OLMoConfigurationError("n_easy_samples / n_hard_negatives must be >= 0")
         validate_annotation_sampling(self.annotation_sampling, self.loss_token_weighting)
         validate_max_turns_per_doc(self.max_turns_per_doc, self.annotation_sampling)
+        validate_crop_config(self.max_crops, self.p_high_res, self.high_res_max_crops)
 
     def build(self, tokenizer) -> "PixMoPointsV2Dataset":
         self.validate()
@@ -314,6 +320,8 @@ def _build_selected_example(
             fmt.format_turns(msg, index=index, rng=branch_rng)[0] for msg in messages
         ],
         max_crops=cfg.max_crops,
+        p_high_res=cfg.p_high_res,
+        high_res_max_crops=cfg.high_res_max_crops,
         loss_token_weighting=cfg.loss_token_weighting,
         token_ids=cfg.token_ids,
         message_weight=message_weight,
@@ -496,6 +504,8 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
                 _open_image(row["image"]),
                 branches,
                 max_crops=cfg.max_crops,
+                p_high_res=cfg.p_high_res,
+                high_res_max_crops=cfg.high_res_max_crops,
                 loss_token_weighting=cfg.loss_token_weighting,
                 message_weight=cfg.message_weight,
                 shuffle_rng=rng,
@@ -540,6 +550,10 @@ class PixMoCountV2DatasetConfig(Config):
     ``("aux_point_count", "aux_pointing")``."""
 
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that a training example is cropped with :attr:`high_res_max_crops` instead of
+    :attr:`max_crops`."""
+    high_res_max_crops: int = 24
     loss_token_weighting: str = "none"
     """``"none"`` weights every response token equally, as the released Molmo2 pretrain does for
     its pointing sources (``loss_token_weighting: None``)."""
@@ -569,6 +583,7 @@ class PixMoCountV2DatasetConfig(Config):
             raise OLMoConfigurationError("audit_style must be None or name at least one style")
         validate_annotation_sampling(self.annotation_sampling, self.loss_token_weighting)
         validate_max_turns_per_doc(self.max_turns_per_doc, self.annotation_sampling)
+        validate_crop_config(self.max_crops, self.p_high_res, self.high_res_max_crops)
 
     def build(self, tokenizer) -> "PixMoCountV2Dataset":
         self.validate()
@@ -686,6 +701,8 @@ class PixMoCountV2Dataset(EpochSeededExamples):
                 pil,
                 branches,
                 max_crops=cfg.max_crops,
+                p_high_res=cfg.p_high_res,
+                high_res_max_crops=cfg.high_res_max_crops,
                 loss_token_weighting=cfg.loss_token_weighting,
                 message_weight=cfg.message_weight,
                 shuffle_rng=rng,
