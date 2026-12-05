@@ -1,8 +1,8 @@
 """
-Document mode of :class:`~olmo_core.nn.vision.MultimodalLM`: language models with recurrent
-sequence mixers (KDA) cannot take attention masks, so packed examples are isolated through
-document boundaries derived from ``example_ids`` and no masks or positions are sent. The mask
-path stays in place for attention-only language models.
+Document mode and hybrid branching of :class:`~olmo_core.nn.vision.MultimodalLM`: recurrent
+sequence mixers (KDA) isolate packed examples through ``doc_lens`` boundaries (and two-pass
+branch plans for prefix-shared sibling branches), while attention layers dual-dispatch to
+FlexAttention / dense SDPA when bidirectional image spans or sibling branches require masks.
 """
 
 from typing import Optional
@@ -13,11 +13,20 @@ import torch
 
 import olmo_core.nn.attention as attention_mod
 from olmo_core.config import DType
+from olmo_core.data.multimodal.sequence_builder import (
+    ATTEND_ALL_SUBSEGMENT_ID,
+    build_branched_sequence,
+    build_packed_sequence,
+)
 from olmo_core.nn.attention import AttentionBackendName, AttentionConfig, AttentionType
+from olmo_core.nn.attention.base import SequenceMixer
 from olmo_core.nn.attention.kda import KimiDeltaAttentionConfig
 from olmo_core.nn.ddp.block import OLMoDDPTransformerBlockConfig
 from olmo_core.nn.layer_norm import LayerNormConfig, LayerNormType
 from olmo_core.nn.lm_head import LMHeadConfig
+from olmo_core.nn.moe.emo import EmoRouterConfig
+from olmo_core.nn.moe.v2.routed_experts import RoutedExpertsConfig
+from olmo_core.nn.moe.v2.router import MoERouterConfigV2
 from olmo_core.nn.moe.v2.shared_experts import SharedExpertsConfig
 from olmo_core.nn.transformer import (
     OLMoDDPModelConfig,
@@ -31,9 +40,13 @@ from olmo_core.nn.vision import (
     VisionEncoderConfig,
     VisionEncoderType,
 )
+from olmo_core.nn.vision.branching import (
+    build_emo_branch_metadata,
+    build_kda_branch_plan,
+    has_sibling_branches,
+)
 from olmo_core.nn.vision.multimodal import (
     document_lengths_from_example_ids,
-    has_sibling_branches,
     image_span_ids_from_token_types,
 )
 from olmo_core.testing import requires_gpu
@@ -47,14 +60,36 @@ def _block_config(
     *,
     d_model: int = _D_MODEL,
     dtype: DType = DType.float32,
+    with_emo: bool = False,
 ) -> OLMoDDPTransformerBlockConfig:
     layer_norm = LayerNormConfig(name=LayerNormType.rms, eps=1e-6, bias=False, dtype=dtype)
+    routed_experts = None
+    routed_router = None
+    if with_emo:
+        routed_experts = RoutedExpertsConfig(
+            d_model=d_model, hidden_size=d_model, num_experts=8, bias=False, dtype=dtype
+        )
+        routed_router = MoERouterConfigV2(
+            d_model=d_model,
+            num_experts=8,
+            top_k=2,
+            lb_loss_weight=0.0,
+            z_loss_weight=0.0,
+            dtype=dtype,
+            emo=EmoRouterConfig(
+                min_document_expert_pool=4,
+                max_document_expert_pool=4,
+                eval_document_expert_pool=4,
+                causal_pool=True,
+                eos_token_id=0,
+            ),
+        )
     return OLMoDDPTransformerBlockConfig(
         name=TransformerBlockType.moe_fused_v2,
         sequence_mixer=mixer,
         layer_norm=layer_norm,
-        routed_experts=None,
-        routed_experts_router=None,
+        routed_experts=routed_experts,
+        routed_experts_router=routed_router,
         shared_experts=SharedExpertsConfig(
             d_model=d_model, hidden_size=2 * d_model, num_experts=1, bias=False, dtype=dtype
         ),
@@ -67,6 +102,7 @@ def _lm_config(
     *,
     d_model: int = _D_MODEL,
     dtype: DType = DType.float32,
+    with_emo: bool = False,
     block_overrides: Optional[dict[int, OLMoDDPTransformerBlockConfig]] = None,
     recompute_each_block: bool = False,
     embedding_norm: bool = False,
@@ -82,7 +118,7 @@ def _lm_config(
         vocab_size=_VOCAB,
         n_layers=2,
         lm_head=LMHeadConfig(bias=False, dtype=dtype),
-        block=_block_config(mixer, d_model=d_model, dtype=dtype),
+        block=_block_config(mixer, d_model=d_model, dtype=dtype, with_emo=with_emo),
         block_overrides=block_overrides,
         embedding_norm=emb_norm,
         recompute_each_block=recompute_each_block,
@@ -106,6 +142,7 @@ def _multimodal_config(
     *,
     d_model: int = _D_MODEL,
     dtype: DType = DType.float32,
+    with_emo: bool = False,
     block_overrides: Optional[dict[int, OLMoDDPTransformerBlockConfig]] = None,
     recompute_each_block: bool = False,
     embedding_norm: bool = False,
@@ -129,6 +166,7 @@ def _multimodal_config(
             mixer,
             d_model=d_model,
             dtype=dtype,
+            with_emo=with_emo,
             block_overrides=block_overrides,
             recompute_each_block=recompute_each_block,
             embedding_norm=embedding_norm,
@@ -137,6 +175,41 @@ def _multimodal_config(
         connector=VisionConnectorConfig.from_vision_encoder(vision, output_dim=d_model),
         image_patch_token_id=1,
     )
+
+
+def _pack_branched_and_doc(
+    P: torch.Tensor, B0: torch.Tensor, B1: torch.Tensor, D1: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    p, b0, b1, d1 = P.shape[1], B0.shape[1], B1.shape[1], D1.shape[1]
+    device = P.device
+    packed_ids = torch.cat([P, B0, B1, D1], dim=1)
+    packed_eid = torch.tensor([[0] * (p + b0 + b1) + [1] * d1], device=device)
+    packed_sub = torch.tensor(
+        [[ATTEND_ALL_SUBSEGMENT_ID] * p + [0] * b0 + [1] * b1 + [0] * d1], device=device
+    )
+    packed_pos = torch.tensor(
+        [list(range(p)) + list(range(p, p + b0)) + list(range(p, p + b1)) + list(range(d1))],
+        device=device,
+    )
+    return packed_ids, packed_eid, packed_sub, packed_pos
+
+
+def _assert_branch_outputs_match(
+    out_p: torch.Tensor,
+    ref_0: torch.Tensor,
+    ref_1: torch.Tensor,
+    ref_d: torch.Tensor,
+    *,
+    p: int,
+    b0: int,
+    b1: int,
+    atol: float,
+    rtol: float,
+) -> None:
+    torch.testing.assert_close(out_p[:, :p], ref_0[:, :p], atol=atol, rtol=rtol)
+    torch.testing.assert_close(out_p[:, p : p + b0], ref_0[:, p:], atol=atol, rtol=rtol)
+    torch.testing.assert_close(out_p[:, p + b0 : p + b0 + b1], ref_1[:, p:], atol=atol, rtol=rtol)
+    torch.testing.assert_close(out_p[:, p + b0 + b1 :], ref_d, atol=atol, rtol=rtol)
 
 
 def _attention_model(init_device: str = "cpu") -> MultimodalOLMoDDPModel:
@@ -264,15 +337,49 @@ def test_document_mode_accepts_packer_subsegment_ids_without_branches():
 
 
 def test_document_mode_rejects_sibling_branch_packing():
+    class _UnsupportedMixer(SequenceMixer):
+        def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
+            del kwargs
+            return x
+
+    # 1. Non-KDA recurrent mixers reject both prefixed and prefixless sibling branches.
     model = _attention_model()
     model._document_mode = True
+    model.lm.blocks["0"].attention = _UnsupportedMixer()  # type: ignore[assignment]
+    model._lm_structure_cache = None
     input_ids = torch.randint(2, _VOCAB, (1, 6))
-    with pytest.raises(ValueError, match="Sibling-branch packing"):
-        model(
-            input_ids,
-            subsegment_ids=torch.tensor([[0, 0, 1, 1, 2, 2]]),
-            position_ids=torch.tensor([[0, 1, 2, 3, 2, 3]]),
-        )
+    for sub in (
+        torch.tensor([[0, 0, 1, 1, 2, 2]]),
+        torch.tensor([[ATTEND_ALL_SUBSEGMENT_ID, ATTEND_ALL_SUBSEGMENT_ID, 0, 0, 1, 1]]),
+    ):
+        with pytest.raises(ValueError, match="only supported for KimiDeltaAttention"):
+            model(input_ids, subsegment_ids=sub, position_ids=torch.tensor([[0, 1, 0, 1, 0, 1]]))
+
+    # 2. Malformed subsegment layouts (non-contiguous, descending, mid-example ATTEND_ALL,
+    #    or branch IDs >= ATTEND_ALL_SUBSEGMENT_ID) are rejected.
+    attn_model = _attention_model()
+    attn_model._document_mode = True
+    for bad_sub in (
+        torch.tensor([[0, 0, 1, 1, 0, 0]]),
+        torch.tensor([[1, 1, 0, 0, 0, 0]]),
+        torch.tensor([[0, 0, ATTEND_ALL_SUBSEGMENT_ID, 1, 1, 1]]),
+        torch.tensor(
+            [
+                [
+                    ATTEND_ALL_SUBSEGMENT_ID,
+                    ATTEND_ALL_SUBSEGMENT_ID + 1,
+                    ATTEND_ALL_SUBSEGMENT_ID + 2,
+                ]
+                * 2
+            ]
+        ),
+    ):
+        with pytest.raises(ValueError, match="Sibling-branch packing"):
+            attn_model(
+                input_ids,
+                subsegment_ids=bad_sub,
+                position_ids=torch.tensor([[0, 1, 0, 1, 0, 1]]),
+            )
 
 
 def test_boundaries_off_for_a_recurrent_lm_sends_nothing_to_mask():
@@ -302,6 +409,103 @@ def test_config_decides_document_mode():
     assert model.has_recurrent_mixers() and not model.uses_document_boundaries()
 
 
+def test_build_kda_branch_plan_handles_short_prefix_and_unbranched_mix():
+    # Row 0: branched ex 0 with short prefix (len 2 < conv_tail_len=3) + 2 branches + pad
+    # Row 1: unbranched ex 0 (len 8)
+    sub = torch.tensor(
+        [
+            [ATTEND_ALL_SUBSEGMENT_ID, ATTEND_ALL_SUBSEGMENT_ID, 0, 0, 1, 1, 1, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0],
+        ]
+    )
+    eid = torch.tensor([[0, 0, 0, 0, 0, 0, 0, -1], [0, 0, 0, 0, 0, 0, 0, 0]])
+    res = build_kda_branch_plan(sub, eid, conv_tail_len=3, device=torch.device("cpu"))
+    assert res is not None
+    plan, emo_seg, emo_prefix_end = res
+    assert plan.needs_conv_zero_pad is True
+    assert plan.root_cu_seqlens.tolist() == [0, 2, 3, 11]
+    assert plan.branch_cu_seqlens.tolist() == [0, 2, 5]
+    assert plan.branch_parent_root_idx.tolist() == [0, 0]
+    # Short prefix (indices 0, 1) left-padded with sentinel T=16 for conv_tail_len=3.
+    assert plan.branch_conv_gather_idx.tolist() == [16, 0, 1, 2, 3, 16, 0, 1, 4, 5, 6]
+    assert plan.branch_conv_cu_seqlens.tolist() == [0, 5, 11]
+    assert plan.branch_conv_keep_idx.tolist() == [3, 4, 8, 9, 10]
+    assert emo_prefix_end[0].tolist() == [-1, -1, 1, 1, 1, 1, 1, -1]
+    assert emo_prefix_end[1].tolist() == [-1] * 8
+    assert emo_seg[0].tolist() == [0, 0, 1, 1, 2, 2, 2, 3]
+
+
+def test_prefixless_sibling_branches_plan_emo_and_image_spans():
+    # Both real sequence_builder edge cases emit multi-branch subsegment_ids with no ATTEND_ALL run.
+    seq_packed = build_packed_sequence([5], [[6, 7], [8, 9, 10]], eos_id=0)
+    seq_branched = build_branched_sequence([], [([5, 6], [7]), ([8, 9], [10, 11])], eos_id=0)
+    for seq, expected_cu, expected_seg in (
+        (seq_packed, [0, 3, 7], [0, 0, 0, 1, 1, 1, 1]),
+        (seq_branched, [0, 3, 7], [0, 0, 0, 1, 1, 1, 1]),
+    ):
+        sub = torch.as_tensor(seq["subsegment_ids"])[None]
+        assert ATTEND_ALL_SUBSEGMENT_ID not in sub.tolist()[0]
+        assert has_sibling_branches(sub)
+
+        res = build_kda_branch_plan(sub, None, conv_tail_len=3, device=torch.device("cpu"))
+        assert res is not None
+        plan, emo_seg, emo_prefix_end = res
+        assert plan.branch_gather_idx.numel() == 0
+        assert plan.root_cu_seqlens.tolist() == expected_cu
+        assert plan.inv_perm.tolist() == list(range(sub.shape[1]))
+        assert emo_seg[0].tolist() == expected_seg
+        assert emo_prefix_end[0].tolist() == [-1] * sub.shape[1]
+
+        emo_meta = build_emo_branch_metadata(sub, None, device=torch.device("cpu"))
+        assert emo_meta is not None
+        assert torch.equal(emo_meta[0], emo_seg)
+        assert torch.equal(emo_meta[1], emo_prefix_end)
+
+    # Mixed batch: row 0 has a prefixed branched example + prefixless branched example; row 1 is unbranched.
+    sub_mix = torch.tensor(
+        [
+            [ATTEND_ALL_SUBSEGMENT_ID, ATTEND_ALL_SUBSEGMENT_ID, 0, 0, 1, 1, 0, 0, 1, 1],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ]
+    )
+    eid_mix = torch.tensor(
+        [
+            [0, 0, 0, 0, 0, 0, 1, 1, 1, 1],
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ]
+    )
+    res_mix = build_kda_branch_plan(sub_mix, eid_mix, conv_tail_len=3, device=torch.device("cpu"))
+    assert res_mix is not None
+    plan_mix, seg_mix, pref_mix = res_mix
+    # Roots: ex0 prefix (2), ex1 b0 (2), ex1 b1 (2), row1 unbranched (10).
+    assert plan_mix.root_cu_seqlens.tolist() == [0, 2, 4, 6, 16]
+    assert plan_mix.branch_cu_seqlens.tolist() == [0, 2, 4]
+    assert plan_mix.branch_parent_root_idx.tolist() == [0, 0]
+    assert seg_mix[0].tolist() == [0, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+    assert pref_mix[0].tolist() == [-1, -1, 1, 1, 1, 1, -1, -1, -1, -1]
+    assert seg_mix[1].tolist() == [0] * 10
+    assert pref_mix[1].tolist() == [-1] * 10
+
+    # Adjacent image tokens across sibling branches stay in separate bidirectional spans (no leak).
+    tt = torch.tensor([[1, 1, 1, 1]])
+    eid = torch.tensor([[0, 0, 0, 0]])
+    sub_img = torch.tensor([[0, 0, 1, 1]])
+    assert image_span_ids_from_token_types(tt, eid, sub_img).tolist() == [[1, 1, 2, 2]]
+    model = _attention_model()
+    ids = torch.tensor([[2, 3, 4, 5]])
+    pos = torch.tensor([[0, 1, 0, 1]])
+    with torch.no_grad():
+        base = model(
+            ids, token_type_ids=tt, subsegment_ids=sub_img, position_ids=pos, example_ids=eid
+        )
+        ids_pert = ids.clone()
+        ids_pert[0, 2:] = torch.tensor([10, 11])
+        pert = model(
+            ids_pert, token_type_ids=tt, subsegment_ids=sub_img, position_ids=pos, example_ids=eid
+        )
+    torch.testing.assert_close(pert[:, :2], base[:, :2], atol=0.0, rtol=0.0)
+
+
 def test_embed_and_splice_matches_forward_embeddings():
     model = _attention_model()
     ids = torch.tensor([[2, 1, 1, 3, 4, 5]])
@@ -315,9 +519,9 @@ def test_embed_and_splice_matches_forward_embeddings():
 
 
 @requires_gpu
-def test_hybrid_kda_attn_bidirectional_image_spans(monkeypatch):
-    """Hybrid KDA + Full-Attention: verify native FlashAttention on text-only and
-    per-image bidirectional attention without cross-page leaks."""
+def test_hybrid_kda_attn_bidirectional_image_and_prefix_shared_branching(monkeypatch):
+    """Hybrid KDA + Full-Attention + Causal EMO: verify native FlashAttention on text-only,
+    per-image bidirectional attention, and forward/backward parity for prefix-shared branches."""
     pytest.importorskip("fla")
     device = torch.device("cuda")
     D = 64
@@ -336,7 +540,10 @@ def test_hybrid_kda_attn_bidirectional_image_spans(monkeypatch):
         kda_mixer,
         d_model=D,
         dtype=DType.bfloat16,
-        block_overrides={1: _block_config(attn_mixer, d_model=D, dtype=DType.bfloat16)},
+        with_emo=True,
+        block_overrides={
+            1: _block_config(attn_mixer, d_model=D, dtype=DType.bfloat16, with_emo=True)
+        },
         recompute_each_block=True,
         embedding_norm=True,
     )
@@ -368,6 +575,218 @@ def test_hybrid_kda_attn_bidirectional_image_spans(monkeypatch):
         ids_p2 = ids_m.clone()
         ids_p2[0, 15] = (ids_p2[0, 15] + 3) % (_VOCAB - 2) + 2
         assert (model(ids_p2, token_type_ids=tt_m)[0, 2:8] - base[0, 2:8]).abs().max() == 0.0
+
+    # 3. Prefix-shared branching matches separate isolated documents in forward & backward.
+    P = torch.randint(2, _VOCAB, (1, 10), device=device)
+    B0 = torch.randint(2, _VOCAB, (1, 6), device=device)
+    B1 = torch.randint(2, _VOCAB, (1, 8), device=device)
+    D1 = torch.randint(2, _VOCAB, (1, 8), device=device)
+    tt_P = torch.zeros_like(P)
+    tt_P[0, 2:7] = 1
+    tt_B0, tt_B1 = torch.zeros_like(B0), torch.zeros_like(B1)
+    tt_D1 = torch.zeros_like(D1)
+    tt_D1[0, 1:4] = 1
+
+    packed_ids, packed_eid, packed_sub, packed_pos = _pack_branched_and_doc(P, B0, B1, D1)
+    packed_tt = torch.cat([tt_P, tt_B0, tt_B1, tt_D1], dim=1)
+    with torch.no_grad():
+        out_p = model(
+            packed_ids,
+            token_type_ids=packed_tt,
+            subsegment_ids=packed_sub,
+            position_ids=packed_pos,
+            example_ids=packed_eid,
+        )
+        ref_0 = model(torch.cat([P, B0], dim=1), token_type_ids=torch.cat([tt_P, tt_B0], dim=1))
+        ref_1 = model(torch.cat([P, B1], dim=1), token_type_ids=torch.cat([tt_P, tt_B1], dim=1))
+        ref_d = model(D1, token_type_ids=tt_D1)
+    _assert_branch_outputs_match(out_p, ref_0, ref_1, ref_d, p=10, b0=6, b1=8, atol=5e-3, rtol=5e-3)
+
+    # Backward gradient equivalence (loss only on branches & D1; prefix grad flows through both).
+    model.train()
+    torch.manual_seed(9)
+    w0, w1, wd = (
+        torch.randn_like(ref_0[:, 10:]),
+        torch.randn_like(ref_1[:, 10:]),
+        torch.randn_like(ref_d),
+    )
+    model.zero_grad()
+    out_tr = model(
+        packed_ids,
+        token_type_ids=packed_tt,
+        subsegment_ids=packed_sub,
+        position_ids=packed_pos,
+        example_ids=packed_eid,
+    )
+    (
+        (out_tr[:, 10:16] * w0).sum() + (out_tr[:, 16:24] * w1).sum() + (out_tr[:, 24:] * wd).sum()
+    ).backward()
+    grads_b = {
+        n: p.grad.detach().clone() for n, p in model.lm.named_parameters() if p.grad is not None
+    }
+
+    model.zero_grad()
+    for seq_i, tt_i, w_i, st in [
+        (torch.cat([P, B0], dim=1), torch.cat([tt_P, tt_B0], dim=1), w0, 10),
+        (torch.cat([P, B1], dim=1), torch.cat([tt_P, tt_B1], dim=1), w1, 10),
+        (D1, tt_D1, wd, 0),
+    ]:
+        (model(seq_i, token_type_ids=tt_i)[:, st:] * w_i).sum().backward()
+    grads_s = {
+        n: p.grad.detach().clone() for n, p in model.lm.named_parameters() if p.grad is not None
+    }
+    assert set(grads_b) == set(grads_s)
+    for name, grad_b in grads_b.items():
+        gb, gs = grad_b.float(), grads_s[name].float()
+        assert (gb - gs).abs().max().item() <= 2e-2 * max(gs.abs().max().item(), 1e-4), name
+
+    # 4a. All-prefixless sibling branches (1-token prefix in build_packed_sequence & empty prefix
+    #     in build_branched_sequence): single-pass KDA + FlexAttention + Causal EMO match separate runs.
+    model.eval()
+    seq_1tok = build_packed_sequence([3], [[4, 5, 6, 7], [8, 9, 10, 11, 12]], eos_id=0)
+    seq_empty = build_branched_sequence([], [([3, 4, 5], [6, 7]), ([8, 9], [10, 11, 12])], eos_id=0)
+    for seq_pl, b0_len in ((seq_1tok, 5), (seq_empty, 5)):
+        pl_ids = torch.as_tensor(seq_pl["input_ids"], device=device)[None]
+        pl_sub = torch.as_tensor(seq_pl["subsegment_ids"], device=device)[None]
+        pl_pos = torch.as_tensor(seq_pl["position_ids"], device=device)[None]
+        pl_eid = torch.zeros_like(pl_ids)
+        # Put image tokens adjacent across the branch boundary to verify span isolation too.
+        pl_tt = torch.zeros_like(pl_ids)
+        pl_tt[0, b0_len - 2 : b0_len + 2] = 1
+        with torch.no_grad():
+            out_pl = model(
+                pl_ids,
+                token_type_ids=pl_tt,
+                subsegment_ids=pl_sub,
+                position_ids=pl_pos,
+                example_ids=pl_eid,
+            )
+            ref_pl0 = model(pl_ids[:, :b0_len], token_type_ids=pl_tt[:, :b0_len])
+            ref_pl1 = model(pl_ids[:, b0_len:], token_type_ids=pl_tt[:, b0_len:])
+        torch.testing.assert_close(out_pl[:, :b0_len], ref_pl0, atol=5e-3, rtol=5e-3)
+        torch.testing.assert_close(out_pl[:, b0_len:], ref_pl1, atol=5e-3, rtol=5e-3)
+
+    # Backward parity for all-prefixless single-pass KDA path.
+    model.train()
+    torch.manual_seed(11)
+    pl_ids = torch.as_tensor(seq_1tok["input_ids"], device=device)[None]
+    pl_sub = torch.as_tensor(seq_1tok["subsegment_ids"], device=device)[None]
+    pl_pos = torch.as_tensor(seq_1tok["position_ids"], device=device)[None]
+    pl_eid = torch.zeros_like(pl_ids)
+    w_pl0 = torch.randn(1, 5, _VOCAB, device=device, dtype=torch.bfloat16)
+    w_pl1 = torch.randn(1, 6, _VOCAB, device=device, dtype=torch.bfloat16)
+    model.zero_grad()
+    out_pl_tr = model(pl_ids, subsegment_ids=pl_sub, position_ids=pl_pos, example_ids=pl_eid)
+    ((out_pl_tr[:, :5] * w_pl0).sum() + (out_pl_tr[:, 5:] * w_pl1).sum()).backward()
+    grads_pl = {
+        n: p.grad.detach().clone() for n, p in model.lm.named_parameters() if p.grad is not None
+    }
+    model.zero_grad()
+    (model(pl_ids[:, :5]) * w_pl0).sum().backward()
+    (model(pl_ids[:, 5:]) * w_pl1).sum().backward()
+    grads_pl_ref = {
+        n: p.grad.detach().clone() for n, p in model.lm.named_parameters() if p.grad is not None
+    }
+    assert set(grads_pl) == set(grads_pl_ref)
+    for name, gp in grads_pl.items():
+        g1, g2 = gp.float(), grads_pl_ref[name].float()
+        assert (g1 - g2).abs().max().item() <= 2e-2 * max(g2.abs().max().item(), 1e-4), name
+
+    # 4b. Mixed batch combining prefixed sibling branches and prefixless sibling branches.
+    model.eval()
+    C0 = torch.randint(2, _VOCAB, (1, 5), device=device)
+    C1 = torch.randint(2, _VOCAB, (1, 6), device=device)
+    mix_ids = torch.cat([P, B0, B1, C0, C1], dim=1)
+    mix_eid = torch.tensor([[0] * 24 + [1] * 11], device=device)
+    mix_sub = torch.tensor(
+        [[ATTEND_ALL_SUBSEGMENT_ID] * 10 + [0] * 6 + [1] * 8 + [0] * 5 + [1] * 6], device=device
+    )
+    mix_pos = torch.tensor(
+        [
+            list(range(10))
+            + list(range(10, 16))
+            + list(range(10, 18))
+            + list(range(5))
+            + list(range(6))
+        ],
+        device=device,
+    )
+    with torch.no_grad():
+        out_mix = model(mix_ids, subsegment_ids=mix_sub, position_ids=mix_pos, example_ids=mix_eid)
+        ref_m0 = model(torch.cat([P, B0], dim=1))
+        ref_m1 = model(torch.cat([P, B1], dim=1))
+        ref_c0 = model(C0)
+        ref_c1 = model(C1)
+    torch.testing.assert_close(out_mix[:, :10], ref_m0[:, :10], atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(out_mix[:, 10:16], ref_m0[:, 10:], atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(out_mix[:, 16:24], ref_m1[:, 10:], atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(out_mix[:, 24:29], ref_c0, atol=5e-3, rtol=5e-3)
+    torch.testing.assert_close(out_mix[:, 29:], ref_c1, atol=5e-3, rtol=5e-3)
+
+
+def test_pure_attention_emo_sibling_branch_routing_matches_separate_documents():
+    """Pure-attention EMO models route sibling branches via lightweight EMO metadata."""
+    torch.manual_seed(7)
+    cfg = _multimodal_config(_attention_mixer(), with_emo=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = cfg.build(init_device=str(device))
+    model.eval()
+    assert not model.uses_document_boundaries()
+    assert model._has_emo_routers()
+
+    P = torch.tensor([[1, 2, 3, 4]], device=device)
+    B0 = torch.tensor([[5, 6, 7]], device=device)
+    B1 = torch.tensor([[8, 9, 10, 11]], device=device)
+    D1 = torch.tensor([[12, 13, 14]], device=device)
+    packed_ids, packed_eid, packed_sub, packed_pos = _pack_branched_and_doc(P, B0, B1, D1)
+
+    meta = build_emo_branch_metadata(packed_sub, packed_eid, device=device)
+    assert meta is not None
+    emo_seg, emo_prefix_end = meta
+    assert emo_seg.tolist() == [[0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3]]
+    assert emo_prefix_end.tolist() == [[-1, -1, -1, -1, 3, 3, 3, 3, 3, 3, 3, -1, -1, -1]]
+    assert (
+        build_emo_branch_metadata(torch.zeros_like(packed_sub), packed_eid, device=device) is None
+    )
+
+    if device.type == "cuda":
+        with torch.no_grad():
+            out_p = model(
+                packed_ids,
+                subsegment_ids=packed_sub,
+                position_ids=packed_pos,
+                example_ids=packed_eid,
+            )
+            ref_0 = model(torch.cat([P, B0], dim=1))
+            ref_1 = model(torch.cat([P, B1], dim=1))
+            ref_d = model(D1)
+        _assert_branch_outputs_match(
+            out_p, ref_0, ref_1, ref_d, p=4, b0=3, b1=4, atol=1e-4, rtol=1e-4
+        )
+        # Prefixless sibling branches also route independently without error.
+        pl_ids = torch.cat([B0, B1], dim=1)
+        pl_sub = torch.tensor([[0] * 3 + [1] * 4], device=device)
+        pl_pos = torch.tensor([[0, 1, 2, 0, 1, 2, 3]], device=device)
+        pl_eid = torch.zeros_like(pl_ids)
+        with torch.no_grad():
+            out_pl = model(pl_ids, subsegment_ids=pl_sub, position_ids=pl_pos, example_ids=pl_eid)
+            ref_b0 = model(B0)
+            ref_b1 = model(B1)
+        torch.testing.assert_close(out_pl[:, :3], ref_b0, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(out_pl[:, 3:], ref_b1, atol=1e-4, rtol=1e-4)
+    else:
+        lm_forward = Mock(return_value=torch.zeros(1, packed_ids.shape[1], _VOCAB))
+        model.lm.forward = lm_forward  # type: ignore[method-assign]
+        model(
+            packed_ids,
+            subsegment_ids=packed_sub,
+            position_ids=packed_pos,
+            example_ids=packed_eid,
+        )
+        kw = lm_forward.call_args.kwargs
+        assert "kda_branch_plan" not in kw
+        assert torch.equal(kw["emo_segment_ids"], emo_seg)
+        assert torch.equal(kw["emo_branch_prefix_end"], emo_prefix_end)
 
 
 def test_normalized_attention_excluded_from_hybrid_flex_dispatch():

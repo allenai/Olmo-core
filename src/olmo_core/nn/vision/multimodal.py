@@ -19,6 +19,11 @@ from olmo_core.nn.embedding import SplitVocabEmbedding
 from olmo_core.nn.functional import weighted_cross_entropy_loss
 from olmo_core.nn.lm_head import LMOutputWithLoss, _select_hidden_for_logits
 from olmo_core.nn.transformer.config import TransformerBlockConfig, TransformerConfig
+from olmo_core.nn.vision.branching import (
+    build_emo_branch_metadata,
+    build_kda_branch_plan,
+    has_sibling_branches,
+)
 from olmo_core.nn.vision.chunked_loss import chunked_weighted_cross_entropy_loss
 from olmo_core.nn.vision.config import VisionEncoderConfig
 from olmo_core.nn.vision.connector import (
@@ -478,8 +483,9 @@ class MultimodalLM(nn.Module):
         cannot apply an attention mask; they reset their state at document boundaries instead
         (``cu_doc_lens``), and the attention layers of such language models take the same
         boundaries through their variable-length kernels. When any LM block uses such a mixer,
-        :meth:`forward` derives one document per packed example from ``example_ids`` and sends no
-        masks or positions. Image tokens are then causal like text.
+        :meth:`forward` derives one document per packed example from ``example_ids``; full-attention
+        layers still use bidirectional per-image spans (when ``bidirectional_image_attention`` is
+        enabled) and prefix-shared sibling-branch masks when present.
         """
         if self._document_mode is None:
             self._document_mode = self.has_recurrent_mixers()
@@ -996,6 +1002,32 @@ class MultimodalLM(nn.Module):
             self._lm_structure_cache = (attn_modules, sorted(unsupported), sorted(conv_sizes))
         return self._lm_structure_cache
 
+    def _build_document_branch_plan(
+        self,
+        subsegment_ids: torch.Tensor,
+        example_ids: Optional[torch.Tensor],
+        device: torch.device,
+    ):
+        """Validate recurrent mixers and build a KDA + EMO branch plan when sibling branches exist."""
+        _, unsupported, conv_sizes = self._lm_structure()
+        if unsupported:
+            if has_sibling_branches(subsegment_ids, example_ids):
+                raise ValueError(
+                    "Sibling-branch packing in document mode is only supported for "
+                    f"KimiDeltaAttention recurrent mixers, not {unsupported}"
+                )
+            return None
+        conv_tail_len = (conv_sizes[0] - 1) if len(conv_sizes) == 1 else 0
+        plan_result = build_kda_branch_plan(
+            subsegment_ids, example_ids, conv_tail_len=conv_tail_len, device=device
+        )
+        if plan_result is not None and len(conv_sizes) > 1:
+            raise ValueError(
+                "Prefix-shared sibling branching requires uniform KDA conv_size across "
+                f"layers, got {conv_sizes}"
+            )
+        return plan_result
+
     def _resolve_attention_plan(
         self,
         *,
@@ -1112,6 +1144,36 @@ class MultimodalLM(nn.Module):
             and_mask = torch.ones(batch_size, 1, seq_len, seq_len, dtype=torch.bool, device=device)
         return or_mask, and_mask
 
+    def _resolve_emo_kwargs(
+        self,
+        *,
+        document_mode: bool,
+        device: torch.device,
+        subsegment_ids: Optional[torch.Tensor],
+        example_ids: Optional[torch.Tensor],
+        branch_emo_seg: Optional[torch.Tensor],
+        branch_emo_prefix_end: Optional[torch.Tensor],
+    ) -> Dict[str, torch.Tensor]:
+        if not self._has_emo_routers():
+            return {}
+        if branch_emo_seg is not None:
+            assert branch_emo_prefix_end is not None
+            return {
+                "emo_segment_ids": branch_emo_seg,
+                "emo_branch_prefix_end": branch_emo_prefix_end,
+            }
+        if not document_mode and subsegment_ids is not None:
+            pure_attn_emo = build_emo_branch_metadata(subsegment_ids, example_ids, device=device)
+            if pure_attn_emo is not None:
+                return {
+                    "emo_segment_ids": pure_attn_emo[0],
+                    "emo_branch_prefix_end": pure_attn_emo[1],
+                }
+        if example_ids is not None:
+            # Align EMO pools with attention documents rather than EOS alone.
+            return {"emo_segment_ids": segment_ids_from_example_ids(example_ids.to(device))}
+        return {}
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1131,45 +1193,36 @@ class MultimodalLM(nn.Module):
         Run the vision-language forward pass.
 
         :param input_ids: Token IDs, shape ``(B, seq_len)``. Positions equal to
-            :attr:`cfg.image_patch_token_id` will be overwritten (via ``+=``)
-            with projected image features.
+            :attr:`cfg.image_patch_token_id` receive projected image features via ``+=``.
         :param images: Pre-patchified image patches, shape
-            ``(B, n_crops, n_patches, patch_dim)``, or the real crops of the batch in example
-            order, ``(total_crops, n_patches, patch_dim)``, with ``image_crop_counts``. Pass
-            ``None`` for text-only batches.
-        :param pooled_patches_idx: Per-group patch indices,
-            shape ``(B, n_pooled, pool_size)``. Required when *images* is not
-            ``None``. The number of non-padding pooled rows must equal the number of
-            ``<im_patch>`` tokens per sequence.
+            ``(B, n_crops, n_patches, patch_dim)``, or compact
+            ``(total_crops, n_patches, patch_dim)`` with ``image_crop_counts``. Pass ``None``
+            for text-only batches.
+        :param pooled_patches_idx: Per-group patch indices, shape
+            ``(B, n_pooled, pool_size)``. Required when ``images`` is not ``None``.
         :param image_crop_counts: ``(B,)`` crops per example, required with compact ``images``
             (see :meth:`encode_images`).
         :param encoded_image_features: Optional output of :meth:`encode_images`, reused across
             autoregressive forwards; mutually exclusive with ``images``.
         :param labels: Target token IDs, shape ``(B, seq_len)``.
-        :param token_type_ids: Optional ``(B, seq_len)`` tensor marking image tokens
-            (non-zero) vs. text tokens (zero). When provided, image tokens attend to
-            each other **bidirectionally** (causal order is ignored among image
-            tokens) while text stays causal, matching HF Molmo2's attention mask.
-            Requires the dense (``"torch"``) attention backend.
-        :param subsegment_ids: Optional ``(B, seq_len)`` int tensor marking subsegments
-            for packed multi-annotation data: a shared prefix (``ATTEND_ALL`` id) that
-            branches into several mutually-isolated response branches (one id each). A
-            query may only attend to keys with a ``>=`` subsegment id (matching mm_olmo's
-            ``attention_mask & (subseg_q <= subseg_k)``). Requires ``position_ids`` and
-            the dense (``"torch"``) attention backend.
-        :param position_ids: Optional ``(B, seq_len)`` int tensor of explicit RoPE
-            positions. Required with ``subsegment_ids`` (parallel branches share an
-            overlapping position range and cannot use sequential positions).
-        :param document_ids: Optional ``(B, seq_len)`` per-token document ids, set when a packed
-            example holds several documents sharing one image's crops. Documents are isolated
-            from each other (in place of ``example_ids``, which then only number the examples).
+        :param token_type_ids: Optional ``(B, seq_len)`` tensor marking image tokens (non-zero)
+            vs. text tokens (zero). Contiguous image spans attend bidirectionally within
+            themselves while text stays causal (supported with dense Torch SDPA, FlexAttention,
+            and hybrid attention blocks).
+        :param subsegment_ids: Optional ``(B, seq_len)`` int tensor marking subsegments for
+            packed multi-annotation data: a shared prefix (``ATTEND_ALL``) branching into
+            mutually isolated response branches. Requires ``position_ids``; supported with dense
+            Torch SDPA, FlexAttention, and hybrid KDA+Attention blocks.
+        :param position_ids: Optional ``(B, seq_len)`` int tensor of explicit RoPE positions.
+            Required with ``subsegment_ids``.
+        :param document_ids: Optional ``(B, seq_len)`` per-token document IDs when a packed
+            example holds several documents sharing one image's crops.
         :returns: Logits or loss (same as
             :meth:`~olmo_core.nn.transformer.Transformer.forward`).
         """
         if subsegment_ids is not None and position_ids is None:
             raise ValueError("`position_ids` is required when `subsegment_ids` is provided")
         if document_ids is not None:
-            # Isolation follows documents; examples only group a shared image's documents.
             example_ids = document_ids
 
         response_logits_only = kwargs.pop("response_logits_only", False)
@@ -1180,9 +1233,6 @@ class MultimodalLM(nn.Module):
                 raise ValueError("`loss_masks` is required when `response_logits_only=True`")
             response_mask = loss_masks > 0
 
-        # Per-token residual dropout (mm_olmo `response_residual_dropout`): the mask selects
-        # *response* tokens, so prompt and image tokens keep the plain `dropout` rate. Only
-        # built when a block actually asks for it, and only while training.
         drop_mask: Optional[torch.Tensor] = None
         if self.training and self._masked_residual_dropout > 0.0:
             if loss_masks is None:
@@ -1192,12 +1242,7 @@ class MultimodalLM(nn.Module):
                 )
             drop_mask = loss_masks > 0
 
-        assert (
-            self.lm.embeddings is not None
-        ), "MultimodalLM requires the LM to have an embedding table"
-
         device = self.lm.device
-        # The trainer hands the ids over on the host; index work done there costs no device sync.
         input_ids_host = input_ids if input_ids.device.type == "cpu" else None
         input_ids = input_ids.to(device)
         if drop_mask is not None:
@@ -1206,28 +1251,28 @@ class MultimodalLM(nn.Module):
             labels = labels.to(device)
 
         document_mode = self.uses_document_boundaries()
+        has_branches = False
+        branch_emo_seg: Optional[torch.Tensor] = None
+        branch_emo_prefix_end: Optional[torch.Tensor] = None
         if document_mode:
-            # The packer always emits ``subsegment_ids`` (a constant id for examples without
-            # branches), so only real sibling branches, which need an attention mask, are
-            # rejected; otherwise the ids carry nothing beyond the example boundaries.
-            if subsegment_ids is not None and has_sibling_branches(subsegment_ids, example_ids):
-                raise ValueError(
-                    "Sibling-branch packing (`subsegment_ids` with several branches in one "
-                    "example) needs an attention mask, which the LM's recurrent sequence mixers "
-                    "cannot apply; pack one document per example instead."
-                )
-            subsegment_ids = None
-            # Recurrent mixers carry no positions and the attention layers of such LMs use no
-            # RoPE, so explicit positions have nothing to act on.
-            position_ids = None
-            doc_lens, max_doc_lens = document_lengths_from_example_ids(
-                example_ids if example_ids is not None else torch.zeros_like(input_ids)
+            branch_result = (
+                self._build_document_branch_plan(subsegment_ids, example_ids, device)
+                if subsegment_ids is not None
+                else None
             )
-            kwargs["doc_lens"] = doc_lens
-            kwargs["max_doc_lens"] = max_doc_lens
+            if branch_result is not None:
+                kda_branch_plan, branch_emo_seg, branch_emo_prefix_end = branch_result
+                has_branches = True
+                kwargs["kda_branch_plan"] = kda_branch_plan
+            else:
+                subsegment_ids = None
+                position_ids = None
+                doc_lens, max_doc_lens = document_lengths_from_example_ids(
+                    example_ids if example_ids is not None else torch.zeros_like(input_ids)
+                )
+                kwargs["doc_lens"] = doc_lens
+                kwargs["max_doc_lens"] = max_doc_lens
         elif self.has_recurrent_mixers():
-            # Boundaries switched off (``document_mode=False``) for a recurrent LM: the packed
-            # sequence is one causal stream, so nothing is masked, bounded or positioned.
             subsegment_ids = position_ids = example_ids = token_type_ids = None
 
         (
@@ -1238,7 +1283,7 @@ class MultimodalLM(nn.Module):
         ) = self._resolve_attention_plan(
             device=device,
             document_mode=document_mode,
-            has_branches=False,
+            has_branches=has_branches,
             token_type_ids=token_type_ids,
         )
 
@@ -1249,7 +1294,10 @@ class MultimodalLM(nn.Module):
             and (not document_mode or hybrid_bidir_image)
         ):
             eid_dev = example_ids.to(device) if example_ids is not None else None
-            image_span_ids = image_span_ids_from_token_types(token_type_ids.to(device), eid_dev)
+            sub_dev = subsegment_ids.to(device) if subsegment_ids is not None else None
+            image_span_ids = image_span_ids_from_token_types(
+                token_type_ids.to(device), eid_dev, sub_dev
+            )
 
         flex_mask_kwargs: Optional[dict] = None
         if use_flex_attn or (hybrid_needs_mask and not hybrid_use_dense):
@@ -1263,7 +1311,6 @@ class MultimodalLM(nn.Module):
                 example_id=example_ids.to(device) if example_ids is not None else None,
             )
 
-        # Compute LM token embeddings and splice projected image features.
         if images is not None and encoded_image_features is not None:
             raise ValueError("Pass either `images` or `encoded_image_features`, not both")
 
@@ -1322,12 +1369,18 @@ class MultimodalLM(nn.Module):
         if position_ids is not None:
             position_ids = position_ids.to(device)
 
-        if example_ids is not None and self._has_emo_routers():
-            # EMO pools follow the attention documents (packed examples, or the text stage's
-            # EOS + chunk segments), not EOS alone: packed examples need not end in EOS.
-            kwargs["emo_segment_ids"] = segment_ids_from_example_ids(example_ids.to(device))
+        kwargs.update(
+            self._resolve_emo_kwargs(
+                document_mode=document_mode,
+                device=device,
+                subsegment_ids=subsegment_ids,
+                example_ids=example_ids,
+                branch_emo_seg=branch_emo_seg,
+                branch_emo_prefix_end=branch_emo_prefix_end,
+            )
+        )
 
-        out = self.lm(
+        return self.lm(
             input_ids,
             input_embeddings=h,
             labels=labels,
@@ -1341,8 +1394,6 @@ class MultimodalLM(nn.Module):
             drop_mask=drop_mask,
             **kwargs,
         )
-
-        return out
 
 
 def _compact_pooled_rows(
@@ -1374,12 +1425,15 @@ def _crop_counts(pooled_patches_idx: torch.Tensor, n_patches: int) -> List[int]:
 
 
 def image_span_ids_from_token_types(
-    token_type_ids: torch.Tensor, example_ids: Optional[torch.Tensor] = None
+    token_type_ids: torch.Tensor,
+    example_ids: Optional[torch.Tensor] = None,
+    subsegment_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Number each contiguous non-zero image-token span ``1, 2, ...`` per row; text gets ``0``.
 
     Isolates bidirectional image attention within each image block (e.g. each page of a multi-page
-    PDF or each packed example) while keeping global+local crops of the same image in one span.
+    PDF, each packed example, or each sibling branch) while keeping global+local crops of the same
+    image in one span.
     """
     is_img = token_type_ids != 0
     starts = is_img.clone()
@@ -1387,34 +1441,11 @@ def image_span_ids_from_token_types(
         same_run = is_img[:, 1:] & is_img[:, :-1]
         if example_ids is not None:
             same_run = same_run & (example_ids[:, 1:] == example_ids[:, :-1])
+        if subsegment_ids is not None:
+            same_run = same_run & (subsegment_ids[:, 1:] == subsegment_ids[:, :-1])
         starts[:, 1:] = is_img[:, 1:] & (~same_run)
     span_ids = starts.to(torch.long).cumsum(dim=1)
     return torch.where(is_img, span_ids, torch.zeros_like(span_ids))
-
-
-def has_sibling_branches(
-    subsegment_ids: torch.Tensor, example_ids: Optional[torch.Tensor] = None
-) -> bool:
-    """
-    Whether any packed example carries more than one branch.
-
-    :param subsegment_ids: ``(B, S)`` per-token subsegment ids; the shared prefix of a branched
-        example uses ``ATTEND_ALL_SUBSEGMENT_ID`` and does not count as a branch.
-    :param example_ids: ``(B, S)`` per-token example ids (``-1`` = padding); ``None`` treats
-        each row as one example.
-    """
-    from olmo_core.data.multimodal.sequence_builder import ATTEND_ALL_SUBSEGMENT_ID
-
-    subsegment_ids = subsegment_ids.cpu()
-    rows = example_ids.cpu() if example_ids is not None else torch.zeros_like(subsegment_ids)
-    for row_subseg, row_examples in zip(subsegment_ids, rows):
-        for example in torch.unique(row_examples):
-            if int(example) < 0:
-                continue
-            ids = torch.unique(row_subseg[row_examples == example])
-            if int((ids != ATTEND_ALL_SUBSEGMENT_ID).sum()) > 1:
-                return True
-    return False
 
 
 def segment_ids_from_example_ids(example_ids: torch.Tensor) -> torch.Tensor:
