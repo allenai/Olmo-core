@@ -1338,6 +1338,20 @@ class OLMoDDPModel(olmo_core.nn.transformer.Transformer):
                 **kwargs,
             )
 
+        # Per-forward attention inputs that `_prepare_inputs` does not handle (it drops unknown
+        # kwargs). `Transformer.forward` passes these to every block explicitly; without this,
+        # explicit `position_ids` (which drive RoPE and Scalable-Softmax under a KV cache), the
+        # `or_mask`/`and_mask` attention masks and external RoPE buffers were silently ignored.
+        passthrough: Dict[str, Any] = {}
+        for key in ("position_ids", "or_mask", "and_mask", "pos_sin", "pos_cos"):
+            value = kwargs.pop(key, None)
+            if value is not None:
+                passthrough[key] = value
+        if passthrough and self._cp_load_balancer is not None:
+            raise NotImplementedError(
+                f"{sorted(passthrough)} are not supported with context parallelism"
+            )
+
         (
             input_ids,
             labels,
@@ -1354,6 +1368,8 @@ class OLMoDDPModel(olmo_core.nn.transformer.Transformer):
             return_logits=return_logits,
             **kwargs,
         )
+        for key, value in passthrough.items():
+            all_block_kwargs[key] = move_to_device(value, self.device)
         if router_loss_div_factor is not None:
             all_block_kwargs["loss_div_factor"] = move_to_device(
                 router_loss_div_factor, self.device
