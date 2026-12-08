@@ -179,7 +179,7 @@ def test_qwen3_5_vl_image_to_text_parity(model_id: str):
             drift = (ref_logits[:n] - our_last[:n]).abs().max().item()
             assert drift < 1.0, f"{model_id}: logit drift {drift:.3g}"
 
-        # (3) Generation parity (exact string match — holds in bf16 too).
+        # (3) Generation parity: exact string match, or a split at a near-tie.
         our_ids = model.generate(
             inputs["input_ids"], pv, gthw, max_new_tokens=40, eos_token_ids=eos
         )
