@@ -791,12 +791,23 @@ class SegmentTreeNode:
 
 
 class SegmentTree:
+    """
+    A max segment tree over the capacities ``1, 2, ..., N`` used by :class:`InstancePacker`, where
+    leaf ``i`` holds capacity ``i + 1`` when a bin with that much space left is available, and
+    ``0`` otherwise.
+
+    ``N`` doesn't need to be a power of 2. The tree is built over the next power of 2 and the extra
+    leaves (for capacities above ``N``) keep a weight of ``0``, so they're never selected.
+    """
+
     def __init__(self, N: int):
-        assert math.log2(N) % 1 == 0, "N should be a power of 2"
+        if N < 1:
+            raise ValueError(f"N must be a positive integer, got {N}")
+        self.N = N
         self.root_node = SegmentTreeNode()
         self.leaf_nodes: List[SegmentTreeNode] = []
 
-        max_depth = int(math.log2(N))
+        max_depth = max(N - 1, 0).bit_length()
         leaf_id = 0
         queue: deque[Tuple[SegmentTreeNode, int]] = deque([(self.root_node, 0)])
         while queue:
@@ -810,8 +821,8 @@ class SegmentTree:
                 self.leaf_nodes.append(parent)
                 leaf_id += 1
 
-        assert len(self.leaf_nodes) == N
-        self.leaf_nodes[-1].update(N)
+        assert len(self.leaf_nodes) == 2**max_depth >= N
+        self.leaf_nodes[N - 1].update(N)
 
     def query(self, weight: int) -> SegmentTreeNode:
         node = self.root_node
