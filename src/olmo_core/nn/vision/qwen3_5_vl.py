@@ -33,8 +33,9 @@ Image preprocessing reuses the HF ``AutoProcessor`` (``pixel_values`` /
     so vision features are injected only at the embedding layer via a masked scatter.
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -458,37 +459,34 @@ class Qwen3_5VL(nn.Module):
     def device(self) -> torch.device:
         return next(self.parameters()).device
 
-    def forward(
+    def _embed(
         self,
         input_ids: torch.Tensor,
-        pixel_values: Optional[torch.Tensor] = None,
-        image_grid_thw: Optional[torch.Tensor] = None,
-        logits_to_keep: int = 0,
+        pixel_values: Optional[torch.Tensor],
+        image_grid_thw: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        device = self.device
-        input_ids = input_ids.to(device)
         h = self.lm.embeddings(input_ids)  # (B, S, d_model)
-
         if pixel_values is not None and image_grid_thw is not None:
-            img = self.vision(pixel_values.to(device), image_grid_thw.to(device)).to(h.dtype)
+            img = self.vision(pixel_values.to(self.device), image_grid_thw.to(self.device))
             mask = input_ids == self.image_token_id  # (B, S)
             h = h.clone()
-            h[mask] = img
+            h[mask] = img.to(h.dtype)
+        return h
 
-        position_ids = qwen3_5_get_rope_index(
-            input_ids,
-            image_grid_thw,
-            image_token_id=self.image_token_id,
-            vision_start_token_id=self.vision_start_token_id,
-            spatial_merge_size=self.spatial_merge_size,
-        )
+    def _run_lm(
+        self,
+        input_ids: torch.Tensor,
+        h: torch.Tensor,
+        position_ids: torch.Tensor,
+        logits_to_keep: int,
+    ) -> torch.Tensor:
         pos_sin, pos_cos = build_mrope_sin_cos(
             position_ids,
             head_dim=self.head_dim,
             partial_rotary_factor=self.partial_rotary_factor,
             theta=self.rope_theta,
             mrope_section=self.mrope_section,
-            device=device,
+            device=h.device,
             dtype=h.dtype,
         )
         if isinstance(self.lm, OLMoDDPModel):
@@ -509,6 +507,30 @@ class Qwen3_5VL(nn.Module):
             logits_to_keep=logits_to_keep,
         )
 
+    def _position_ids(
+        self, input_ids: torch.Tensor, image_grid_thw: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        return qwen3_5_get_rope_index(
+            input_ids,
+            image_grid_thw,
+            image_token_id=self.image_token_id,
+            vision_start_token_id=self.vision_start_token_id,
+            spatial_merge_size=self.spatial_merge_size,
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        pixel_values: Optional[torch.Tensor] = None,
+        image_grid_thw: Optional[torch.Tensor] = None,
+        logits_to_keep: int = 0,
+    ) -> torch.Tensor:
+        input_ids = input_ids.to(self.device)
+        h = self._embed(input_ids, pixel_values, image_grid_thw)
+        return self._run_lm(
+            input_ids, h, self._position_ids(input_ids, image_grid_thw), logits_to_keep
+        )
+
     @torch.inference_mode()
     def generate(
         self,
@@ -518,17 +540,185 @@ class Qwen3_5VL(nn.Module):
         *,
         max_new_tokens: int = 40,
         eos_token_ids: Tuple[int, ...] = (),
+        use_cache: bool = True,
     ) -> List[int]:
-        """Greedy decode (no KV cache; image is re-encoded each step)."""
-        gen = input_ids.to(self.device)
-        start = gen.shape[1]
-        for _ in range(max_new_tokens):
-            logits = self.forward(gen, pixel_values, image_grid_thw, logits_to_keep=1)
-            nxt = int(logits[0, -1].argmax().item())
-            if nxt in eos_token_ids:
-                break
-            gen = torch.cat([gen, torch.tensor([[nxt]], device=gen.device)], dim=1)
-        return gen[0, start:].tolist()
+        """
+        Greedy decoding for a single ``B == 1`` prompt.
+
+        :param use_cache: Keep each block's state between steps: keys and values for the
+            softmax-attention layers, the recurrent state and short-convolution inputs for the
+            Gated DeltaNet layers. The prompt (with its image) runs once, then each step runs one
+            token. With ``False`` every step re-runs the whole sequence, re-encoding the image.
+
+        :returns: The generated token ids, without the prompt and without the EOS token.
+        """
+        input_ids = input_ids.to(self.device)
+        if not use_cache:
+            gen = input_ids
+            start = gen.shape[1]
+            for _ in range(max_new_tokens):
+                logits = self.forward(gen, pixel_values, image_grid_thw, logits_to_keep=1)
+                nxt = int(logits[0, -1].argmax().item())
+                if nxt in eos_token_ids:
+                    break
+                gen = torch.cat([gen, torch.tensor([[nxt]], device=gen.device)], dim=1)
+            return gen[0, start:].tolist()
+
+        out: List[int] = []
+        with _decode_cache(self.lm):
+            position_ids = self._position_ids(input_ids, image_grid_thw)
+            h = self._embed(input_ids, pixel_values, image_grid_thw)
+            logits = self._run_lm(input_ids, h, position_ids, logits_to_keep=1)
+            # After the prompt every M-RoPE axis advances together, one position per token.
+            next_pos = int(position_ids.max().item()) + 1
+            for step in range(max_new_tokens):
+                nxt = int(logits[0, -1].argmax().item())
+                if nxt in eos_token_ids:
+                    break
+                out.append(nxt)
+                if step == max_new_tokens - 1:
+                    break
+                ids = torch.tensor([[nxt]], device=self.device)
+                pos = torch.full((3, 1, 1), next_pos + step, device=self.device, dtype=torch.long)
+                logits = self._run_lm(ids, self.lm.embeddings(ids), pos, logits_to_keep=1)
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Cached decoding
+# ---------------------------------------------------------------------------
+
+
+class _MixerCache:
+    """Per-block decode state kept by :func:`_decode_cache`."""
+
+    def __init__(self) -> None:
+        self.k: Optional[torch.Tensor] = None
+        self.v: Optional[torch.Tensor] = None
+        self.state: Optional[torch.Tensor] = None
+        self.conv: Optional[List[torch.Tensor]] = None
+
+
+def _cached_sdpa(attn: nn.Module, cache: _MixerCache):
+    """An ``Attention.sdpa`` replacement that appends each call's keys/values to ``cache``.
+
+    ``q``/``k``/``v`` arrive with RoPE applied. The first call (the prompt) is causal over itself;
+    later calls are single tokens that attend to everything cached.
+    """
+
+    def sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        del kwargs
+        if cache.k is not None:
+            if q.shape[1] != 1:
+                raise RuntimeError("cached decoding feeds one token per step after the prompt")
+            k = torch.cat([cache.k, k], dim=1)
+            v = torch.cat([cache.v, v], dim=1)  # type: ignore[list-item]
+        cache.k, cache.v = k, v
+        out = F.scaled_dot_product_attention(
+            q.transpose(1, 2),
+            k.transpose(1, 2),
+            v.transpose(1, 2),
+            is_causal=q.shape[1] > 1,
+            scale=attn.backend.scale,
+            enable_gqa=True,
+        )
+        # The caller views the result as (B, T, -1).
+        return out.transpose(1, 2).contiguous()
+
+    return sdpa
+
+
+def _causal_conv_tail(conv: nn.Module, window: torch.Tensor, steps: int) -> torch.Tensor:
+    """Depthwise causal convolution outputs for the last ``steps`` positions of ``window``."""
+    weight = conv.weight.to(window.dtype)
+    bias = None if conv.bias is None else conv.bias.to(window.dtype)
+    out = F.conv1d(window.transpose(1, 2), weight, bias, groups=conv.hidden_size)
+    out = out.transpose(1, 2)[:, -steps:]
+    return F.silu(out) if conv.activation is not None else out
+
+
+def _cached_gdn_forward(gdn: nn.Module, cache: _MixerCache):
+    """A ``GatedDeltaNet.forward`` that continues from (and updates) the state in ``cache``.
+
+    Restates :meth:`~olmo_core.nn.attention.recurrent.GatedDeltaNet.forward` for an unpadded
+    single sequence, keeping the recurrent state and each short convolution's last
+    ``kernel_size - 1`` inputs.
+    """
+    from olmo_core.nn.attention.flash_linear_attn_api import dispatch_chunk_gated_delta_rule
+
+    def forward(x: torch.Tensor, cu_doc_lens: Optional[torch.Tensor] = None, **kwargs: Any):
+        del kwargs
+        if cu_doc_lens is not None:
+            raise RuntimeError("cached decoding does not support intra-document masking")
+        B, T, _ = x.shape
+        q, k, v = gdn.w_q(x), gdn.w_k(x), gdn.w_v(x)
+        beta = gdn.w_b(x).sigmoid()
+        if gdn.allow_neg_eigval:
+            beta = beta * 2.0
+        g = -gdn.A_log.float().exp() * F.softplus(gdn.w_a(x).float() + gdn.dt_bias)
+
+        tail = gdn.conv_size - 1
+        convs = (gdn.q_conv1d, gdn.k_conv1d, gdn.v_conv1d)
+        if cache.conv is None:
+            cache.conv = [F.pad(t, (0, 0, max(tail - T, 0), 0))[:, -tail:] for t in (q, k, v)]
+            q, k, v = (conv(x=t) for conv, t in zip(convs, (q, k, v)))
+        else:
+            windows = [torch.cat([h.to(t.dtype), t], dim=1) for h, t in zip(cache.conv, (q, k, v))]
+            cache.conv = [w[:, -tail:] for w in windows]
+            q, k, v = (_causal_conv_tail(conv, w, T) for conv, w in zip(convs, windows))
+
+        q = q.view(B, T, -1, gdn.head_k_dim)
+        k = k.view(B, T, -1, gdn.head_k_dim)
+        v = v.view(B, T, -1, gdn.head_v_dim)
+        if gdn.n_v_heads > gdn.n_heads:
+            repeat_factor = gdn.n_v_heads // gdn.n_heads
+            q = q.repeat_interleave(repeat_factor, dim=-2)
+            k = k.repeat_interleave(repeat_factor, dim=-2)
+        o, cache.state = dispatch_chunk_gated_delta_rule(  # type: ignore[misc]
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            initial_state=cache.state,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+        )
+        gate = gdn.w_g(x).view(B, T, -1, gdn.head_v_dim)
+        return gdn.w_out(gdn.o_norm(o, gate).view(B, T, -1))
+
+    return forward
+
+
+@contextmanager
+def _decode_cache(lm: nn.Module) -> Iterator[None]:
+    """Give every block's sequence mixer decode state for the duration of the context.
+
+    Softmax-attention mixers get a caching ``sdpa``; Gated DeltaNet mixers a state-keeping
+    ``forward``. Both are instance attributes, removed on exit, so the module is unchanged
+    afterwards.
+    """
+    from olmo_core.nn.attention import Attention
+    from olmo_core.nn.attention.recurrent import GatedDeltaNet
+
+    patched: List[Tuple[nn.Module, str]] = []
+    try:
+        for block in lm.blocks.values():  # type: ignore[union-attr, operator]
+            mixer = block.attention
+            if isinstance(mixer, GatedDeltaNet):
+                mixer.forward = _cached_gdn_forward(mixer, _MixerCache())  # type: ignore[method-assign]
+                patched.append((mixer, "forward"))
+            elif isinstance(mixer, Attention):
+                mixer.sdpa = _cached_sdpa(mixer, _MixerCache())  # type: ignore[method-assign]
+                patched.append((mixer, "sdpa"))
+            else:
+                raise NotImplementedError(
+                    f"cached decoding does not support {type(mixer).__name__} blocks"
+                )
+        yield
+    finally:
+        for mixer, name in patched:
+            del mixer.__dict__[name]
 
 
 # ---------------------------------------------------------------------------

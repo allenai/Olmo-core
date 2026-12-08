@@ -201,3 +201,110 @@ def test_qwen3_5_vl_image_to_text_parity(model_id: str):
     finally:
         del model
         torch.cuda.empty_cache()
+
+
+def _tiny_vl(moe: bool, device: torch.device):
+    """A random tiny :class:`Qwen3_5VL` (dense or MoE LM) built through the HF converters."""
+    from olmo_core.config import DType
+    from olmo_core.nn.attention import AttentionBackendName
+    from olmo_core.nn.hf.convert import (
+        convert_qwen3_5_moe_state_from_hf,
+        convert_qwen3_5_state_from_hf,
+    )
+    from olmo_core.nn.moe.v2.qwen import build_qwen3_moe_config_from_hf_config
+    from olmo_core.nn.transformer import TransformerConfig
+    from olmo_core.nn.vision.qwen3_5_vl import (
+        Qwen3_5VisionConfig,
+        Qwen3_5VisionModel,
+        Qwen3_5VL,
+    )
+
+    common = dict(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=16,
+        linear_num_key_heads=2,
+        linear_key_head_dim=16,
+        linear_num_value_heads=4,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        tie_word_embeddings=False,
+    )
+    torch.manual_seed(0)
+    if moe:
+        cfg = transformers.Qwen3_5MoeTextConfig(
+            num_experts=8,
+            num_experts_per_tok=2,
+            moe_intermediate_size=32,
+            shared_expert_intermediate_size=32,
+            **common,
+        )
+        hf = transformers.Qwen3_5MoeForCausalLM(cfg)
+    else:
+        cfg = transformers.Qwen3_5TextConfig(intermediate_size=128, **common)
+        hf = transformers.Qwen3_5ForCausalLM(cfg)
+    with torch.no_grad():
+        for name, param in hf.named_parameters():
+            param.normal_(0.0, 0.1 if "norm" in name else 0.05)
+    if moe:
+        lm = build_qwen3_moe_config_from_hf_config(
+            cfg.to_dict(),
+            attention_backend=AttentionBackendName.torch,
+            dtype=DType.float32,
+            router_aux_loss_weight=None,
+        ).build(init_device="cpu")
+        lm.load_state_dict(convert_qwen3_5_moe_state_from_hf(cfg, hf.state_dict()), strict=True)
+    else:
+        lm = TransformerConfig.qwen3_5_from_hf_config(
+            cfg, attn_backend=AttentionBackendName.torch, dtype=DType.float32
+        ).build(init_device="cpu")
+        lm.load_state_dict(convert_qwen3_5_state_from_hf(cfg, hf.state_dict()), strict=True)
+
+    vis_cfg = Qwen3_5VisionConfig(
+        depth=1, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=64
+    )
+    vision = Qwen3_5VisionModel(vis_cfg, init_device="cpu")
+    with torch.no_grad():
+        for param in vision.parameters():
+            param.normal_(0.0, 0.05)
+    model = Qwen3_5VL(
+        vision,
+        lm,
+        image_token_id=100,
+        vision_start_token_id=101,
+        spatial_merge_size=2,
+        head_dim=16,
+        partial_rotary_factor=0.25,
+        rope_theta=10_000_000,
+        mrope_section=[1, 1, 0],
+    )
+    return model.to(device).eval(), vis_cfg
+
+
+@requires_gpu
+@requires_fla
+@pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
+def test_qwen3_5_vl_cached_generation_matches_uncached(moe: bool):
+    device = torch.device("cuda")
+    model, vis_cfg = _tiny_vl(moe, device)
+    # One 4x4-patch image (4 merged tokens) between text, so decoding continues after M-RoPE's
+    # image positions.
+    grid = torch.tensor([[1, 4, 4]], device=device)
+    patch_dim = vis_cfg.in_channels * vis_cfg.temporal_patch_size * vis_cfg.patch_size**2
+    pixel_values = torch.randn(16, patch_dim, device=device)
+    ids = [5, 6, 7, 101, 100, 100, 100, 100, 102, 8, 9, 10, 11]
+    input_ids = torch.tensor([ids], device=device)
+
+    # A random model can emit the image/vision-marker ids; stop there so the uncached path never
+    # re-reads a generated image token.
+    kw = dict(max_new_tokens=32, eos_token_ids=(100, 101, 102))
+    cached = model.generate(input_ids, pixel_values, grid, use_cache=True, **kw)
+    uncached = model.generate(input_ids, pixel_values, grid, use_cache=False, **kw)
+    print(f"cached decoding generated {len(cached)} tokens")
+    assert cached == uncached
+    # The module is unpatched afterwards and a second cached run starts from fresh state.
+    assert model.generate(input_ids, pixel_values, grid, **kw) == cached
