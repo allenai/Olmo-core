@@ -527,6 +527,8 @@ def _convert_qwen3_5_gdn_layer(
     layer_idx: int,
     key_dim: int,
     value_dim: int,
+    *,
+    dense_mlp: bool = True,
 ) -> Dict[str, Any]:
     prefix = f"model.layers.{layer_idx}."
     olmo_prefix = f"blocks.{layer_idx}."
@@ -565,9 +567,10 @@ def _convert_qwen3_5_gdn_layer(
     state[f"{olmo_prefix}feed_forward_norm.weight"] = hf_state[
         f"{prefix}post_attention_layernorm.weight"
     ]
-    state[f"{olmo_prefix}feed_forward.w1.weight"] = hf_state[f"{prefix}mlp.gate_proj.weight"]
-    state[f"{olmo_prefix}feed_forward.w2.weight"] = hf_state[f"{prefix}mlp.down_proj.weight"]
-    state[f"{olmo_prefix}feed_forward.w3.weight"] = hf_state[f"{prefix}mlp.up_proj.weight"]
+    if dense_mlp:
+        state[f"{olmo_prefix}feed_forward.w1.weight"] = hf_state[f"{prefix}mlp.gate_proj.weight"]
+        state[f"{olmo_prefix}feed_forward.w2.weight"] = hf_state[f"{prefix}mlp.down_proj.weight"]
+        state[f"{olmo_prefix}feed_forward.w3.weight"] = hf_state[f"{prefix}mlp.up_proj.weight"]
 
     return state
 
@@ -593,6 +596,8 @@ def _convert_qwen3_5_attn_layer(
     layer_idx: int,
     n_heads: int,
     head_dim: int,
+    *,
+    dense_mlp: bool = True,
 ) -> Dict[str, Any]:
     prefix = f"model.layers.{layer_idx}."
     olmo_prefix = f"blocks.{layer_idx}."
@@ -613,9 +618,10 @@ def _convert_qwen3_5_attn_layer(
     state[f"{olmo_prefix}feed_forward_norm.weight"] = hf_state[
         f"{prefix}post_attention_layernorm.weight"
     ]
-    state[f"{olmo_prefix}feed_forward.w1.weight"] = hf_state[f"{prefix}mlp.gate_proj.weight"]
-    state[f"{olmo_prefix}feed_forward.w2.weight"] = hf_state[f"{prefix}mlp.down_proj.weight"]
-    state[f"{olmo_prefix}feed_forward.w3.weight"] = hf_state[f"{prefix}mlp.up_proj.weight"]
+    if dense_mlp:
+        state[f"{olmo_prefix}feed_forward.w1.weight"] = hf_state[f"{prefix}mlp.gate_proj.weight"]
+        state[f"{olmo_prefix}feed_forward.w2.weight"] = hf_state[f"{prefix}mlp.down_proj.weight"]
+        state[f"{olmo_prefix}feed_forward.w3.weight"] = hf_state[f"{prefix}mlp.up_proj.weight"]
 
     return state
 
@@ -665,6 +671,100 @@ def convert_qwen3_5_state_from_hf(
             olmo_state.update(_convert_qwen3_5_attn_layer(hf_state, layer_idx, n_heads, head_dim))
         else:
             raise ValueError(f"Unknown layer type {layer_types[layer_idx]!r} at layer {layer_idx}")
+
+    return _apply_qwen3_5_norm_transform(olmo_state)
+
+
+def _convert_qwen3_5_moe_mlp(hf_state: Dict[str, Any], layer_idx: int) -> Dict[str, Any]:
+    """
+    Convert one Qwen3.5-MoE sparse MLP block to the MoE-v2 (OLMoDDP) layout.
+
+    HF stores the routed experts fused: ``experts.gate_up_proj`` of shape ``(E, 2I, D)``, whose
+    first ``I`` rows are the gate projection and the next ``I`` the up projection, and
+    ``experts.down_proj`` of shape ``(E, D, I)``. MoE-v2 keeps ``routed_experts.w_up_gate`` of shape
+    ``(E, 2I, D)`` with the *up* half first, and ``routed_experts.w_down`` of shape ``(E, I, D)``.
+    The shared expert is one column-packed ``(D, 2I)`` weight, ``[up | gate]``, and its sigmoid gate
+    and the router are flattened ``(E * D,)`` router weights.
+    """
+    prefix = f"model.layers.{layer_idx}.mlp."
+    olmo_prefix = f"blocks.{layer_idx}."
+    gate_up = hf_state[f"{prefix}experts.gate_up_proj"]
+    inter = gate_up.shape[1] // 2
+    gate, up = gate_up[:, :inter], gate_up[:, inter:]
+    shared = f"{prefix}shared_expert."
+    return {
+        f"{olmo_prefix}routed_experts.w_up_gate": torch.cat([up, gate], dim=1).contiguous(),
+        f"{olmo_prefix}routed_experts.w_down": hf_state[f"{prefix}experts.down_proj"]
+        .transpose(1, 2)
+        .contiguous(),
+        f"{olmo_prefix}routed_experts_router.weight": hf_state[f"{prefix}gate.weight"].reshape(-1),
+        f"{olmo_prefix}shared_experts.w_up_gate": torch.cat(
+            [hf_state[f"{shared}up_proj.weight"].T, hf_state[f"{shared}gate_proj.weight"].T], dim=1
+        ).contiguous(),
+        f"{olmo_prefix}shared_experts.w_down": hf_state[f"{shared}down_proj.weight"]
+        .T.unsqueeze(0)
+        .contiguous(),
+        f"{olmo_prefix}shared_experts_router.weight": hf_state[
+            f"{prefix}shared_expert_gate.weight"
+        ].reshape(-1),
+    }
+
+
+def convert_qwen3_5_moe_state_from_hf(
+    config: PretrainedConfig,
+    hf_state: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Convert a Hugging Face Qwen3.5-MoE text model state dict (``Qwen3.5-35B-A3B``,
+    ``Qwen3.6-35B-A3B``) to the MoE-v2 (OLMoDDP) layout built by
+    :func:`~olmo_core.nn.moe.v2.qwen.build_qwen3_moe_config_from_hf_config`.
+
+    Attention, Gated DeltaNet, norms, embeddings and the LM head convert as in
+    :func:`convert_qwen3_5_state_from_hf`; every layer's MLP is a sparse MoE block (routed experts,
+    a router, a shared expert and its sigmoid gate). Multi-token-prediction weights (``mtp.*``) are
+    not part of the model and are ignored.
+
+    :param config: The Hugging Face config (``Qwen3_5MoeConfig`` or its text config).
+    :param hf_state: A model state dict in HF format.
+    """
+    text_config = _get_qwen3_5_text_config(config)
+    hf_state = _normalize_qwen3_5_hf_state(hf_state)
+
+    layer_types: List[str] = list(text_config.layer_types)
+    key_dim = text_config.linear_num_key_heads * text_config.linear_key_head_dim
+    value_dim = text_config.linear_num_value_heads * text_config.linear_value_head_dim
+
+    olmo_state: Dict[str, Any] = {}
+    if "model.embed_tokens.weight" in hf_state:
+        olmo_state["embeddings.weight"] = hf_state["model.embed_tokens.weight"]
+    if "model.norm.weight" in hf_state:
+        olmo_state["lm_head.norm.weight"] = hf_state["model.norm.weight"]
+    if "lm_head.weight" in hf_state:
+        olmo_state["lm_head.w_out.weight"] = hf_state["lm_head.weight"]
+    elif (
+        getattr(text_config, "tie_word_embeddings", False)
+        and "model.embed_tokens.weight" in hf_state
+    ):
+        olmo_state["lm_head.w_out.weight"] = hf_state["model.embed_tokens.weight"]
+
+    for layer_idx in range(text_config.num_hidden_layers):
+        if layer_types[layer_idx] == "linear_attention":
+            olmo_state.update(
+                _convert_qwen3_5_gdn_layer(hf_state, layer_idx, key_dim, value_dim, dense_mlp=False)
+            )
+        elif layer_types[layer_idx] == "full_attention":
+            olmo_state.update(
+                _convert_qwen3_5_attn_layer(
+                    hf_state,
+                    layer_idx,
+                    text_config.num_attention_heads,
+                    text_config.head_dim,
+                    dense_mlp=False,
+                )
+            )
+        else:
+            raise ValueError(f"Unknown layer type {layer_types[layer_idx]!r} at layer {layer_idx}")
+        olmo_state.update(_convert_qwen3_5_moe_mlp(hf_state, layer_idx))
 
     return _apply_qwen3_5_norm_transform(olmo_state)
 

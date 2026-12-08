@@ -445,14 +445,9 @@ def build_qwen3_moe_config_from_hf_config(
     """
     Build an :class:`OLMoDDPModelConfig` from a HuggingFace Qwen3-MoE *config* (hyperparameters).
 
-    .. warning::
-        This maps config values only; it does **not** convert HuggingFace checkpoint weights. The
-        fused MoE experts/router layout has no converter in :mod:`olmo_core.nn.hf.convert`, so the
-        resulting config cannot load a HuggingFace Qwen-MoE checkpoint.
-
-    .. # TODO(qwen-moe-hf-checkpoint-convert): add a Qwen-MoE-aware HF state converter (router +
-        routed/shared experts + linear/full attention, reusing the +1 qwen_rms norm transform) and
-        a strict-load + logit-parity test, then drop this warning.
+    This maps config values only. Qwen3.5 / Qwen3.6 MoE checkpoints (``model_type: qwen3_5_moe``)
+    convert with :func:`~olmo_core.nn.hf.convert.convert_qwen3_5_moe_state_from_hf`; there is no
+    converter yet for the Qwen3-MoE (full-attention-only) checkpoints.
     """
     kwargs = get_qwen3_moe_text_config_overrides(hf_config)
     kwargs.update(overrides)
