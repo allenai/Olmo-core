@@ -622,7 +622,8 @@ def _cached_sdpa(attn: nn.Module, cache: _MixerCache):
             scale=attn.backend.scale,
             enable_gqa=True,
         )
-        return out.transpose(1, 2)
+        # The caller views the result as (B, T, -1).
+        return out.transpose(1, 2).contiguous()
 
     return sdpa
 
