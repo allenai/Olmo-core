@@ -299,8 +299,12 @@ def test_qwen3_5_vl_cached_generation_matches_uncached(moe: bool):
     ids = [5, 6, 7, 101, 100, 100, 100, 100, 102, 8, 9, 10, 11]
     input_ids = torch.tensor([ids], device=device)
 
-    cached = model.generate(input_ids, pixel_values, grid, max_new_tokens=32, use_cache=True)
-    uncached = model.generate(input_ids, pixel_values, grid, max_new_tokens=32, use_cache=False)
+    # A random model can emit the image/vision-marker ids; stop there so the uncached path never
+    # re-reads a generated image token.
+    kw = dict(max_new_tokens=32, eos_token_ids=(100, 101, 102))
+    cached = model.generate(input_ids, pixel_values, grid, use_cache=True, **kw)
+    uncached = model.generate(input_ids, pixel_values, grid, use_cache=False, **kw)
+    print(f"cached decoding generated {len(cached)} tokens")
     assert cached == uncached
     # The module is unpatched afterwards and a second cached run starts from fresh state.
-    assert model.generate(input_ids, pixel_values, grid, max_new_tokens=32) == cached
+    assert model.generate(input_ids, pixel_values, grid, **kw) == cached
