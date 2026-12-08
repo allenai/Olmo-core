@@ -71,6 +71,35 @@ def split_batch(batch: Dict[str, Any], num_microbatch_instances: int) -> List[Di
         ]
 
 
+def _rechunk_doc_lens(
+    doc_lens: torch.Tensor, chunk_length: int, num_chunks: int
+) -> Tuple[torch.Tensor, List[int]]:
+    """
+    Re-compute the (right-padded) document lengths of each instance after it's cut into
+    ``num_chunks`` consecutive chunks of ``chunk_length`` tokens, discarding anything after the
+    last chunk. Documents that cross a chunk boundary are split at that boundary.
+
+    :returns: The new padded document lengths, with shape ``(batch_size * num_chunks, max_docs)``,
+        and the maximum document length of each new instance.
+    """
+    new_doc_lens: List[torch.Tensor] = []
+    for row in doc_lens.tolist():
+        doc_ends = np.cumsum([n for n in row if n > 0], dtype=np.int64)
+        for chunk_idx in range(num_chunks):
+            chunk_start = chunk_idx * chunk_length
+            chunk_end = chunk_start + chunk_length
+            # Boundaries within this chunk: its start and end plus every document end in between.
+            inner_ends = doc_ends[(doc_ends > chunk_start) & (doc_ends < chunk_end)]
+            boundaries = np.concatenate([[chunk_start], inner_ends, [chunk_end]])
+            new_doc_lens.append(torch.from_numpy(np.diff(boundaries)))
+
+    max_docs = max(x.numel() for x in new_doc_lens)
+    out = torch.stack([F.pad(x, (0, max_docs - x.numel()), value=0) for x in new_doc_lens])
+    return out.to(dtype=doc_lens.dtype, device=doc_lens.device), [
+        int(x.max()) for x in new_doc_lens
+    ]
+
+
 def melt_batch(batch: Dict[str, Any], target_sequence_length: int) -> Dict[str, Any]:
     """
     "Melts" a batch by shortening the sequence length and proportionally increasing the number
@@ -89,7 +118,17 @@ def melt_batch(batch: Dict[str, Any], target_sequence_length: int) -> Dict[str, 
     ratio = current_sequence_length // target_sequence_length
 
     new_batch: Dict[str, Any] = {}
+    if (doc_lens := batch.get("doc_lens")) is not None:
+        # Documents that cross the new instance boundaries have to be split as well.
+        new_batch["doc_lens"], new_max_doc_lens = _rechunk_doc_lens(
+            doc_lens, target_sequence_length, ratio
+        )
+        if "max_doc_lens" in batch:
+            new_batch["max_doc_lens"] = new_max_doc_lens
+
     for key, value in batch.items():
+        if key in new_batch:
+            continue
         if isinstance(value, torch.Tensor):
             if value.shape == (current_batch_size, current_sequence_length):
                 new_batch[key] = value.reshape(-1, target_sequence_length)
@@ -125,7 +164,17 @@ def truncate_batch(batch: Dict[str, Any], target_sequence_length: int) -> Dict[s
         return batch
 
     new_batch: Dict[str, Any] = {}
+    if (doc_lens := batch.get("doc_lens")) is not None:
+        # Drop documents that are cut off and shorten the one that crosses the new end.
+        new_batch["doc_lens"], new_max_doc_lens = _rechunk_doc_lens(
+            doc_lens, target_sequence_length, 1
+        )
+        if "max_doc_lens" in batch:
+            new_batch["max_doc_lens"] = new_max_doc_lens
+
     for key, value in batch.items():
+        if key in new_batch:
+            continue
         if isinstance(value, torch.Tensor):
             if value.shape == (current_batch_size, current_sequence_length):
                 new_batch[key] = value[:, :target_sequence_length]
