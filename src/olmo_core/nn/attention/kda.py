@@ -39,6 +39,22 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+class KDARecurrentCache:
+    """
+    Per-row inference state of one :class:`KimiDeltaAttention` layer: the delta-rule state
+    ``(B, H, K, V)`` (fp32) and the last ``conv_size - 1`` inputs of each short convolution.
+    ``state`` is ``None`` until the prefill forward has run.
+    """
+
+    def __init__(self, batch_size: int, leftpad: torch.Tensor | None = None) -> None:
+        self.batch_size = batch_size
+        self.leftpad = leftpad
+        self.state: torch.Tensor | None = None
+        self.q_conv_state: torch.Tensor | None = None
+        self.k_conv_state: torch.Tensor | None = None
+        self.v_conv_state: torch.Tensor | None = None
+
+
 class KimiDeltaAttention(SequenceMixer):
     """Kimi Delta Attention using Moonshot's released Triton training kernel.
 
@@ -176,6 +192,178 @@ class KimiDeltaAttention(SequenceMixer):
         self._cp_head_slice = slice(None)
         self._cp_gate_slice = slice(None)
 
+        # Inference-only recurrent state, see :meth:`init_recurrent_cache`.
+        self.recurrent_cache: KDARecurrentCache | None = None
+
+    def init_recurrent_cache(
+        self, batch_size: int, leftpad: torch.Tensor | None = None
+    ) -> KDARecurrentCache:
+        """
+        Attach a fresh :class:`KDARecurrentCache` so that subsequent forwards run as
+        cached (incremental) inference: the first forward is the prefill, every later
+        forward continues each row from its cached state. Inference only.
+
+        :param batch_size: The number of rows.
+        :param leftpad: Per-row left-padding lengths ``(batch_size,)`` of the prefill
+            input. Pad tokens are excluded from the convolution and recurrent states.
+        """
+        self.recurrent_cache = KDARecurrentCache(batch_size, leftpad=leftpad)
+        return self.recurrent_cache
+
+    def free_recurrent_cache(self) -> None:
+        self.recurrent_cache = None
+
+    def _conv_window_step(
+        self, conv: CausalConv1d, x: torch.Tensor, state: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Continue a causal depthwise convolution from its cached inputs.
+
+        :param x: New inputs ``(B, T, C)``.
+        :param state: The previous ``conv_size - 1`` inputs ``(B, conv_size - 1, C)``.
+        :returns: The activated outputs ``(B, T, C)`` (fp32 accumulation, like FLA's kernel)
+            and the updated state.
+        """
+        window = torch.cat([state.to(x.dtype), x], dim=1)
+        weight = conv.weight.float()  # (C, 1, W)
+        y = torch.nn.functional.conv1d(
+            window.float().transpose(1, 2),
+            weight,
+            bias=None if conv.bias is None else conv.bias.float(),
+            groups=weight.shape[0],
+        ).transpose(1, 2)
+        if conv.activation in ("silu", "swish"):
+            y = torch.nn.functional.silu(y)
+        return y.to(x.dtype).contiguous(), window[:, -(self.conv_size - 1) :]
+
+    def _last_conv_inputs(self, x: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor:
+        """The last ``conv_size - 1`` inputs of every packed sequence, zero-filled on the left."""
+        width = self.conv_size - 1
+        ends = cu_seqlens[1:].long()
+        starts = cu_seqlens[:-1].long()
+        idx = ends[:, None] - width + torch.arange(width, device=x.device)[None, :]
+        valid = idx >= starts[:, None]
+        out = x[0, idx.clamp_min(0)]  # (N, width, C)
+        return out * valid[..., None].to(out.dtype)
+
+    def _forward_cached(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Cached inference forward. The prefill packs every row's real (non-pad) tokens into
+        one variable-length sequence, so each row is processed exactly as it would be on its
+        own (pad tokens touch neither state, their outputs are zero) and the final recurrent
+        state plus the last convolution inputs are stored per row. Later forwards continue
+        each row with FLA's fused recurrent kernel.
+        """
+        cache = self.recurrent_cache
+        assert cache is not None
+        if self.cp_enabled:
+            raise NotImplementedError(
+                "KDA recurrent caching is not supported with context parallelism"
+            )
+        if self.use_experimental_kernels:
+            raise NotImplementedError(
+                "KDA recurrent caching does not support the experimental kernels"
+            )
+        batch_size, seq_len, _ = x.shape
+        if batch_size != cache.batch_size:
+            raise RuntimeError(
+                f"KDA recurrent cache was set up for {cache.batch_size} rows, got {batch_size}"
+            )
+
+        if cache.state is None:
+            # Prefill.
+            leftpad = cache.leftpad
+            if leftpad is None:
+                leftpad = torch.zeros(batch_size, dtype=torch.long, device=x.device)
+            leftpad = leftpad.to(device=x.device, dtype=torch.long)
+            positions = torch.arange(seq_len, device=x.device)
+            is_real = positions[None, :] >= leftpad[:, None]  # (B, T)
+            lengths = seq_len - leftpad
+            if bool((lengths <= 0).any()):
+                raise RuntimeError("KDA recurrent cache prefill has a row without tokens")
+            cu_seqlens = torch.zeros(batch_size + 1, dtype=torch.int32, device=x.device)
+            cu_seqlens[1:] = torch.cumsum(lengths, dim=0).to(torch.int32)
+            xp = x[is_real].unsqueeze(0)  # (1, N, d)
+            n_tokens = xp.shape[1]
+
+            q, k, v = self.w_q(xp), self.w_k(xp), self.w_v(xp)
+            raw_decay = self.f_proj_2(self.f_proj_1(xp))
+            beta = self.w_b(xp).float().sigmoid()
+            if self.allow_neg_eigval:
+                beta = beta * 2.0
+            cache.q_conv_state = self._last_conv_inputs(q, cu_seqlens)
+            cache.k_conv_state = self._last_conv_inputs(k, cu_seqlens)
+            cache.v_conv_state = self._last_conv_inputs(v, cu_seqlens)
+            q = self.q_conv1d(x=q, cu_seqlens=cu_seqlens)
+            k = self.k_conv1d(x=k, cu_seqlens=cu_seqlens)
+            v = self.v_conv1d(x=v, cu_seqlens=cu_seqlens)
+            q = q.view(1, n_tokens, -1, self.head_k_dim)
+            k = k.view(1, n_tokens, -1, self.head_k_dim)
+            v = v.view(1, n_tokens, -1, self.head_v_dim)
+            raw_decay = raw_decay.view(1, n_tokens, -1, self.head_k_dim)
+            o, final_state = dispatch_chunk_kda(
+                q=q,
+                k=k,
+                v=v,
+                g=raw_decay,
+                beta=beta,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                initial_state=None,
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=True,
+                cu_seqlens=cu_seqlens,
+            )
+            assert final_state is not None
+            cache.state = final_state.float()
+            output_gate = self.g_proj_2(self.g_proj_1(xp)).view(
+                1, n_tokens, self.n_v_heads, self.head_v_dim
+            )
+            yp = self.w_out(self.o_norm(o, output_gate).view(1, n_tokens, -1))
+            y = yp.new_zeros(batch_size, seq_len, self.d_model)
+            y[is_real] = yp[0]
+            return y
+
+        # Decode: every row continues from its cached state with all `seq_len` new tokens real.
+        from fla.ops.kda import fused_recurrent_kda
+
+        assert (
+            cache.q_conv_state is not None
+            and cache.k_conv_state is not None
+            and cache.v_conv_state is not None
+        )
+        q, k, v = self.w_q(x), self.w_k(x), self.w_v(x)
+        raw_decay = self.f_proj_2(self.f_proj_1(x))
+        beta = self.w_b(x).float().sigmoid()
+        if self.allow_neg_eigval:
+            beta = beta * 2.0
+        q, cache.q_conv_state = self._conv_window_step(self.q_conv1d, q, cache.q_conv_state)
+        k, cache.k_conv_state = self._conv_window_step(self.k_conv1d, k, cache.k_conv_state)
+        v, cache.v_conv_state = self._conv_window_step(self.v_conv1d, v, cache.v_conv_state)
+        q = q.view(batch_size, seq_len, -1, self.head_k_dim)
+        k = k.view(batch_size, seq_len, -1, self.head_k_dim)
+        v = v.view(batch_size, seq_len, -1, self.head_v_dim)
+        raw_decay = raw_decay.view(batch_size, seq_len, -1, self.head_k_dim)
+        o, new_state = fused_recurrent_kda(
+            q=q,
+            k=k,
+            v=v,
+            g=raw_decay,
+            beta=beta,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            initial_state=cache.state,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+        )
+        cache.state = new_state
+        output_gate = self.g_proj_2(self.g_proj_1(x)).view(
+            batch_size, seq_len, self.n_v_heads, self.head_v_dim
+        )
+        return self.w_out(self.o_norm(o, output_gate).view(batch_size, seq_len, -1))
+
     def forward(
         self,
         x: torch.Tensor,
@@ -183,6 +371,12 @@ class KimiDeltaAttention(SequenceMixer):
         **kwargs,
     ) -> torch.Tensor:
         del kwargs
+        if self.recurrent_cache is not None:
+            if cu_doc_lens is not None:
+                raise NotImplementedError(
+                    "KDA recurrent caching does not support intra-document masking"
+                )
+            return self._forward_cached(x)
         batch_size, seq_len, _ = x.shape
         output_shape = (batch_size, seq_len, self.d_model)
         if self.cp_enabled and cu_doc_lens is not None and batch_size > 1:
