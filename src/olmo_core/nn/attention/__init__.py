@@ -896,15 +896,32 @@ class Attention(SequenceMixer):
         self,
         q: torch.Tensor,
         cu_doc_lens: Optional[torch.Tensor],
+        position_ids: Optional[torch.Tensor] = None,
+        start_pos: Optional[Union[int, torch.Tensor]] = None,
     ) -> torch.Tensor:
         if not self.scalable_softmax:
             return q
         if self.cp_enabled:
             raise NotImplementedError("Scalable-Softmax is not supported with context parallelism")
-        if self.kv_cache_manager is not None:
-            raise NotImplementedError("Scalable-Softmax is not supported with KV caching")
 
-        if cu_doc_lens is None:
+        if self.kv_cache_manager is not None:
+            # With a KV cache the forward only sees the new queries, so each query's visible
+            # length comes from its absolute position: explicit per-row ``position_ids`` (which
+            # already discount left padding), else the cache position minus the row's left pad.
+            # Same arithmetic as the uncached path (``log`` of an integer count, then cast).
+            if cu_doc_lens is not None:
+                raise NotImplementedError(
+                    "Scalable-Softmax with KV caching does not support intra-document masking"
+                )
+            if position_ids is not None:
+                visible_lengths = position_ids.to(device=q.device, dtype=torch.long) + 1
+                visible_lengths = visible_lengths.expand(q.shape[0], q.shape[1])
+            else:
+                start = 0 if start_pos is None else int(start_pos)
+                positions = start + torch.arange(q.shape[1], device=q.device)
+                leftpad = self.kv_cache_manager.cache_leftpad.to(device=q.device, dtype=torch.long)
+                visible_lengths = (positions[None, :] - leftpad[:, None]).clamp_min(0) + 1
+        elif cu_doc_lens is None:
             visible_lengths = torch.arange(1, q.shape[1] + 1, device=q.device)
             visible_lengths = visible_lengths.unsqueeze(0).expand(q.shape[0], -1)
         else:
@@ -1029,7 +1046,9 @@ class Attention(SequenceMixer):
                 q, k, start_pos, pos_sin, pos_cos, freqs_cis, cu_doc_lens, position_ids
             )
 
-        q = self._apply_scalable_softmax(q, cu_doc_lens)
+        q = self._apply_scalable_softmax(
+            q, cu_doc_lens, position_ids=position_ids, start_pos=start_pos
+        )
         return q, k, v
 
     def forward(
@@ -1299,8 +1318,6 @@ class Attention(SequenceMixer):
         :param batch_size: The batch size for the cache.
         :param max_seq_len: The maximum sequence length for the cache.
         """
-        if self.scalable_softmax:
-            raise OLMoConfigurationError("Scalable-Softmax is not supported with KV caching")
         self.backend.assert_supports_kv_cache()
 
         self.kv_cache_manager = KVCacheManager(
