@@ -43,6 +43,7 @@ from typing_extensions import Self
 
 from olmo_core.config import DType
 from olmo_core.nn.attention import AttentionBackendName
+from olmo_core.nn.ddp.model import OLMoDDPModel
 from olmo_core.nn.rope import build_mrope_sin_cos, compute_inv_freqs
 from olmo_core.nn.transformer import Transformer, TransformerConfig
 
@@ -490,6 +491,16 @@ class Qwen3_5VL(nn.Module):
             device=device,
             dtype=h.dtype,
         )
+        if isinstance(self.lm, OLMoDDPModel):
+            # The MoE-v2 model's forward always embeds ``input_ids`` itself, so run its stages
+            # directly: the merged image embeddings go into the blocks and the M-RoPE buffers
+            # reach every attention block the same way ``Transformer.forward`` passes them.
+            _, _, block_kwargs, per_block_kwargs, lm_head_kwargs = self.lm._prepare_inputs(
+                input_ids, None, logits_to_keep=logits_to_keep
+            )
+            block_kwargs.update(pos_sin=pos_sin, pos_cos=pos_cos)
+            h = self.lm._forward_blocks(h, block_kwargs, per_block_kwargs)
+            return self.lm.lm_head(h, **lm_head_kwargs)
         return self.lm(
             input_ids,
             input_embeddings=h,
@@ -550,9 +561,15 @@ def load_qwen3_5_vl_from_hf(
     dtype: torch.dtype = torch.float32,
     hf_model: Optional[Any] = None,
 ) -> Tuple["Qwen3_5VL", Any]:
-    """Load a HF ``Qwen3_5ForConditionalGeneration`` checkpoint into :class:`Qwen3_5VL`.
+    """Load a HF Qwen3.5 / Qwen3.6 / Qwen3.8 VL checkpoint into :class:`Qwen3_5VL`.
 
-    :param hf_model: An already-loaded HF ``Qwen3_5ForConditionalGeneration`` to
+    Dense checkpoints (``model_type: qwen3_5``, ``Qwen3_5ForConditionalGeneration``) get a
+    :class:`~olmo_core.nn.transformer.Transformer` LM; the ``-A3B`` MoE checkpoints
+    (``model_type: qwen3_5_moe``, ``Qwen3_5MoeForConditionalGeneration``) get the MoE-v2
+    :class:`~olmo_core.nn.ddp.model.OLMoDDPModel`, run without expert parallelism.
+
+    :param hf_model: An already-loaded HF ``Qwen3_5ForConditionalGeneration`` (or its MoE
+        counterpart) to
         convert from. When given, its config/weights are reused instead of
         instantiating a fresh copy — useful to avoid holding two HF copies in
         memory (e.g. in parity tests that also keep the HF model for comparison).
@@ -562,24 +579,43 @@ def load_qwen3_5_vl_from_hf(
     import transformers
     from transformers import AutoProcessor
 
-    from olmo_core.nn.hf.convert import convert_qwen3_5_state_from_hf
+    from olmo_core.nn.hf.convert import (
+        convert_qwen3_5_moe_state_from_hf,
+        convert_qwen3_5_state_from_hf,
+    )
+    from olmo_core.nn.moe.v2.qwen import build_qwen3_moe_config_from_hf_config
 
     if hf_model is None:
-        hf_model = transformers.Qwen3_5ForConditionalGeneration.from_pretrained(
-            model_id, torch_dtype=dtype
+        model_type = transformers.AutoConfig.from_pretrained(model_id).model_type
+        hf_cls = (
+            transformers.Qwen3_5MoeForConditionalGeneration
+            if model_type == "qwen3_5_moe"
+            else transformers.Qwen3_5ForConditionalGeneration
         )
+        hf_model = hf_cls.from_pretrained(model_id, torch_dtype=dtype)
     hf_config = hf_model.config
+    is_moe = hf_config.model_type == "qwen3_5_moe"
     text_cfg = hf_config.text_config
     vis_cfg = Qwen3_5VisionConfig.from_hf(hf_config.vision_config)
 
     hf_state = hf_model.state_dict()
 
     # --- LM ---
-    lm_cfg = TransformerConfig.qwen3_5_from_hf_config(
-        text_cfg, attn_backend=AttentionBackendName.torch, dtype=DType.float32
-    )
+    lm_cfg: TransformerConfig
+    if is_moe:
+        lm_cfg = build_qwen3_moe_config_from_hf_config(
+            text_cfg.to_dict(),
+            attention_backend=AttentionBackendName.torch,
+            dtype=DType.float32,
+            router_aux_loss_weight=None,
+        )
+        lm_state = convert_qwen3_5_moe_state_from_hf(text_cfg, hf_state)
+    else:
+        lm_cfg = TransformerConfig.qwen3_5_from_hf_config(
+            text_cfg, attn_backend=AttentionBackendName.torch, dtype=DType.float32
+        )
+        lm_state = convert_qwen3_5_state_from_hf(text_cfg, hf_state)
     lm = lm_cfg.build(init_device="cpu")
-    lm_state = convert_qwen3_5_state_from_hf(text_cfg, hf_state)
     lm.load_state_dict(lm_state, strict=True)
 
     # --- Vision ---

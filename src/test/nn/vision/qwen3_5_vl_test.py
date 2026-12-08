@@ -10,9 +10,10 @@ Loads a real HF ``Qwen3_5ForConditionalGeneration`` checkpoint into the OLMo-cor
    since GatedDeltaNet FLA kernels accumulate fp32 noise that grows with depth).
 3. **Generation parity** — greedy image→text matches HF exactly.
 
-Parametrized over the dense Qwen3.5 / Qwen3.6 VL checkpoints (0.8B / 2B / 4B /
-9B / 27B; both releases share the ``Qwen3_5ForConditionalGeneration``
-architecture). Each case requires a GPU, the FLA kernels (GatedDeltaNet),
+Parametrized over the dense Qwen3.5 / Qwen3.6 / Qwen3.8 VL checkpoints (0.8B / 2B
+/ 4B / 9B / 27B; all share the ``Qwen3_5ForConditionalGeneration`` architecture)
+and the ``-35B-A3B`` MoE checkpoints (``Qwen3_5MoeForConditionalGeneration``,
+whose LM loads into the MoE-v2 model). Each case requires a GPU, the FLA kernels (GatedDeltaNet),
 transformers with Qwen3.5
 support, and the checkpoint present in the local HF cache; otherwise it skips
 (no network downloads). Only one model is held on the GPU at a time — HF
@@ -31,10 +32,9 @@ from olmo_core.testing.utils import requires_fla, requires_gpu
 
 transformers = pytest.importorskip("transformers")
 
-# Dense Qwen3.5 / Qwen3.6 / Qwen3.8 vision-language checkpoints. All three releases share the
-# same ``Qwen3_5ForConditionalGeneration`` architecture (``model_type: qwen3_5``),
-# so they load through the identical path; the ``-A*`` MoE checkpoints use a
-# different architecture and are intentionally excluded. Values are approximate
+# Qwen3.5 / Qwen3.6 / Qwen3.8 vision-language checkpoints. The dense ones share
+# ``Qwen3_5ForConditionalGeneration`` (``model_type: qwen3_5``); the ``-35B-A3B`` ones are
+# ``Qwen3_5MoeForConditionalGeneration`` (``model_type: qwen3_5_moe``). Values are approximate
 # parameter counts, used only to pick a dtype that fits the GPU.
 MODEL_PARAMS = {
     "Qwen/Qwen3.5-0.8B": 0.8e9,
@@ -44,6 +44,8 @@ MODEL_PARAMS = {
     "Qwen/Qwen3.5-27B": 27.0e9,
     "Qwen/Qwen3.6-27B": 27.0e9,
     "Qwen/Qwen3.8-27B": 27.0e9,
+    "Qwen/Qwen3.5-35B-A3B": 35.0e9,
+    "Qwen/Qwen3.6-35B-A3B": 35.0e9,
 }
 MODEL_IDS = list(MODEL_PARAMS)
 
@@ -110,7 +112,7 @@ def test_qwen3_5_vl_image_to_text_parity(model_id: str):
     if not _hf_cache_has(model_id):
         pytest.skip(f"{model_id} not in HF cache")
 
-    from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
+    from transformers import AutoConfig, AutoProcessor
 
     from olmo_core.nn.vision.qwen3_5_vl import load_qwen3_5_vl_from_hf
 
@@ -133,7 +135,12 @@ def test_qwen3_5_vl_image_to_text_parity(model_id: str):
 
     # --- Capture HF references, then free the HF model so only one model is on
     #     the GPU at a time (lets the larger variants, e.g. 27B, fit). ---
-    hf = Qwen3_5ForConditionalGeneration.from_pretrained(model_id, torch_dtype=dtype)
+    hf_cls = (
+        transformers.Qwen3_5MoeForConditionalGeneration
+        if AutoConfig.from_pretrained(model_id).model_type == "qwen3_5_moe"
+        else transformers.Qwen3_5ForConditionalGeneration
+    )
+    hf = hf_cls.from_pretrained(model_id, torch_dtype=dtype)
     hf = hf.to(device).eval()
     try:
         with torch.inference_mode():
