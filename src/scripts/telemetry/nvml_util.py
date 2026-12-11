@@ -9,11 +9,15 @@ import pynvml as N
 
 # Power fields are read with the GPU power scope (as opposed to module or memory scope).
 POWER_SCOPE_GPU = 0
+POWER_SCOPE_MODULE = 1
+POWER_SCOPE_MEMORY = 2
 
 # (name, field id, scope id). Values are decoded by :func:`decode`.
 FIELD_POWER_INSTANT = ("power_instant_mw", N.NVML_FI_DEV_POWER_INSTANT, POWER_SCOPE_GPU)
 FIELD_POWER_AVERAGE = ("power_average_mw", N.NVML_FI_DEV_POWER_AVERAGE, POWER_SCOPE_GPU)
+FIELD_POWER_AVERAGE_MEM = ("power_average_memory_mw", N.NVML_FI_DEV_POWER_AVERAGE, POWER_SCOPE_MEMORY)
 FIELD_ENERGY = ("energy_mj", N.NVML_FI_DEV_TOTAL_ENERGY_CONSUMPTION, 0)
+FIELD_ENERGY_ALT = ("energy_191_mj", getattr(N, "NVML_FI_DEV_ENERGY", 191), 0)
 
 # Accumulated time (ns) during which clocks were held back by each policy. Differencing these
 # gives the exact fraction of an interval spent throttled, with no sampling gaps.
@@ -79,6 +83,59 @@ def decode(fv) -> float | None:
 
 def read_fields(handle, fields) -> list[float | None]:
     return [decode(fv) for fv in N.nvmlDeviceGetFieldValues(handle, field_ids(fields))]
+
+
+def decode_value(value_type: int, v) -> float | None:
+    """Decode one ``c_nvmlValue_t`` given its ``nvmlValueType_t``."""
+    if value_type == N.NVML_VALUE_TYPE_DOUBLE:
+        return float(v.dVal)
+    if value_type == N.NVML_VALUE_TYPE_UNSIGNED_INT:
+        return float(v.uiVal)
+    if value_type == N.NVML_VALUE_TYPE_UNSIGNED_LONG:
+        return float(v.ulVal)
+    if value_type == N.NVML_VALUE_TYPE_UNSIGNED_LONG_LONG:
+        return float(v.ullVal)
+    if value_type == N.NVML_VALUE_TYPE_SIGNED_LONG_LONG:
+        return float(v.sllVal)
+    if value_type == N.NVML_VALUE_TYPE_SIGNED_INT:
+        return float(v.siVal)
+    if value_type == N.NVML_VALUE_TYPE_UNSIGNED_SHORT:
+        return float(v.usVal)
+    return None
+
+
+def read_samples(handle, sampling_type: int, last_seen_ts_us: int = 0) -> tuple[int, list[tuple[int, float]]]:
+    """
+    Drain ``nvmlDeviceGetSamples`` for one sampling type.
+
+    Returns ``(sample_val_type, [(timestamp_us, value), ...])`` sorted by timestamp, filtering out
+    zero timestamps and anything at or before ``last_seen_ts_us``. Returns ``(-1, [])`` when no
+    newer samples exist (``NVMLError_NotFound`` / ``NVMLError_NoData``). Raises other
+    ``NVMLError``s (e.g. ``NVMLError_NotSupported``).
+    """
+    no_data = (N.NVMLError_NotFound, getattr(N, "NVMLError_NoData", N.NVMLError_NotFound))
+    insuff = getattr(N, "NVMLError_InsufficientSize", None)
+    val_type, samples = -1, ()
+    for attempt in range(3):
+        try:
+            val_type, samples = N.nvmlDeviceGetSamples(handle, sampling_type, last_seen_ts_us)
+            break
+        except no_data:
+            return -1, []
+        except N.NVMLError as e:
+            if insuff is not None and isinstance(e, insuff) and attempt < 2:
+                continue
+            raise
+    out: list[tuple[int, float]] = []
+    for s in samples:
+        ts = int(s.timeStamp)
+        if ts <= 0 or ts <= last_seen_ts_us:
+            continue
+        val = decode_value(int(val_type), s.sampleValue)
+        if val is not None:
+            out.append((ts, val))
+    out.sort(key=lambda item: item[0])
+    return int(val_type), out
 
 
 class GpmReader:
