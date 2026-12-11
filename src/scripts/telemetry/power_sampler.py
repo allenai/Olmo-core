@@ -57,8 +57,11 @@ import nvml_util as U
 # loop and single host loop; 2: GPU loops split into fast/mid/slow and host into host/host_slow;
 # 3: chunk files written off the sampling loop, loop stats add write time and backlog;
 # 4: add 50 Hz GPU power ring-buffer loop ('samples') via nvmlDeviceGetSamples and HBM memory
-# power ('power_average_memory_mw') in 'mid', default fast loop to 10 Hz.
-SCHEMA_VERSION = 4
+# power ('power_average_memory_mw') in 'mid', default fast loop to 10 Hz;
+# 5: add expanded GPM precision/pipe breakdown, pstate/PCIe link/HW power-brake/thermal counters,
+# active-port IB congestion ('port_xmit_wait') + IB error/packet counters + CPU freq + topology,
+# plus Tier 1/2 in-training markers & NCCL Flight Recorder collectives table.
+SCHEMA_VERSION = 5
 
 
 def log(msg: str):
@@ -339,6 +342,9 @@ _MID_THROTTLE = {
     "throttle_thermal_ns",
     "throttle_board_limit_ns",
     "throttle_reliability_ns",
+    "throttle_hw_power_brake_ns",
+    "throttle_hw_thermal_ns",
+    "throttle_sw_thermal_ns",
 }
 MID_FIELDS = [f for f in U.THROTTLE_FIELDS if f[0] in _MID_THROTTLE] + [U.FIELD_POWER_AVERAGE_MEM]
 SLOW_FIELDS = [f for f in U.THROTTLE_FIELDS if f[0] not in _MID_THROTTLE] + U.SLOW_FIELDS
@@ -368,6 +374,7 @@ def mid_loop(gpus: list[int], hz: float, out_dir: str, flush_s: float, stop):
                 row[name] = U.decode(fv)
             row["sm_clock_mhz"] = _safe(N, N.nvmlDeviceGetClockInfo, h, N.NVML_CLOCK_SM)
             row["clock_event_reasons"] = _safe(N, N.nvmlDeviceGetCurrentClocksEventReasons, h)
+            row["pstate"] = _safe(N, N.nvmlDeviceGetPerformanceState, h)
             row["t_call_end_mono_ns"] = time.monotonic_ns()
             writer.add(row)
 
@@ -412,6 +419,8 @@ def slow_loop(gpus: list[int], hz: float, out_dir: str, flush_s: float, stop):
             util = _safe(N, N.nvmlDeviceGetUtilizationRates, h)
             row["util_gpu_pct"] = None if util is None else util.gpu
             row["util_mem_pct"] = None if util is None else util.memory
+            row["pcie_link_gen"] = _safe(N, N.nvmlDeviceGetCurrPcieLinkGeneration, h)
+            row["pcie_link_width"] = _safe(N, N.nvmlDeviceGetCurrPcieLinkWidth, h)
             t2 = time.monotonic_ns()
             reader = state["gpm"][gpu]
             vals = None
@@ -445,16 +454,82 @@ def _readable(path: str) -> bool:
         return False
 
 
+def _active_ib_ports() -> list[tuple[str, str, str]]:
+    """Return ``[(dev, port, port_dir), ...]`` for active InfiniBand ports (or all if state unreadable)."""
+    active, fallback = [], []
+    for d in sorted(glob.glob("/sys/class/infiniband/*/ports/*")):
+        parts = d.split("/")
+        dev, port = parts[4], parts[6]
+        fallback.append((dev, port, d))
+        try:
+            with open(f"{d}/state") as f:
+                if "ACTIVE" in f.read():
+                    active.append((dev, port, d))
+        except OSError:
+            pass
+    return active or fallback
+
+
 def _host_sources() -> dict[str, str]:
-    """Counters sampled every host tick: InfiniBand port data and RAPL energy, when visible."""
+    """Fast sysfs counters: active-port IB data + congestion wait, and RAPL energy when visible."""
     sources = {}
-    for p in sorted(glob.glob("/sys/class/infiniband/*/ports/*/counters/port_*_data")):
-        parts = p.split("/")
-        sources[f"ib:{parts[4]}:{parts[6]}:{parts[-1]}"] = p
+    for dev, port, d in _active_ib_ports():
+        for name in ("port_xmit_data", "port_rcv_data", "port_xmit_wait"):
+            p = f"{d}/counters/{name}"
+            if _readable(p):
+                sources[f"ib:{dev}:{port}:{name}"] = p
     for p in sorted(glob.glob("/sys/class/powercap/*/energy_uj")):
         if _readable(p):
             sources[f"rapl:{p.split('/')[-2]}"] = p
     return sources
+
+
+def _ib_slow_sources() -> dict[str, str]:
+    """1 Hz IB packet, discard, and hardware error/ECN counters on active ports."""
+    sources = {}
+    for dev, port, d in _active_ib_ports():
+        for sub, names in (
+            ("counters", ("port_xmit_packets", "port_rcv_packets", "port_xmit_discards", "port_rcv_errors")),
+            (
+                "hw_counters",
+                (
+                    "out_of_buffer",
+                    "local_ack_timeout_err",
+                    "implied_nak_seq_err",
+                    "duplicate_request",
+                    "np_ecn_marked_roce_packets",
+                    "rp_cnp_handled",
+                ),
+            ),
+        ):
+            for name in names:
+                p = f"{d}/{sub}/{name}"
+                if _readable(p):
+                    sources[f"ib:{dev}:{port}:{name}"] = p
+    return sources
+
+
+def _read_cpufreq_khz() -> tuple[int, int] | None:
+    """Return ``(median_khz, max_khz)`` across CPUs from cpufreq sysfs or ``/proc/cpuinfo``."""
+    vals = []
+    for p in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq"):
+        try:
+            with open(p) as f:
+                vals.append(int(f.read().strip()))
+        except (OSError, ValueError):
+            pass
+    if not vals:
+        try:
+            with open("/proc/cpuinfo") as f:
+                for line in f:
+                    if line.startswith("cpu MHz"):
+                        vals.append(int(float(line.split(":", 1)[1].strip()) * 1000))
+        except (OSError, ValueError):
+            pass
+    if not vals:
+        return None
+    vals.sort()
+    return vals[len(vals) // 2], vals[-1]
 
 
 def _temp_sources() -> dict[str, str]:
@@ -496,20 +571,55 @@ def _workload_pids() -> list[int]:
 def host_inventory() -> dict:
     """One-time record of which host-side sources are visible, to diagnose gaps."""
     ib_ports = {}
+    ib_port_details = {}
     for d in sorted(glob.glob("/sys/class/infiniband/*/ports/*")):
         try:
             ib_ports[d] = sorted(os.listdir(d))
         except OSError as e:
             ib_ports[d] = f"ERROR: {e}"
+        info = {}
+        for attr in ("state", "rate", "link_layer", "phys_state"):
+            try:
+                with open(f"{d}/{attr}") as f:
+                    info[attr] = f.read().strip()
+            except OSError:
+                pass
+        if info:
+            ib_port_details[d] = info
+    cpu_model = None
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    cpu_model = line.split(":", 1)[1].strip()
+                    break
+    except OSError:
+        pass
+    mem_total_kb = None
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_total_kb = int(line.split()[1])
+                    break
+    except (OSError, ValueError):
+        pass
     return {
+        "cpu_model": cpu_model,
+        "cpu_count": os.cpu_count(),
+        "mem_total_bytes": None if mem_total_kb is None else mem_total_kb * 1024,
+        "kernel_release": platform.release(),
         "host_sources": sorted(_host_sources()),
+        "ib_slow_sources": sorted(_ib_slow_sources()),
         "temp_sources": sorted(_temp_sources()),
         "powercap_entries": sorted(glob.glob("/sys/class/powercap/*")),
         "ib_port_entries": ib_ports,
+        "ib_port_details": ib_port_details,
         "ipmi_devices": sorted(glob.glob("/dev/ipmi*")),
         "perfquery": shutil.which("perfquery"),
         "perfquery_output": _run_cmd(["perfquery"]) if shutil.which("perfquery") else None,
         "proc_io_readable": _readable(f"/proc/{os.getppid()}/io"),
+        "cpufreq_readable": _read_cpufreq_khz() is not None,
         "mounts_masking_sys": _masked_sys_mounts(),
     }
 
@@ -549,11 +659,16 @@ def host_loop(hz: float, out_dir: str, flush_s: float, stop):
             except (OSError, ValueError):
                 pass
         with open("/proc/stat") as f:
-            fields = f.readline().split()[1:9]
-        for name, v in zip(
-            ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"], fields
-        ):
-            add(f"cpu:{name}_jiffies", v)
+            first = f.readline().split()[1:9]
+            for name, v in zip(
+                ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"], first
+            ):
+                add(f"cpu:{name}_jiffies", v)
+            for line in f:
+                if line.startswith("ctxt "):
+                    add("cpu:ctxt_switches", line.split()[1])
+                elif line.startswith("intr "):
+                    add("cpu:interrupts", line.split()[1])
         with open("/proc/meminfo") as f:
             for line in f:
                 k, v = line.split(":", 1)
@@ -592,7 +707,7 @@ def host_slow_loop(hz: float, out_dir: str, flush_s: float, stop):
     temp_every, pid_refresh_every = max(1, int(hz)), max(1, 2 * int(hz))
 
     def setup():
-        return {"temps": _temp_sources(), "pids": [], "tick": 0}
+        return {"temps": _temp_sources(), "ib_slow": _ib_slow_sources(), "pids": [], "tick": 0}
 
     def sample(state, writer, t_mono, t_wall):
         def add(key, value):
@@ -633,6 +748,16 @@ def host_slow_loop(hz: float, out_dir: str, flush_s: float, stop):
                         add(key, f.read().strip())
                 except (OSError, ValueError):
                     pass
+            for key, path in state["ib_slow"].items():
+                try:
+                    with open(path) as f:
+                        add(key, f.read().strip())
+                except (OSError, ValueError):
+                    pass
+            freqs = _read_cpufreq_khz()
+            if freqs is not None:
+                add("cpufreq:median_khz", freqs[0])
+                add("cpufreq:max_khz", freqs[1])
 
     _run_loop("host_slow", hz, Path(out_dir), flush_s, stop, setup, sample)
 
@@ -699,6 +824,7 @@ def write_metadata(out_dir: Path, args: argparse.Namespace):
     N.nvmlShutdown()
     (out_dir / "metadata.json").write_text(json.dumps(meta, indent=2, default=str))
     (out_dir / "nvidia-smi-q.txt").write_text(_run_cmd(["nvidia-smi", "-q"]))
+    (out_dir / "nvidia-smi-topo.txt").write_text(_run_cmd(["nvidia-smi", "topo", "-m"]))
     (out_dir / "chrony.txt").write_text(_run_cmd(["chronyc", "tracking"]))
 
 

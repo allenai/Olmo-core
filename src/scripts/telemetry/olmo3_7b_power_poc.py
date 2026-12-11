@@ -1,46 +1,75 @@
 """
-OLMo 3 7B continued pretraining on a single node, instrumented for sub-second power telemetry.
+OLMo 3 7B continued pretraining instrumented for Schema 5 sub-second power & systems telemetry.
 
-This is the proof-of-concept run for measuring GPU power and system metrics during realistic
-pretraining. It starts from a converted OLMo 3 7B stage-1 checkpoint and trains on the Dolma 3.5
-14T mix. Telemetry is collected without touching the training processes' hot path:
+Starts from a converted OLMo 3 7B stage-1 checkpoint and trains on the Dolma 3.5 14T mix.
+Telemetry is wired via :mod:`timeline_callback`:
 
-* ``power_sampler.py`` runs as a separate, pinned, low-priority process on each node. It is
-  started from the Beaker ``post_setup`` hook (see :func:`finalize_config`).
-* :class:`PowerTimelineCallback` records step-phase timestamps on every rank using host clocks
-  and CUDA events, without adding any synchronization during training.
+* ``power_sampler.py`` runs as a separate, pinned, low-priority sidecar process on each node
+  (50 Hz GPU power ring buffer, 10 Hz HBM power / clocks / throttling / energy, 2 Hz expanded GPM,
+  20 Hz InfiniBand + congestion wait + host counters, 4 Hz procio, 1 Hz temps / IB errors / cpufreq).
+* :class:`~timeline_callback.PowerTimelineCallback` records Tier 1 phase markers (steps,
+  microbatches, LM head fwd/bwd, optimizer sub-phases, checkpoints, evals, GC, metrics) and
+  periodically drains Tier 2 PyTorch NCCL Flight Recorder collectives without adding CUDA syncs
+  or ``torch.compile`` graph breaks.
 
 Launch on Beaker::
 
     python src/scripts/telemetry/olmo3_7b_power_poc.py launch RUN_NAME ai2/holmes [OVERRIDES...]
 
-Set ``POWER_POC_SIDECAR=0`` in the launching environment to run without the sampler sidecar
-(used as the throughput control).
+Environment toggles (forwarded to the job automatically in :func:`finalize_config`):
+
+* ``POWER_TELEMETRY_MODE``: ``full`` (default) | ``tier1`` | ``off``
+* ``POWER_POC_SIDECAR``: ``1`` (default) | ``0``
+* ``POWER_POC_NUM_NODES``: integer node count (default ``1``)
+* ``POWER_POC_SAVE_ASYNC``: ``0`` (default, sync) | ``1`` (async)
+* ``POWER_POC_NO_CHECKPOINTS``: ``0`` (default) | ``1`` (disable checkpointing)
+* ``POWER_POC_MAX_STEPS``: integer steps (default ``220``)
+* ``POWER_POC_SAVE_INTERVAL``: integer steps between checkpoints (default ``75``)
+* ``POWER_POC_EVAL_INTERVAL``: integer steps between in-loop LM evals (default ``0``, disabled)
+* ``POWER_POC_EVAL_BATCHES``: max batches per in-loop eval (default ``12``)
+* ``POWER_POC_LOSS_IMPL``: ``default`` (default) | ``fused_linear``
+* ``POWER_POC_DP_TYPE``: ``hsdp`` (default) | ``ddp``
+* ``POWER_POC_ATTN_BACKEND``: ``flash_4`` (default for B300) | ``flash_2`` (for H100)
+* ``POWER_POC_BEAKER_IMAGE``: override Beaker image (defaults to cu130 FA4 image)
+* ``POWER_POC_PROFILER``: ``1`` (default, final 2 active steps) | ``0``
+* ``POWER_POC_WANDB``: ``1`` (default) | ``0``
 """
 
-import contextlib
+from __future__ import annotations
+
 import json
 import os
-import socket
-import threading
-import time
-from dataclasses import dataclass
-from functools import partial, wraps
+import sys
+from functools import partial
 from pathlib import Path
-from typing import ClassVar, List, Optional, Tuple
+from typing import List, Tuple
 
-import torch
-import torch.distributed as dist
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from timeline_callback import (
+    FR_BUFFER_SIZE_ENV,
+    FR_INTERVAL_ENV,
+    FR_RANKS_ENV,
+    SIDECAR_ENV,
+    TELEMETRY_DIR_ENV,
+    TELEMETRY_MODE_ENV,
+    PowerTimelineCallback,
+    configure_launch_telemetry,
+    telemetry_mode,
+)
 
 from olmo_core.config import DType
 from olmo_core.data import (
+    DataMix,
     DataMixBase,
     NumpyDataLoaderConfig,
     NumpyFSLDatasetConfig,
+    NumpyPaddedFSLDatasetConfig,
     TokenizerName,
 )
 from olmo_core.distributed.parallel import DataParallelType
-from olmo_core.distributed.utils import get_local_rank, get_rank
 from olmo_core.float8 import Float8Config
 from olmo_core.internal.common import get_beaker_username
 from olmo_core.internal.experiment import (
@@ -52,12 +81,13 @@ from olmo_core.internal.experiment import (
 )
 from olmo_core.launch.beaker import BeakerEnvVar, BeakerWekaBucket
 from olmo_core.nn.attention import AttentionBackendName
+from olmo_core.nn.lm_head import LMLossImplementation
 from olmo_core.nn.transformer import TransformerConfig
 from olmo_core.optim import ConstantWithWarmup, OptimGroupOverride, SkipStepAdamWConfig
 from olmo_core.train import Duration, LoadStrategy, TrainerConfig
 from olmo_core.train.callbacks import (
-    Callback,
     CheckpointerCallback,
+    LMEvaluatorCallbackConfig,
     ProfilerCallback,
     WandBCallback,
 )
@@ -67,46 +97,57 @@ from olmo_core.train.train_module import (
     TransformerTrainModuleConfig,
 )
 
-TELEMETRY_DIR_ENV = "POWER_TELEMETRY_DIR"
-SIDECAR_ENV = "POWER_POC_SIDECAR"
 NUM_NODES_ENV = "POWER_POC_NUM_NODES"
 SAVE_ASYNC_ENV = "POWER_POC_SAVE_ASYNC"
+NO_CHECKPOINTS_ENV = "POWER_POC_NO_CHECKPOINTS"
 MAX_STEPS_ENV = "POWER_POC_MAX_STEPS"
 SAVE_INTERVAL_ENV = "POWER_POC_SAVE_INTERVAL"
+EVAL_INTERVAL_ENV = "POWER_POC_EVAL_INTERVAL"
+EVAL_BATCHES_ENV = "POWER_POC_EVAL_BATCHES"
+LOSS_IMPL_ENV = "POWER_POC_LOSS_IMPL"
+DP_TYPE_ENV = "POWER_POC_DP_TYPE"
+ATTN_BACKEND_ENV = "POWER_POC_ATTN_BACKEND"
+BEAKER_IMAGE_ENV = "POWER_POC_BEAKER_IMAGE"
+PROFILER_ENV = "POWER_POC_PROFILER"
+WANDB_ENV = "POWER_POC_WANDB"
+RANK_MB_SEQS_ENV = "POWER_POC_RANK_MB_SEQS"
 
-# Set in the launching environment and forwarded to the job (see finalize_config).
 NUM_NODES = int(os.environ.get(NUM_NODES_ENV, "1"))
 SAVE_ASYNC = os.environ.get(SAVE_ASYNC_ENV, "0") == "1"
+NO_CHECKPOINTS = os.environ.get(NO_CHECKPOINTS_ENV, "0") == "1"
+MAX_STEPS = int(os.environ.get(MAX_STEPS_ENV, "220"))
+SAVE_INTERVAL = int(os.environ.get(SAVE_INTERVAL_ENV, "75"))
+EVAL_INTERVAL = int(os.environ.get(EVAL_INTERVAL_ENV, "0"))
+EVAL_BATCHES = int(os.environ.get(EVAL_BATCHES_ENV, "12"))
+LOSS_IMPL = os.environ.get(LOSS_IMPL_ENV, "default").strip().lower()
+DP_TYPE = os.environ.get(DP_TYPE_ENV, "hsdp").strip().lower()
+ATTN_BACKEND = os.environ.get(ATTN_BACKEND_ENV, "flash_4").strip().lower()
+PROFILER_ENABLED = os.environ.get(PROFILER_ENV, "1") != "0"
+WANDB_ENABLED = os.environ.get(WANDB_ENV, "1") != "0"
 
 SEQUENCE_LENGTH = 8192
-# 16 sequences per GPU per step (128 sequences, ~1M tokens, per 8-GPU node), so per-GPU work stays
-# the same as the node count changes.
+# 16 sequences per GPU per step (128 sequences, ~1M tokens, per 8-GPU node).
 GLOBAL_BATCH_SIZE = 128 * NUM_NODES * SEQUENCE_LENGTH
-# 4 sequences per microbatch -> 4 microbatches per step. Comfortably within B300 memory.
-RANK_MICROBATCH_SEQUENCES = 4
-MAX_STEPS = int(os.environ.get(MAX_STEPS_ENV, "220"))
-# Two checkpoint saves during the run (steps 75 and 150), none at step 0.
-SAVE_INTERVAL = int(os.environ.get(SAVE_INTERVAL_ENV, "75"))
+# 4 sequences per microbatch -> 4 microbatches per step on B300 (override to 2 on H100 if needed).
+RANK_MICROBATCH_SEQUENCES = int(os.environ.get(RANK_MB_SEQS_ENV, "4"))
 LR = 1e-4
 WARMUP_STEPS = 50
 
 PROJECT_DIR = "/weka/oe-training-default/jacobm/olmo-energy-data"
-# Model-only checkpoint converted from HF; the trainer loads it from the 'model_and_optim' dir.
 LOAD_PATH = f"{PROJECT_DIR}/checkpoints/olmo-core/Olmo-3-1025-7B-stage1-step1000000/model_and_optim"
-# Run outputs (checkpoints, telemetry) go to a bucket with free space; oe-training-default was full.
 OUTPUT_ROOT = "/weka/oe-adapt-default/jacobm/olmo-energy-data"
-# Same seed as the mainline scaling ladder, whose global data-order indices for this exact
-# dataset are already cached, so no 6.8 GB index file has to be written at startup.
 DATA_SEED = 928_543_231
 DOLMA_3P5_ROOT = "/weka/dolma-3p5/ai2-llm"
-BEAKER_IMAGE = "akshitab/olmo-core-tch2130cu130-fa4-rma-2026-09-11"
+EVAL_DATA_ROOT = "/weka/oe-training-default/ai2-llm"
+BEAKER_IMAGE = os.environ.get(
+    BEAKER_IMAGE_ENV, "akshitab/olmo-core-tch2130cu130-fa4-rma-2026-09-11"
+)
 WORKSPACE = "ai2/olmo3p5-training"
 
 
 class Dolma3p5Mix(DataMixBase):
     """
-    The Dolma 3.5 14T pretraining mix, materialized under the dolma2 tokenizer. The manifest is a
-    copy of ``ladders/mainline/workloads/mixes/Dolma3p5-14t.txt`` from ``allenai/scaling-ladders``.
+    The Dolma 3.5 14T pretraining mix, materialized under the dolma2 tokenizer.
     """
 
     dolma3p5_14t = "Dolma3p5-14t"
@@ -127,250 +168,31 @@ class Dolma3p5Mix(DataMixBase):
         return paths, labels
 
 
-def _node_name() -> str:
-    """The physical node's name (the container hostname is a random ID on Beaker)."""
-    return os.environ.get("BEAKER_NODE_HOSTNAME") or socket.gethostname()
-
-
-@dataclass
-class PowerTimelineCallback(Callback):
-    """
-    Records training-phase markers on every rank so sidecar telemetry can be aligned with steps,
-    optimizer updates, and checkpoint saves.
-
-    Each marker stores the host ``CLOCK_MONOTONIC`` time when the hook ran. Step start, optimizer
-    start, and step end also record a CUDA event, which is resolved later (without blocking) into
-    the time the GPU actually reached that point, on the same monotonic clock. Rows are appended
-    to ``<telemetry_dir>/<node>/timeline/rank<N>.jsonl``. Before and after training, all ranks also
-    record timestamps right after a shared all-reduce (``clock_sync``) to align clocks across nodes.
-
-    When the trainer shuts down (after the final checkpoint), local rank 0 writes the sampler's
-    stop file and waits for the sampler to finish its cool-down so the container stays up for it.
-    """
-
-    # Run before the checkpointer (priority 1) so 'train_batch_end' precedes any save in that step.
-    priority: ClassVar[int] = 10
-
-    flush_interval: int = 20
-    sampler_wait_s: float = 120.0
-
-    # Runtime state (unannotated so it is not part of the serialized config).
-    _rows = None
-    _pending = None
-    _anchor = None
-    _anchor_mono_ns = 0
-    _path = None
-    # post_checkpoint_saved runs on a background thread for async checkpoints.
-    _lock = None
-    _in_train_mb = None
-    _mb_hooks_installed = False
-
-    def _host_dir(self) -> Optional[Path]:
-        base = os.environ.get(TELEMETRY_DIR_ENV)
-        return None if not base else Path(base) / _node_name()
-
-    def _mark(self, event: str, cuda_event: bool = False, **extra):
-        if self._rows is None or self._pending is None:
-            return  # not started yet, or already finished
-        row = {
-            "step": self.step,
-            "event": event,
-            "host_mono_ns": time.monotonic_ns(),
-            "host_wall_ns": time.time_ns(),
-            **extra,
-        }
-        with self._lock:
-            if cuda_event and self._anchor is not None:
-                ev = torch.cuda.Event(enable_timing=True)
-                ev.record()
-                self._pending.append((row, ev))
-            self._rows.append(row)
-
-    def _resolve(self, block: bool = False):
-        assert self._pending is not None
-        still_pending = []
-        for row, ev in self._pending:
-            if block or ev.query():
-                if block:
-                    ev.synchronize()
-                ms = self._anchor.elapsed_time(ev)
-                row["gpu_mono_ns"] = self._anchor_mono_ns + int(ms * 1e6)
-            else:
-                still_pending.append((row, ev))
-        self._pending = still_pending
-
-    def _flush(self):
-        assert self._rows is not None and self._pending is not None
-        if self._path is None:
-            self._rows = []
-            return
-        # Only write rows whose CUDA events are resolved; keep the rest for the next flush.
-        with self._lock:
-            pending_ids = {id(row) for row, _ in self._pending}
-            done = [r for r in self._rows if id(r) not in pending_ids]
-            self._rows = [r for r in self._rows if id(r) in pending_ids]
-        with open(self._path, "a") as f:
-            for r in done:
-                f.write(json.dumps(r) + "\n")
-
-    def _clock_sync(self, label: str, rounds: int = 5):
-        """
-        Record matching host timestamps on every rank right after a CPU (gloo) all-reduce, so
-        clock offsets between nodes can be estimated (keep the round with the smallest spread).
-        Only called before and after training, never during steps.
-        """
-        if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() < 2:
-            return
-        token = torch.zeros(1)  # a CPU tensor, so this runs on the CPU backend
-        for i in range(rounds):
-            dist.all_reduce(token)
-            self._mark("clock_sync", label=label, round=i)
-
-    def _install_microbatch_hooks(self):
-        """
-        Record non-blocking CUDA events around each training microbatch's forward and backward
-        passes without touching ``torch.compile`` graphs (hooks wrap the Python driver methods on
-        ``train_module``, outside the compiled ``model``).
-        """
-        if self._mb_hooks_installed:
-            return
-        tm = getattr(self.trainer, "train_module", None)
-        if tm is None:
-            return
-        orig_ctx = getattr(tm, "_train_microbatch_context", None)
-        orig_fwd = getattr(tm, "model_forward", None)
-        if orig_ctx is not None:
-
-            @contextlib.contextmanager
-            def _wrapped_mb_ctx(micro_batch_idx: int, num_micro_batches: int):
-                with orig_ctx(micro_batch_idx, num_micro_batches):
-                    self._in_train_mb = micro_batch_idx
-                    self._mark(
-                        "mb_start",
-                        cuda_event=True,
-                        mb=micro_batch_idx,
-                        num_mb=num_micro_batches,
-                        is_last_mb=(micro_batch_idx == num_micro_batches - 1),
-                    )
-                    try:
-                        yield
-                    finally:
-                        self._in_train_mb = None
-                        self._mark("mb_end", cuda_event=True, mb=micro_batch_idx)
-
-            tm._train_microbatch_context = _wrapped_mb_ctx
-        if orig_fwd is not None:
-
-            @wraps(orig_fwd)
-            def _wrapped_fwd(*args, **kwargs):
-                out = orig_fwd(*args, **kwargs)
-                if self._in_train_mb is not None:
-                    self._mark("mb_fwd_end", cuda_event=True, mb=self._in_train_mb)
-                return out
-
-            tm.model_forward = _wrapped_fwd
-        self._mb_hooks_installed = True
-
-    def pre_train(self):
-        self._lock = threading.Lock()
-        self._rows, self._pending = [], []
-        self._anchor = None
-        self._path = None
-        self._in_train_mb = None
-        self._install_microbatch_hooks()
-        host_dir = self._host_dir()
-        if host_dir is not None:
-            (host_dir / "timeline").mkdir(parents=True, exist_ok=True)
-            self._path = host_dir / "timeline" / f"rank{get_rank()}.jsonl"
-        if torch.cuda.is_available():
-            # One synchronization before training starts anchors GPU event times to the host clock.
-            torch.cuda.synchronize()
-            self._anchor = torch.cuda.Event(enable_timing=True)
-            t0 = time.monotonic_ns()
-            self._anchor.record()
-            torch.cuda.synchronize()
-            self._anchor_mono_ns = (t0 + time.monotonic_ns()) // 2
-        self._mark(
-            "train_start",
-            rank=get_rank(),
-            local_rank=get_local_rank(),
-            global_batch_tokens=GLOBAL_BATCH_SIZE,
-            num_nodes=NUM_NODES,
-            save_async=SAVE_ASYNC,
-            node=_node_name(),
-            replica_rank=os.environ.get("BEAKER_REPLICA_RANK"),
-            container_hostname=socket.gethostname(),
-            gpu_uuid=(
-                str(torch.cuda.get_device_properties(torch.cuda.current_device()).uuid)
-                if torch.cuda.is_available()
-                else None
-            ),
-        )
-        self._clock_sync("train_start")
-
-    def pre_load_batch(self):
-        self._mark("batch_load_start")
-
-    def pre_step(self, batch):
-        del batch
-        self._resolve()
-        self._mark("step_start", cuda_event=True)
-
-    def pre_optim_step(self):
-        self._mark("optim_start", cuda_event=True)
-
-    def post_train_batch(self):
-        # The checkpointer saves in post_train_batch (after this callback), so this marks the start
-        # of any checkpoint save in this step.
-        self._mark("train_batch_end", cuda_event=True)
-
-    def post_step(self):
-        self._mark("step_end", cuda_event=True)
-        if self.step % self.flush_interval == 0:
-            self._flush()
-
-    def post_checkpoint_saved(self, path):
-        self._mark("checkpoint_saved", path=str(path))
-
-    def post_train(self):
-        self._clock_sync("train_end")
-        self._mark("train_end")
-
-    def close(self):
-        # Runs after every callback's post_train (including the final checkpoint save), so the
-        # sampler keeps recording until training has fully wrapped up.
-        self._finish(wait_for_sampler=True)
-
-    def on_error(self, exc: BaseException):
-        del exc
-        if self._rows is not None:
-            self._mark("train_error")
-            self._finish(wait_for_sampler=False)
-
-    def _finish(self, wait_for_sampler: bool):
-        if self._pending is None or self._rows is None:
-            return
-        self._resolve(block=True)
-        self._flush()
-        host_dir = self._host_dir()
-        if host_dir is None or get_local_rank() != 0 or os.environ.get(SIDECAR_ENV) == "0":
-            return
-        (host_dir / "STOP").write_text(str(time.time_ns()))
-        if wait_for_sampler:
-            deadline = time.monotonic() + self.sampler_wait_s
-            while time.monotonic() < deadline and not (host_dir / "DONE").exists():
-                time.sleep(1.0)
-        self._pending, self._rows = None, None
-
-
 def build_model_config(common: CommonComponents) -> TransformerConfig:
-    return TransformerConfig.olmo3_7B(
+    cfg = TransformerConfig.olmo3_7B(
         vocab_size=common.tokenizer.padded_vocab_size(),
-        attn_backend=AttentionBackendName.flash_4,
+        attn_backend=AttentionBackendName(ATTN_BACKEND),
     )
+    cfg.lm_head.loss_implementation = LMLossImplementation(LOSS_IMPL)
+    return cfg
 
 
 def build_train_module_config(common: CommonComponents) -> TransformerTrainModuleConfig:
+    if DP_TYPE == "ddp":
+        dp_config = TransformerDataParallelConfig(
+            name=DataParallelType.ddp,
+            param_dtype=DType.bfloat16,
+            reduce_dtype=DType.float32,
+        )
+    elif DP_TYPE == "hsdp":
+        dp_config = TransformerDataParallelConfig(
+            name=DataParallelType.hsdp,
+            param_dtype=DType.bfloat16,
+            reduce_dtype=DType.float32,
+            wrapping_strategy=TransformerDataParallelWrappingStrategy.blocks,
+        )
+    else:
+        raise ValueError(f"Unsupported {DP_TYPE_ENV}={DP_TYPE!r}; expected 'hsdp' or 'ddp'")
     return TransformerTrainModuleConfig(
         rank_microbatch_size=RANK_MICROBATCH_SEQUENCES * common.max_sequence_length,
         max_sequence_length=common.max_sequence_length,
@@ -383,12 +205,7 @@ def build_train_module_config(common: CommonComponents) -> TransformerTrainModul
             ],
         ),
         compile_model=True,
-        dp_config=TransformerDataParallelConfig(
-            name=DataParallelType.hsdp,
-            param_dtype=DType.bfloat16,
-            reduce_dtype=DType.float32,
-            wrapping_strategy=TransformerDataParallelWrappingStrategy.blocks,
-        ),
+        dp_config=dp_config,
         float8_config=Float8Config(enabled=False),
         z_loss_multiplier=1e-5,
         max_grad_norm=1.0,
@@ -414,14 +231,19 @@ def build_data_components(common: CommonComponents) -> DataComponents:
 def build_trainer_config(common: CommonComponents) -> TrainerConfig:
     cancel_check_interval = 10
     run_dir = f"{OUTPUT_ROOT}/runs/{common.run_name}"
-    return (
+    load_path = None if os.environ.get("POWER_POC_LOAD_CHECKPOINT", "1") == "0" else LOAD_PATH
+    load_strategy = LoadStrategy.never if load_path is None else LoadStrategy.always
+
+    trainer = (
         TrainerConfig(
             save_folder=f"{run_dir}/checkpoints",
+            work_dir=f"{run_dir}/work",
             save_overwrite=True,
-            load_path=LOAD_PATH,
-            load_strategy=LoadStrategy.always,
+            load_path=load_path,
+            load_strategy=load_strategy,
             load_trainer_state=False,
             load_optim_state=False,
+            no_checkpoints=False,
             metrics_collect_interval=10,
             cancel_check_interval=cancel_check_interval,
             max_duration=Duration.steps(MAX_STEPS),
@@ -433,26 +255,47 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
                 ephemeral_save_interval=None,
                 save_async=SAVE_ASYNC,
                 pre_train_checkpoint=False,
+                enabled=not NO_CHECKPOINTS,
             ),
         )
         .with_callback(
             "wandb",
             WandBCallback(
                 name=common.run_name,
-                group="olmo3-7b-power-poc",
+                group="olmo3-7b-power-v5",
                 entity="ai2-llm",
                 project="olmo-energy-poc",
-                enabled=True,
+                enabled=WANDB_ENABLED,
                 cancel_check_interval=cancel_check_interval,
             ),
         )
-        # Kernel-level timeline on every rank for two steps near the end of the run (~5 MB per
-        # rank). The profiler only records inside this window; those steps are excluded from
-        # analysis.
-        .with_callback(
+    )
+
+    if EVAL_INTERVAL > 0:
+        trainer = trainer.with_callback(
+            "lm_evaluator",
+            LMEvaluatorCallbackConfig(
+                eval_dataset=NumpyPaddedFSLDatasetConfig.from_data_mix(
+                    DataMix.v3_small_ppl_validation,
+                    mix_base_dir=EVAL_DATA_ROOT,
+                    sequence_length=common.max_sequence_length,
+                    tokenizer=common.tokenizer,
+                    work_dir=f"{OUTPUT_ROOT}/dataset-cache",
+                ),
+                eval_interval=EVAL_INTERVAL,
+                eval_duration=Duration.steps(EVAL_BATCHES),
+                log_interval=4,
+            ),
+        )
+
+    # Place ProfilerCallback on the final 2 active steps (steps MAX_STEPS-2 and MAX_STEPS-1),
+    # triggering trace export on pre_load_batch before the final step so all prior steady-state
+    # steps remain completely unpolluted by profiler overhead or Chrome-trace gzip stalls.
+    if PROFILER_ENABLED and MAX_STEPS >= 10:
+        trainer = trainer.with_callback(
             "profiler",
             ProfilerCallback(
-                skip_first=max(5, MAX_STEPS - 16),
+                skip_first=max(5, MAX_STEPS - 5),
                 wait=1,
                 warmup=1,
                 active=2,
@@ -460,33 +303,37 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
                 ranks="all",
             ),
         )
-        .with_callback("power_timeline", PowerTimelineCallback())
-    )
 
-
-def _sampler_post_setup(telemetry_dir: str) -> str:
-    host_dir = f"{telemetry_dir}/${{BEAKER_NODE_HOSTNAME:-$(hostname)}}"
-    return (
-        "pip install -q -U nvidia-ml-py && "
-        f'mkdir -p "{host_dir}" && '
-        "(nohup setsid python src/scripts/telemetry/power_sampler.py "
-        f'--out-dir "{host_dir}" > "{host_dir}/sampler.log" 2>&1 &) && '
-        f'sleep 10 && tail -n 5 "{host_dir}/sampler.log"'
-    )
+    if telemetry_mode() != "off":
+        extra_meta = {
+            "model_family": "olmo3_7B",
+            "num_nodes": NUM_NODES,
+            "eval_interval": EVAL_INTERVAL,
+            "eval_batches": EVAL_BATCHES if EVAL_INTERVAL > 0 else 0,
+            "no_checkpoints": NO_CHECKPOINTS,
+        }
+        trainer = trainer.with_callback(
+            "power_timeline",
+            PowerTimelineCallback(extra_metadata_json=json.dumps(extra_meta)),
+        )
+    return trainer
 
 
 def finalize_config(config: ExperimentConfig):
+    cb = config.trainer.callbacks.get("power_timeline")
+    if isinstance(cb, PowerTimelineCallback):
+        meta = json.loads(cb.extra_metadata_json or "{}")
+        meta["total_params"] = config.model.num_params
+        meta["active_params"] = config.model.num_active_params
+        cb.extra_metadata_json = json.dumps(meta)
+
     telemetry_dir = f"{OUTPUT_ROOT}/runs/{config.run_name}/telemetry"
     if config.launch is None:
         return
     config.launch.priority = "urgent"
     config.launch.budget = "ai2/oe-other"
-    # Without a minimum runtime the job is unallocated and can be preempted at any time; cover
-    # the whole run (~40 min) plus a buffer.
     config.launch.min_runtime = "1h"
-    # The cluster may be full; keep following the job while it waits in the queue.
     config.launch.launch_timeout = None
-    # The internal launcher expects '<USER>_*' secrets; this workspace stores them as '<user>_*'.
     user = get_beaker_username()
     if user is not None:
         upper, lower = f"{user.upper()}_", f"{user.lower()}_"
@@ -504,17 +351,29 @@ def finalize_config(config: ExperimentConfig):
         bucket = BeakerWekaBucket(name, f"/weka/{name}")
         if bucket not in config.launch.weka_buckets:
             config.launch.weka_buckets.append(bucket)
-    sidecar = os.environ.get(SIDECAR_ENV, "1") != "0"
+
+    # Forward all script toggles into the remote container.
     env = {e.name: e for e in config.launch.env_vars}
-    env[TELEMETRY_DIR_ENV] = BeakerEnvVar(name=TELEMETRY_DIR_ENV, value=telemetry_dir)
-    env[SIDECAR_ENV] = BeakerEnvVar(name=SIDECAR_ENV, value="1" if sidecar else "0")
-    env[NUM_NODES_ENV] = BeakerEnvVar(name=NUM_NODES_ENV, value=str(NUM_NODES))
-    env[SAVE_ASYNC_ENV] = BeakerEnvVar(name=SAVE_ASYNC_ENV, value="1" if SAVE_ASYNC else "0")
-    env[MAX_STEPS_ENV] = BeakerEnvVar(name=MAX_STEPS_ENV, value=str(MAX_STEPS))
-    env[SAVE_INTERVAL_ENV] = BeakerEnvVar(name=SAVE_INTERVAL_ENV, value=str(SAVE_INTERVAL))
+    for k, v in (
+        (NUM_NODES_ENV, str(NUM_NODES)),
+        (SAVE_ASYNC_ENV, "1" if SAVE_ASYNC else "0"),
+        (NO_CHECKPOINTS_ENV, "1" if NO_CHECKPOINTS else "0"),
+        (MAX_STEPS_ENV, str(MAX_STEPS)),
+        (SAVE_INTERVAL_ENV, str(SAVE_INTERVAL)),
+        (EVAL_INTERVAL_ENV, str(EVAL_INTERVAL)),
+        (EVAL_BATCHES_ENV, str(EVAL_BATCHES)),
+        (LOSS_IMPL_ENV, LOSS_IMPL),
+        (DP_TYPE_ENV, DP_TYPE),
+        (ATTN_BACKEND_ENV, ATTN_BACKEND),
+        (BEAKER_IMAGE_ENV, BEAKER_IMAGE),
+        (PROFILER_ENV, "1" if PROFILER_ENABLED else "0"),
+        (WANDB_ENV, "1" if WANDB_ENABLED else "0"),
+        (RANK_MB_SEQS_ENV, str(RANK_MICROBATCH_SEQUENCES)),
+    ):
+        env[k] = BeakerEnvVar(name=k, value=v)
     config.launch.env_vars = list(env.values())
-    if sidecar:
-        config.launch.post_setup = _sampler_post_setup(telemetry_dir)
+
+    configure_launch_telemetry(config.launch, telemetry_dir)
 
 
 if __name__ == "__main__":
