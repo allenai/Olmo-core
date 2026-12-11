@@ -556,7 +556,8 @@ def _collect_run_metadata(trainer: Any, extra_meta: dict[str, Any]) -> dict[str,
         "n_layers": n_layers,
         "num_experts": num_experts,
         "top_k": top_k,
-        "nccl_trace_buffer_size": os.environ.get("TORCH_NCCL_TRACE_BUFFER_SIZE"),
+        "nccl_trace_buffer_size": os.environ.get("TORCH_FR_BUFFER_SIZE")
+        or os.environ.get("TORCH_NCCL_TRACE_BUFFER_SIZE"),
         "nccl_enable_timing": os.environ.get("TORCH_NCCL_ENABLE_TIMING"),
     }
     meta.update(extra_meta)
@@ -590,6 +591,7 @@ class PowerTimelineCallback(Callback):
     _lock = None
     _in_train_mb = None
     _in_direct_ckpt = False
+    _in_reshuffle = False
     _hooks_installed = False
     _pp_hooks_installed = False
     _fr_writer = None
@@ -727,19 +729,24 @@ class PowerTimelineCallback(Callback):
 
             trainer._dry_run_batch = _wrapped_dry_run
 
-        dl = getattr(trainer, "data_loader", None)
-        orig_reshuffle = getattr(dl, "reshuffle", None)
-        if dl is not None and callable(orig_reshuffle):
+        # Wrap trainer._fit_epoch (never trainer.data_loader, which is pickled by forkserver/spawn
+        # DataLoader workers!). _fit_epoch immediately calls data_loader.reshuffle(epoch) and then
+        # fires callback.pre_epoch(), where we close the reshuffle window.
+        orig_fit_epoch = getattr(trainer, "_fit_epoch", None)
+        if callable(orig_fit_epoch):
 
-            @wraps(orig_reshuffle)
-            def _wrapped_reshuffle(epoch: int, *args, **kwargs):
-                self._mark("reshuffle_start", epoch=epoch)
+            @wraps(orig_fit_epoch)
+            def _wrapped_fit_epoch(*args, **kwargs):
+                self._in_reshuffle = True
+                self._mark("reshuffle_start", epoch=getattr(trainer, "epoch", None))
                 try:
-                    return orig_reshuffle(epoch, *args, **kwargs)
+                    return orig_fit_epoch(*args, **kwargs)
                 finally:
-                    self._mark("reshuffle_end", epoch=epoch)
+                    if self._in_reshuffle:
+                        self._in_reshuffle = False
+                        self._mark("reshuffle_end", epoch=getattr(trainer, "epoch", None))
 
-            dl.reshuffle = _wrapped_reshuffle
+            trainer._fit_epoch = _wrapped_fit_epoch
 
         orig_log_metrics = getattr(trainer, "_log_metrics", None)
         if callable(orig_log_metrics):
@@ -1279,7 +1286,11 @@ class PowerTimelineCallback(Callback):
         self._path = None
         self._in_train_mb = None
         self._in_direct_ckpt = False
-        self._fr_enabled = mode == "full" and int(os.environ.get("TORCH_NCCL_TRACE_BUFFER_SIZE", "0")) > 0
+        self._in_reshuffle = False
+        fr_buf = os.environ.get("TORCH_FR_BUFFER_SIZE") or os.environ.get(
+            "TORCH_NCCL_TRACE_BUFFER_SIZE", "0"
+        )
+        self._fr_enabled = mode == "full" and int(fr_buf) > 0
 
         host_dir = self._host_dir()
         if host_dir is not None:
@@ -1309,6 +1320,9 @@ class PowerTimelineCallback(Callback):
         self._clock_sync("train_start")
 
     def pre_epoch(self):
+        if self._in_reshuffle:
+            self._in_reshuffle = False
+            self._mark("reshuffle_end", epoch=self.trainer.epoch)
         self._mark("epoch_start", epoch=self.trainer.epoch)
 
     def post_epoch(self):
@@ -1484,9 +1498,10 @@ def configure_launch_telemetry(
     )
     if resolved_mode == "full":
         buf_sz = os.environ.get(FR_BUFFER_SIZE_ENV, str(fr_buffer_size))
-        env["TORCH_NCCL_TRACE_BUFFER_SIZE"] = BeakerEnvVar(
-            name="TORCH_NCCL_TRACE_BUFFER_SIZE", value=buf_sz
+        env["TORCH_FR_BUFFER_SIZE"] = BeakerEnvVar(
+            name="TORCH_FR_BUFFER_SIZE", value=buf_sz
         )
+        env.pop("TORCH_NCCL_TRACE_BUFFER_SIZE", None)
         env["TORCH_NCCL_ENABLE_TIMING"] = BeakerEnvVar(
             name="TORCH_NCCL_ENABLE_TIMING", value="1"
         )
@@ -1494,6 +1509,7 @@ def configure_launch_telemetry(
             name="TORCH_NCCL_DUMP_ON_TIMEOUT", value="0"
         )
     else:
+        env.pop("TORCH_FR_BUFFER_SIZE", None)
         env.pop("TORCH_NCCL_TRACE_BUFFER_SIZE", None)
         env.pop("TORCH_NCCL_ENABLE_TIMING", None)
     launch.env_vars = list(env.values())

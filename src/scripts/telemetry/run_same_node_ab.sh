@@ -49,13 +49,13 @@ run_phase() {
     local fr_env=()
     if [[ "${mode}" == "full" ]]; then
         fr_env=(
-            TORCH_NCCL_TRACE_BUFFER_SIZE=16384
+            TORCH_FR_BUFFER_SIZE=16384
             TORCH_NCCL_ENABLE_TIMING=1
             TORCH_NCCL_DUMP_ON_TIMEOUT=0
         )
     else
         fr_env=(
-            TORCH_NCCL_TRACE_BUFFER_SIZE=0
+            TORCH_FR_BUFFER_SIZE=0
             TORCH_NCCL_ENABLE_TIMING=0
         )
     fi
