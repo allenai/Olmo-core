@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added Qwen3-0.6B and Qwen3-1.7B variants of the Molmo2 stage-1 recipe (`MultimodalLMConfig.molmo2_0_6B()` / `molmo2_1_7B()`, `--model_size=0.6b|1.7b`).
+- Added the Molmo2 stage-2 (SFT) recipe: `src/scripts/train/Molmo2-Stage2.py`, the `image_only_v9` dataset mixture, multi-image datasets, and the `sft_demo` mode of `PixMoCapDataset`.
+- Reworked the multimodal data pipeline for epoch-aware, resumable mixture loading: per-source epochs (`get(index, epoch)`), a `qwen3` or `document` message layout (`document_layout`, `Molmo2TokenIds`, `prepare_molmo2_tokenizer`), a filesystem cache for decoded documents (`fs_cache`), configurable `MultimodalMixtureConfig` / `MultimodalSourceConfig` mixtures, and weighted truncation that only rescales branches when asked (`truncate_example(..., recompute_root_subsegments=...)`).
 - Added `UnshardedModelExportCallback` and `load_unsharded_model_state()`, which write an unsharded `model.safetensors` (plus the config) into every permanent checkpoint so evaluation can read one file instead of the sharded state.
 - Added the Molmo2 stage-1 pretraining recipe: the stage-1 datasets (PixMo-Cap, PixMo-Points/Count v1 and v2, CoSyn-Point, MolmoPoint-GUISyn, OCR caption tars / OlmOCR / synthetic OCR / text-rich captions, academic QA, PixMo-Clocks, Tulu 4 text) with their mixtures, and `src/scripts/train/Molmo2-Stage1.py` (`dry_run` / `launch` / `train`; v1/v2/v3 recipes, 4B and 8B).
 - Added `olmo_core.nn.maxtext` for converting model weights between OLMo Core and MaxText checkpoints in both directions, built on `StateConverter` like the Hugging Face converter. It picks the MaxText decoder from the OLMo Core config (dense `olmo3`, and the hybrid KDA/MoE `olmoe3`), handles MaxText's scanned and unscanned layouts, and checks that converting back is bit-exact. Example CLIs are in `src/examples/maxtext/`.
@@ -34,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Let OLMoDDP release its process groups when its wrapper goes out of scope, preventing CPU Gloo shutdown aborts caused by retained gradient hooks (https://github.com/allenai/Olmo-core/pull/973).
+- Keep Kimi Delta Attention decay parameters in FP32 through OLMoDDP initialization, training, and eval-only scoring, and synchronize mixed-dtype model weights without rounding FP32 parameters to BF16.
+- Preserve FP32 Kimi Delta Attention decay parameters when exporting Olmo 3.5 checkpoints to Hugging Face with a requested dtype such as BF16.
 - `TransformerTrainModule.train_batch` now normalizes the loss by the number of loss tokens in the global batch (all-reduced over the data parallel group) instead of the local rank's count, so the training objective is the global token mean rather than the mean of per-rank token means. This matches `OLMoDDPTrainModule` and `MultimodalTransformerTrainModule`. Nothing changes when every rank has the same number of loss tokens (e.g. pretraining without label masking); with label masking (SFT), the loss and gradients no longer depend on how instances are split across ranks.
 - The extra token rows of `SplitVocabEmbedding` (`TransformerConfig.n_extra_vocab > 0`) are now initialized by the model's init method like the base rows, instead of always with `init_std`, so they start at the same scale under `nanochat`, `llama`, `llama_depth`, `fan_in` and `normalized` init. The `normal` init is unchanged. muP and CompletedP now classify both rows as embeddings instead of raising.
 - Fixed int32 pointer-offset overflow in the valid-prefix SwiGLU Triton kernels (forward, dynamic-row forward, and backward). Row and column indices are widened to int64 before stride multiplication, so no-gradient MoE activation buffers with 2^31 or more elements (for example 1,048,576 rows by 2,048 BF16 columns) no longer read or write wrapped addresses.
