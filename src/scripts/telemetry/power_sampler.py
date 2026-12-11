@@ -688,7 +688,12 @@ def write_metadata(out_dir: Path, args: argparse.Namespace):
         "driver": N.nvmlSystemGetDriverVersion(),
         "args": vars(args),
         "cpu_affinity": sorted(os.sched_getaffinity(0)),
-        "env": {k: v for k, v in os.environ.items() if k.startswith(("BEAKER_", "CUDA_"))},
+        "env": {
+            k: v
+            for k, v in os.environ.items()
+            if k.startswith(("BEAKER_", "CUDA_"))
+            and not any(s in k.upper() for s in ("TOKEN", "SECRET", "KEY", "PASSWORD"))
+        },
         "gpus": gpus,
     }
     N.nvmlShutdown()
