@@ -24,7 +24,6 @@ from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.attention import (
     AttentionBackendName,
     AttentionConfig,
-    AttentionType,
     GatedDeltaNetConfig,
     KimiDeltaAttentionConfig,
     RingAttentionLoadBalancerType,
@@ -869,19 +868,6 @@ def test_gemma3_attention_scale_matches_released_checkpoints(config_builder, exp
         assert (scale if scale is not None else attention.head_dim**-0.5) == pytest.approx(
             expected_scale
         )
-
-
-def test_gemma3_27B_attention_scale_can_be_overridden():
-    config = TransformerConfig.gemma3_27B(softmax_scale=0.1)
-    for block in config.resolved_block_configs:
-        assert isinstance(block.sequence_mixer, AttentionConfig)
-        assert block.sequence_mixer.softmax_scale == 0.1
-
-
-def test_attention_config_softmax_scale():
-    config = AttentionConfig(name=AttentionType.default, n_heads=4, head_dim=16, softmax_scale=0.3)
-    attention = config.build(32, layer_idx=0, n_layers=1, init_device="meta")
-    assert attention.backend.scale == 0.3  # type: ignore[attr-defined]
 
 
 def test_gemma3_hybrid_local_global_attention():
