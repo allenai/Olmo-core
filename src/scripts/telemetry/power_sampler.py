@@ -42,16 +42,23 @@ import resource
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
 
 import nvml_util as U
 
 # Version of the output layout described in the telemetry data dictionary. 1: single slow GPU
 # loop and single host loop; 2: GPU loops split into fast/mid/slow and host into host/host_slow;
-# 3: chunk files written off the sampling loop, loop stats add write time and backlog.
-SCHEMA_VERSION = 3
+# 3: chunk files written off the sampling loop, loop stats add write time and backlog;
+# 4: add 50 Hz GPU power ring-buffer loop ('samples') via nvmlDeviceGetSamples and HBM memory
+# power ('power_average_memory_mw') in 'mid', default fast loop to 10 Hz.
+SCHEMA_VERSION = 4
 
 
 def log(msg: str):
@@ -254,18 +261,86 @@ def fast_loop(gpus: list[int], hz: float, out_dir: str, flush_s: float, stop):
 
 
 # ----------------------------------------------------------------------------------------------
-# mid loop: throttle-time counters and clocks
+# samples loop: 50 Hz (20 ms) GPU power ring buffer via nvmlDeviceGetSamples
+# ----------------------------------------------------------------------------------------------
+
+
+def samples_loop(gpus: list[int], hz: float, out_dir: str, flush_s: float, stop):
+    """
+    Drain ``nvmlDeviceGetSamples(..., NVML_TOTAL_POWER_SAMPLES, last_ts)`` at ``hz`` (default 2 Hz,
+    well within the ~2.36 s / 119-sample driver ring buffer on H100 and B300).
+
+    Each received 20 ms sample carries its NVML wall timestamp (``sample_ts_us``), mapped onto the
+    node's ``CLOCK_MONOTONIC`` using paired wall/monotonic timestamps around each drain, plus
+    ``drain_n_new`` so any ring-buffer overflow (>=119 samples) is detectable offline. If the GPU
+    does not support ``NVML_TOTAL_POWER_SAMPLES``, the loop logs once and idles cleanly.
+    """
+    import pynvml as N
+
+    def setup():
+        N.nvmlInit()
+        handles = {g: N.nvmlDeviceGetHandleByIndex(g) for g in gpus}
+        last_ts = dict.fromkeys(gpus, 0)
+        supported = {}
+        for g, h in handles.items():
+            try:
+                _, pairs = U.read_samples(h, N.NVML_TOTAL_POWER_SAMPLES, 0)
+                supported[g] = True
+                # Anchor last_ts to the current newest sample so we start clean from loop start.
+                if pairs:
+                    last_ts[g] = pairs[-1][0]
+            except N.NVMLError as e:
+                log(f"samples-g{g}: NVML_TOTAL_POWER_SAMPLES unavailable ({e}); idling")
+                supported[g] = False
+        return {"handles": handles, "last_ts": last_ts, "supported": supported}
+
+    def sample(state, writer, t_mono, t_wall):
+        del t_mono, t_wall
+        for gpu, h in state["handles"].items():
+            if not state["supported"][gpu]:
+                continue
+            t0 = time.monotonic_ns()
+            tw0 = time.time_ns()
+            _, pairs = U.read_samples(h, N.NVML_TOTAL_POWER_SAMPLES, state["last_ts"][gpu])
+            t1 = time.monotonic_ns()
+            tw1 = time.time_ns()
+            if not pairs:
+                continue
+            offset_ns = ((tw0 + tw1) // 2) - ((t0 + t1) // 2)
+            n_new = len(pairs)
+            for ts_us, mw in pairs:
+                wall_ns = ts_us * 1000
+                writer.add(
+                    {
+                        "t_mono_ns": wall_ns - offset_ns,
+                        "t_wall_ns": wall_ns,
+                        "sample_ts_us": ts_us,
+                        "drain_mono_ns": t0,
+                        "drain_call_ms": (t1 - t0) / 1e6,
+                        "drain_n_new": n_new,
+                        "gpu": gpu,
+                        "power_mw": mw,
+                    }
+                )
+            state["last_ts"][gpu] = pairs[-1][0]
+
+    _run_loop(_loop_name("samples", gpus), hz, Path(out_dir), flush_s, stop, setup, sample)
+
+
+# ----------------------------------------------------------------------------------------------
+# mid loop: throttle-time counters, clocks, and HBM memory power
 # ----------------------------------------------------------------------------------------------
 
 # Throttle counters that matter for power/thermal analysis are read at the mid rate; the rest
-# (sync boost, low utilization, app/base clock policies) at the slow rate.
+# (sync boost, low utilization, app/base clock policies) at the slow rate. HBM memory average
+# power (scope=2, ~100 ms cadence on H100/B300) rides along in the same field-values call.
 _MID_THROTTLE = {
     "throttle_power_ns",
     "throttle_thermal_ns",
     "throttle_board_limit_ns",
     "throttle_reliability_ns",
 }
-MID_FIELDS = [f for f in U.THROTTLE_FIELDS if f[0] in _MID_THROTTLE]
+MID_FIELDS = [f for f in U.THROTTLE_FIELDS if f[0] in _MID_THROTTLE] + [U.FIELD_POWER_AVERAGE_MEM]
 SLOW_FIELDS = [f for f in U.THROTTLE_FIELDS if f[0] not in _MID_THROTTLE] + U.SLOW_FIELDS
 
 
@@ -627,9 +702,11 @@ def main():
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--stop-file", type=Path, default=None)
     # NVML calls on B300 cost ~3-5 ms of CPU each and block per GPU, so GPU loops run in one
-    # process per GPU. The power/energy sensors refresh every ~100 ms; 50 Hz localizes each
-    # refresh to within 20 ms.
-    parser.add_argument("--fast-hz", type=float, default=50.0)
+    # process per GPU. ``samples`` drains the 50 Hz (20 ms) driver power ring buffer at 2 Hz;
+    # ``fast`` tracks the 100 ms energy counter + 1 s average/instant power at 10 Hz with low
+    # driver lock contention.
+    parser.add_argument("--samples-hz", type=float, default=2.0)
+    parser.add_argument("--fast-hz", type=float, default=10.0)
     parser.add_argument("--mid-hz", type=float, default=10.0)
     parser.add_argument("--slow-hz", type=float, default=2.0)
     parser.add_argument("--host-hz", type=float, default=20.0)
@@ -667,13 +744,15 @@ def main():
     ]
     for g in range(num_gpus):
         for target, hz in (
+            (samples_loop, args.samples_hz),
             (fast_loop, args.fast_hz),
             (mid_loop, args.mid_hz),
             (slow_loop, args.slow_hz),
         ):
-            procs.append(
-                ctx.Process(target=target, args=([g], hz, str(out_dir), args.flush_s, stop))
-            )
+            if hz > 0:
+                procs.append(
+                    ctx.Process(target=target, args=([g], hz, str(out_dir), args.flush_s, stop))
+                )
     for p in procs:
         p.start()
 

@@ -18,13 +18,14 @@ Set ``POWER_POC_SIDECAR=0`` in the launching environment to run without the samp
 (used as the throughput control).
 """
 
+import contextlib
 import json
 import os
 import socket
 import threading
 import time
 from dataclasses import dataclass
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from typing import ClassVar, List, Optional, Tuple
 
@@ -70,6 +71,8 @@ TELEMETRY_DIR_ENV = "POWER_TELEMETRY_DIR"
 SIDECAR_ENV = "POWER_POC_SIDECAR"
 NUM_NODES_ENV = "POWER_POC_NUM_NODES"
 SAVE_ASYNC_ENV = "POWER_POC_SAVE_ASYNC"
+MAX_STEPS_ENV = "POWER_POC_MAX_STEPS"
+SAVE_INTERVAL_ENV = "POWER_POC_SAVE_INTERVAL"
 
 # Set in the launching environment and forwarded to the job (see finalize_config).
 NUM_NODES = int(os.environ.get(NUM_NODES_ENV, "1"))
@@ -81,9 +84,9 @@ SEQUENCE_LENGTH = 8192
 GLOBAL_BATCH_SIZE = 128 * NUM_NODES * SEQUENCE_LENGTH
 # 4 sequences per microbatch -> 4 microbatches per step. Comfortably within B300 memory.
 RANK_MICROBATCH_SEQUENCES = 4
-MAX_STEPS = 220
+MAX_STEPS = int(os.environ.get(MAX_STEPS_ENV, "220"))
 # Two checkpoint saves during the run (steps 75 and 150), none at step 0.
-SAVE_INTERVAL = 75
+SAVE_INTERVAL = int(os.environ.get(SAVE_INTERVAL_ENV, "75"))
 LR = 1e-4
 WARMUP_STEPS = 50
 
@@ -159,6 +162,8 @@ class PowerTimelineCallback(Callback):
     _path = None
     # post_checkpoint_saved runs on a background thread for async checkpoints.
     _lock = None
+    _in_train_mb = None
+    _mb_hooks_installed = False
 
     def _host_dir(self) -> Optional[Path]:
         base = os.environ.get(TELEMETRY_DIR_ENV)
@@ -221,11 +226,58 @@ class PowerTimelineCallback(Callback):
             dist.all_reduce(token)
             self._mark("clock_sync", label=label, round=i)
 
+    def _install_microbatch_hooks(self):
+        """
+        Record non-blocking CUDA events around each training microbatch's forward and backward
+        passes without touching ``torch.compile`` graphs (hooks wrap the Python driver methods on
+        ``train_module``, outside the compiled ``model``).
+        """
+        if self._mb_hooks_installed:
+            return
+        tm = getattr(self.trainer, "train_module", None)
+        if tm is None:
+            return
+        orig_ctx = getattr(tm, "_train_microbatch_context", None)
+        orig_fwd = getattr(tm, "model_forward", None)
+        if orig_ctx is not None:
+
+            @contextlib.contextmanager
+            def _wrapped_mb_ctx(micro_batch_idx: int, num_micro_batches: int):
+                with orig_ctx(micro_batch_idx, num_micro_batches):
+                    self._in_train_mb = micro_batch_idx
+                    self._mark(
+                        "mb_start",
+                        cuda_event=True,
+                        mb=micro_batch_idx,
+                        num_mb=num_micro_batches,
+                        is_last_mb=(micro_batch_idx == num_micro_batches - 1),
+                    )
+                    try:
+                        yield
+                    finally:
+                        self._in_train_mb = None
+                        self._mark("mb_end", cuda_event=True, mb=micro_batch_idx)
+
+            tm._train_microbatch_context = _wrapped_mb_ctx
+        if orig_fwd is not None:
+
+            @wraps(orig_fwd)
+            def _wrapped_fwd(*args, **kwargs):
+                out = orig_fwd(*args, **kwargs)
+                if self._in_train_mb is not None:
+                    self._mark("mb_fwd_end", cuda_event=True, mb=self._in_train_mb)
+                return out
+
+            tm.model_forward = _wrapped_fwd
+        self._mb_hooks_installed = True
+
     def pre_train(self):
         self._lock = threading.Lock()
         self._rows, self._pending = [], []
         self._anchor = None
         self._path = None
+        self._in_train_mb = None
+        self._install_microbatch_hooks()
         host_dir = self._host_dir()
         if host_dir is not None:
             (host_dir / "timeline").mkdir(parents=True, exist_ok=True)
@@ -255,6 +307,9 @@ class PowerTimelineCallback(Callback):
             ),
         )
         self._clock_sync("train_start")
+
+    def pre_load_batch(self):
+        self._mark("batch_load_start")
 
     def pre_step(self, batch):
         del batch
@@ -397,7 +452,12 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
         .with_callback(
             "profiler",
             ProfilerCallback(
-                skip_first=MAX_STEPS - 16, wait=1, warmup=1, active=2, with_stack=False, ranks="all"
+                skip_first=max(5, MAX_STEPS - 16),
+                wait=1,
+                warmup=1,
+                active=2,
+                with_stack=False,
+                ranks="all",
             ),
         )
         .with_callback("power_timeline", PowerTimelineCallback())
@@ -450,6 +510,8 @@ def finalize_config(config: ExperimentConfig):
     env[SIDECAR_ENV] = BeakerEnvVar(name=SIDECAR_ENV, value="1" if sidecar else "0")
     env[NUM_NODES_ENV] = BeakerEnvVar(name=NUM_NODES_ENV, value=str(NUM_NODES))
     env[SAVE_ASYNC_ENV] = BeakerEnvVar(name=SAVE_ASYNC_ENV, value="1" if SAVE_ASYNC else "0")
+    env[MAX_STEPS_ENV] = BeakerEnvVar(name=MAX_STEPS_ENV, value=str(MAX_STEPS))
+    env[SAVE_INTERVAL_ENV] = BeakerEnvVar(name=SAVE_INTERVAL_ENV, value=str(SAVE_INTERVAL))
     config.launch.env_vars = list(env.values())
     if sidecar:
         config.launch.post_setup = _sampler_post_setup(telemetry_dir)
