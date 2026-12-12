@@ -273,24 +273,45 @@ def _run_2rank_dtensor_direct_async_roundtrip(base_dir: str, work_dir: str):
     live_step = torch.tensor(40.0, dtype=torch.float32)
     live_bias = torch.arange(4, dtype=torch.float32) + 1.0
 
-    # Exercise OLMoDDPOptimizer.stage_state_dict_to_cpu directly on a lightweight stand-in.
-    fake_opt = mock.Mock(spec=OLMoDDPOptimizer)
-    fake_opt.LOSSES_STATE_DICT_KEY = OLMoDDPOptimizer.LOSSES_STATE_DICT_KEY
-    fake_opt.GRAD_NORMS_STATE_DICT_KEY = OLMoDDPOptimizer.GRAD_NORMS_STATE_DICT_KEY
+    # Exercise OLMoDDPOptimizer.stage_state_dict_to_cpu directly on a lightweight stand-in
+    # covering both 1D `dp` and 2D `ep_dp` (`("ep_mp", "ep_dp")`) checkpoint DTensors with
+    # `constant_memory_planning=True` (the default for async direct saves).
+    moe_mesh = init_device_mesh("cpu", (1, world_size), mesh_dim_names=("ep_dp", "ep_mp"))
+    ep_dp_mesh = moe_mesh["ep_dp"]
+    ep_mp_mesh = moe_mesh["ep_mp"]
+    live_expert = torch.arange(12, dtype=torch.float32) + rank * 200.0
+
+    fake_opt = object.__new__(OLMoDDPOptimizer)
+    fake_opt.moe_mesh = moe_mesh
+    fake_opt.ep_dp_mesh = ep_dp_mesh
+    fake_opt.ep_mp_mesh = ep_mp_mesh
+    fake_opt._ep_checkpoint_mesh_cache = None
     p = torch.nn.Parameter(torch.zeros(8))
-    fake_opt.param_groups = [{"pg": "dp", "named_params": {"block.0.w": p}}]
-    fake_opt._state_suffixes_for_param.return_value = ("main", "exp_avg", "step")
+    p_exp = torch.nn.Parameter(torch.zeros(12))
+    fake_opt.param_groups = [
+        {"pg": "dp", "named_params": {"block.0.w": p}},
+        {"pg": "ep_dp", "named_params": {"block.0.experts.w1": p_exp}},
+    ]
+    fake_opt._state_suffixes_for_param = (  # type: ignore[method-assign]
+        lambda name: ("main", "exp_avg", "step") if name == "block.0.w" else ("main", "step")
+    )
     fake_opt.states = {
         "block.0.w.main": DTensor.from_local(live_main, mesh, [Shard(0)], run_check=False),
         "block.0.w.exp_avg": DTensor.from_local(live_exp_avg, mesh, [Shard(0)], run_check=False),
         "block.0.w.step": DTensor.from_local(live_step, mesh, [Replicate()], run_check=False),
+        "block.0.experts.w1.main": DTensor.from_local(
+            live_expert, ep_dp_mesh, [Shard(0)], run_check=False
+        ),
+        "block.0.experts.w1.step": DTensor.from_local(
+            live_step.clone(), ep_dp_mesh, [Replicate()], run_check=False
+        ),
     }
     fake_opt._losses = [torch.tensor(2.25)]
     fake_opt._grad_norms = [torch.tensor(0.75)]
-    fake_opt.stage_state_dict_to_cpu = lambda: OLMoDDPOptimizer.stage_state_dict_to_cpu(fake_opt)
 
     expected_main = live_main.clone()
     expected_exp_avg = live_exp_avg.clone()
+    expected_expert = live_expert.clone()
     expected_bias = live_bias.clone()
 
     class _MinimalDirectModule:
@@ -319,6 +340,7 @@ def _run_2rank_dtensor_direct_async_roundtrip(base_dir: str, work_dir: str):
     # Immediately overwrite live tensors as if step 41 ran while step 40 is flushing in background.
     live_main.fill_(-123.0)
     live_exp_avg.fill_(-456.0)
+    live_expert.fill_(-321.0)
     live_bias.fill_(-789.0)
 
     fut.result(timeout=60.0)
@@ -330,10 +352,19 @@ def _run_2rank_dtensor_direct_async_roundtrip(base_dir: str, work_dir: str):
     # Verify restored shards match pre-mutation values bit-for-bit on both ranks.
     out_main = DTensor.from_local(torch.zeros(8), mesh, [Shard(0)], run_check=False)
     out_exp = DTensor.from_local(torch.zeros(8), mesh, [Shard(0)], run_check=False)
+    out_expert = DTensor.from_local(
+        torch.zeros(12),
+        fake_opt._ep_checkpoint_mesh(),
+        [Shard(0), Shard(0)],
+        shape=(12 * world_size,),
+        stride=(1,),
+        run_check=False,
+    )
     out_bias = torch.zeros(4)
     restored = {
         "block.0.w.main": out_main,
         "block.0.w.exp_avg": out_exp,
+        "block.0.experts.w1.main": out_expert,
         "__olmo_ddp_buffer__.router.score_bias": out_bias,
         OLMoDDPOptimizer.LOSSES_STATE_DICT_KEY: [],
         OLMoDDPOptimizer.GRAD_NORMS_STATE_DICT_KEY: [],
@@ -346,6 +377,7 @@ def _run_2rank_dtensor_direct_async_roundtrip(base_dir: str, work_dir: str):
     )
     torch.testing.assert_close(out_main.to_local(), expected_main)
     torch.testing.assert_close(out_exp.to_local(), expected_exp_avg)
+    torch.testing.assert_close(out_expert.to_local(), expected_expert)
     torch.testing.assert_close(out_bias, expected_bias)
     assert restored[OLMoDDPOptimizer.LOSSES_STATE_DICT_KEY] == [2.25]
     assert restored[OLMoDDPOptimizer.GRAD_NORMS_STATE_DICT_KEY] == [0.75]

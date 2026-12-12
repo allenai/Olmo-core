@@ -1252,7 +1252,7 @@ class OLMoDDPTrainModule(TrainModule):
         throttle_uploads: bool = False,
         compact_storage: bool = True,
         dedup_save_to_lowest_rank: bool = True,
-        constant_memory_planning: bool = False,
+        constant_memory_planning: bool = True,
         profile: bool = False,
         _skip_prepare: bool = False,
     ) -> Future[None]:
