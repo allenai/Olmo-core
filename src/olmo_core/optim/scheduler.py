@@ -66,9 +66,10 @@ class Scheduler(Config, Registrable, metaclass=ABCMeta):
                 f" - {group_fields_list}"
             )
 
-        # Ensure 'initial_lr' is set.
+        # Snapshot a tensor LR before updating it in place.
         if group.get(self.initial_lr_field) is None:
-            group[self.initial_lr_field] = group[self.lr_field]
+            lr = group[self.lr_field]
+            group[self.initial_lr_field] = lr.clone() if isinstance(lr, torch.Tensor) else lr
 
         # Set new LR.
         if self.units == SchedulerUnits.steps:
