@@ -548,7 +548,10 @@ def finalize_config(config: ExperimentConfig):
         env[k] = BeakerEnvVar(name=k, value=v)
     config.launch.env_vars = list(env.values())
     config.launch.post_setup = (
-        "python -m olmo_core.kernels.build_symm_mem_vdev2d_ext --inplace --backend cmake"
+        "python -m olmo_core.kernels.build_symm_mem_vdev2d_ext --inplace --backend cmake && "
+        "python -c \"import glob, pathlib, shutil, olmo_core.kernels as k; "
+        "d = pathlib.Path(k.__file__).parent; "
+        "[shutil.copy2(f, d) for f in glob.glob('src/olmo_core/kernels/_symm_mem_vdev2d_ext_gpu*.so')]\""
     )
     configure_launch_telemetry(config.launch, telemetry_dir)
 

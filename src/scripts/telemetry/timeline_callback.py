@@ -389,9 +389,13 @@ class _FlightRecorderWriter:
                         else None
                     ),
                     "p2p_op_id": (
-                        int(entry["p2p_op_id"])
-                        if entry.get("p2p_op_id") is not None
-                        else None
+                        int(entry["p2p_seq_id"])
+                        if entry.get("p2p_seq_id") is not None
+                        else (
+                            int(entry["p2p_op_id"])
+                            if entry.get("p2p_op_id") is not None
+                            else None
+                        )
                     ),
                 }
             )
