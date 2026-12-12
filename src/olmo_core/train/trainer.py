@@ -1219,27 +1219,37 @@ class Trainer:
         self._log_metrics()
         self._join_bookkeeping_ops()
 
-        fut = self.checkpointer.save_async(
+        inner_fut = self.checkpointer.save_async(
             path,
             self.train_module,
             cast(Dict[str, Any], self.state_dict()),
             ephemeral=ephemeral,
         )
 
+        # Resolve the returned future only *after* recording metrics and running callbacks so
+        # `post_train()` -> `_await_last_checkpoint()` -> `_shutdown()` cannot race across ranks
+        # on `self._log_metrics()` / `reduce_metrics`.
+        outer_fut: Future[None] = Future()
+
         def callback(future: Future):
-            future.result()  # ensure it finished successfully
-            self.record_metric(
-                "checkpoint/save_async_duration_s",
-                time.perf_counter() - save_start,
-                reduce_type=ReduceType.max,
-            )
-            for callback in self._iter_callbacks():
-                callback.post_checkpoint_saved(path)
-            log.info(f"Checkpoint for step {step} saved successfully")
+            try:
+                future.result()  # ensure it finished successfully
+                self.record_metric(
+                    "checkpoint/save_async_duration_s",
+                    time.perf_counter() - save_start,
+                    reduce_type=ReduceType.max,
+                )
+                for cb in self._iter_callbacks():
+                    cb.post_checkpoint_saved(path)
+                log.info(f"Checkpoint for step {step} saved successfully")
+            except BaseException as exc:
+                outer_fut.set_exception(exc)
+            else:
+                outer_fut.set_result(None)
 
-        fut.add_done_callback(callback)
+        inner_fut.add_done_callback(callback)
 
-        return path, fut
+        return path, outer_fut
 
     def record_metric(
         self,

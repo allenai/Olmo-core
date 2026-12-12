@@ -6,6 +6,7 @@ import math
 import os
 import time
 from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import cached_property, lru_cache
 from itertools import product
 from typing import (
@@ -79,7 +80,12 @@ from olmo_core.nn.parallel.distributed import MultiGroupDistributedDataParallel
 from olmo_core.nn.transformer import Transformer
 from olmo_core.optim import OLMoDDPOptimizerConfig
 from olmo_core.optim.scheduler import Scheduler
-from olmo_core.utils import get_default_device, log_once, move_to_device
+from olmo_core.utils import (
+    cuda_sync_debug_mode,
+    get_default_device,
+    log_once,
+    move_to_device,
+)
 
 from ...common import MetricMergeStrategy, ReduceType
 from ..train_module import EvalBatchSpec, TrainModule
@@ -1234,6 +1240,131 @@ class OLMoDDPTrainModule(TrainModule):
                 timings["total_seconds"] = timestamp() - start
                 log.info("checkpoint_save %s", json.dumps(timings, sort_keys=True))
         return timings if profile else None
+
+    def save_state_dict_direct_async(
+        self,
+        dir: PathOrStr,
+        *,
+        process_group: Optional[dist.ProcessGroup] = None,
+        save_overwrite: bool = False,
+        thread_count: Optional[int] = None,
+        process_count: Optional[int] = None,
+        throttle_uploads: bool = False,
+        compact_storage: bool = True,
+        dedup_save_to_lowest_rank: bool = True,
+        constant_memory_planning: bool = False,
+        profile: bool = False,
+        _skip_prepare: bool = False,
+    ) -> Future[None]:
+        """Asynchronously save native optimizer/model state by staging to CPU and writing on a
+        background thread without releasing or mutating live optimizer GPU storage.
+
+        The synchronous portion stages every optimizer tensor and persistent model buffer to an
+        independent CPU snapshot (using at most one temporary tensor of extra GPU memory), then
+        returns a :class:`~concurrent.futures.Future` that completes once the distributed storage
+        write finishes on ``process_group`` (which must support a CPU backend such as Gloo when
+        distributed).
+        """
+        from olmo_core.io import normalize_path
+
+        if is_distributed():
+            pg = process_group or dist.group.WORLD
+            assert pg is not None
+            if torch.device("cpu") not in pg._device_types:  # type: ignore[attr-defined]
+                raise OLMoConfigurationError(
+                    "A CPU-capable process group (e.g. 'cpu:gloo,cuda:nccl') is required for "
+                    "async direct checkpointing."
+                )
+
+        def timestamp() -> float:
+            if profile:
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                return time.perf_counter()
+            return 0.0
+
+        start = timestamp()
+        timings: Dict[str, float] = {}
+        optim = self._require_optimizer()
+
+        if _skip_prepare:
+            dir = normalize_path(dir)
+        else:
+            dir = _prepare_env_for_save(
+                dir, process_group=process_group, save_overwrite=save_overwrite
+            )
+
+        writer = RemoteFileSystemWriter(
+            dir,
+            thread_count=thread_count,
+            process_count=process_count,
+            process_group=process_group,
+            throttle_uploads=throttle_uploads,
+            compact_storage=compact_storage,
+            profile=profile,
+        )
+        planner = FlatSavePlanner(
+            dedup_save_to_lowest_rank=dedup_save_to_lowest_rank,
+            constant_memory_planning=constant_memory_planning,
+            profile=profile,
+        )
+        if profile:
+            timings["prepare_seconds"] = timestamp() - start
+
+        # Ensure all GPU optimizer/model updates have finished before copying shards to CPU,
+        # and suppress intentional blocking-copy warnings when cuda_sync_debug_mode is enabled.
+        phase_start = timestamp()
+        with cuda_sync_debug_mode(0):
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            if hasattr(optim, "stage_state_dict_to_cpu"):
+                save_dict: Dict[str, Any] = optim.stage_state_dict_to_cpu()
+            else:
+                raw_state = optim.state_dict()
+                save_dict = {
+                    k: (v.detach().to(device="cpu", copy=True) if isinstance(v, torch.Tensor) else v)
+                    for k, v in raw_state.items()
+                }
+            if profile:
+                timings["stage_state_dict_seconds"] = timestamp() - phase_start
+
+            phase_start = timestamp()
+            for key, buffer in self._persistent_model_buffer_state_dict().items():
+                assert (
+                    key not in save_dict
+                ), f"Buffer key '{key}' collides with an optimizer state key"
+                save_dict[key] = buffer.detach().to(device="cpu", copy=True)
+            if profile:
+                timings["stage_buffers_seconds"] = timestamp() - phase_start
+
+        if profile:
+            timings["stage_total_seconds"] = timestamp() - start
+
+        executor = ThreadPoolExecutor(max_workers=1)
+
+        def _write_staged() -> None:
+            write_start = time.perf_counter() if profile else 0.0
+            try:
+                dist_cp.state_dict_saver.save(
+                    save_dict,
+                    storage_writer=writer,
+                    process_group=process_group,
+                    planner=planner,
+                )
+                if profile:
+                    timings["distributed_save_seconds"] = time.perf_counter() - write_start
+                    timings.update(writer.timings)
+                    timings.update(planner.timings)
+                    timings["total_seconds"] = time.perf_counter() - start
+                    log.info("checkpoint_save_async %s", json.dumps(timings, sort_keys=True))
+            finally:
+                # Release strong references to CPU-staged tensors promptly so host RAM is
+                # reclaimed as soon as the background write finishes.
+                save_dict.clear()
+
+        fut: Future[None] = executor.submit(_write_staged)
+        fut.add_done_callback(lambda _f: executor.shutdown(wait=False))
+        return fut
 
     def load_state_dict_direct(
         self,

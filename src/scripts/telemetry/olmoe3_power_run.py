@@ -134,6 +134,8 @@ NUM_NODES_ENV = "POWER_MOE_NUM_NODES"
 MAX_STEPS_ENV = "POWER_MOE_MAX_STEPS"
 SAVE_INTERVAL_ENV = "POWER_MOE_SAVE_INTERVAL"
 NO_CHECKPOINTS_ENV = "POWER_MOE_NO_CHECKPOINTS"
+SAVE_ASYNC_ENV = "POWER_MOE_SAVE_ASYNC"
+LOAD_PATH_ENV = "POWER_MOE_LOAD_PATH"
 PROFILER_ENV = "POWER_MOE_PROFILER"
 WANDB_ENV = "POWER_MOE_WANDB"
 LOSS_IMPL_ENV = "POWER_MOE_LOSS_IMPL"
@@ -199,6 +201,8 @@ NUM_NODES = int(os.environ.get(NUM_NODES_ENV, str(CFG["default_nodes"])))
 MAX_STEPS = int(os.environ.get(MAX_STEPS_ENV, "80"))
 SAVE_INTERVAL = int(os.environ.get(SAVE_INTERVAL_ENV, "40"))
 NO_CHECKPOINTS = os.environ.get(NO_CHECKPOINTS_ENV, "0") == "1"
+SAVE_ASYNC = os.environ.get(SAVE_ASYNC_ENV, "0") == "1"
+LOAD_PATH = os.environ.get(LOAD_PATH_ENV) or None
 PROFILER_ENABLED = os.environ.get(PROFILER_ENV, "1") != "0"
 WANDB_ENABLED = os.environ.get(WANDB_ENV, "1") != "0"
 LOSS_IMPL = os.environ.get(LOSS_IMPL_ENV, "default").strip().lower()
@@ -436,8 +440,8 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             save_folder=f"{run_dir}/checkpoints",
             work_dir=f"{run_dir}/work",
             save_overwrite=True,
-            load_path=None,
-            load_strategy=LoadStrategy.never,
+            load_path=LOAD_PATH,
+            load_strategy=LoadStrategy.always if LOAD_PATH else LoadStrategy.never,
             checkpointer=CheckpointerConfig(
                 save_thread_count=3, load_thread_count=2, throttle_uploads=True
             ),
@@ -450,7 +454,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             CheckpointerCallback(
                 save_interval=SAVE_INTERVAL,
                 ephemeral_save_interval=None,
-                save_async=False,  # required for OLMoDDPTrainModule
+                save_async=SAVE_ASYNC,
                 pre_train_checkpoint=False,
                 enabled=not NO_CHECKPOINTS,
             ),
@@ -487,6 +491,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             "num_nodes": NUM_NODES,
             "random_routing": RANDOM_ROUTING,
             "no_checkpoints": NO_CHECKPOINTS,
+            "save_async": SAVE_ASYNC,
         }
         trainer = trainer.with_callback(
             "power_timeline",
@@ -540,6 +545,8 @@ def finalize_config(config: ExperimentConfig):
         (MAX_STEPS_ENV, str(MAX_STEPS)),
         (SAVE_INTERVAL_ENV, str(SAVE_INTERVAL)),
         (NO_CHECKPOINTS_ENV, "1" if NO_CHECKPOINTS else "0"),
+        (SAVE_ASYNC_ENV, "1" if SAVE_ASYNC else "0"),
+        (LOAD_PATH_ENV, LOAD_PATH or ""),
         (PROFILER_ENV, "1" if PROFILER_ENABLED else "0"),
         (WANDB_ENV, "1" if WANDB_ENABLED else "0"),
         (LOSS_IMPL_ENV, LOSS_IMPL),

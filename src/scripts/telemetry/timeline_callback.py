@@ -1031,6 +1031,19 @@ class PowerTimelineCallback(Callback):
 
             tm.save_state_dict_direct = _wrapped_save_direct
 
+        orig_save_direct_async = getattr(tm, "save_state_dict_direct_async", None)
+        if callable(orig_save_direct_async):
+
+            @wraps(orig_save_direct_async)
+            def _wrapped_save_direct_async(*a, **kw):
+                self._mark("ckpt_stage_start", cuda_event=True)
+                try:
+                    return orig_save_direct_async(*a, **kw)
+                finally:
+                    self._mark("ckpt_stage_end", cuda_event=True)
+
+            tm.save_state_dict_direct_async = _wrapped_save_direct_async
+
         # 6. Optimizer sub-phases & zero_grads.
         orig_zero = getattr(tm, "zero_grads", None)
         if callable(orig_zero):

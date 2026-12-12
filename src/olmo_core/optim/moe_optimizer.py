@@ -2310,6 +2310,52 @@ class OLMoDDPOptimizer:
 
         return sd
 
+    @torch.no_grad()
+    def stage_state_dict_to_cpu(self) -> Dict[str, Any]:
+        """
+        Build a self-contained CPU snapshot of the checkpoint state dict without releasing or
+        mutating live optimizer GPU storage.
+
+        Each parameter's state is staged to an independent CPU copy one entry at a time so
+        training can safely resume immediately on GPU while a background thread writes the
+        checkpoint to storage (and peak extra GPU memory stays bounded to at most a single
+        tensor even if an EP checkpoint view cannot share storage with the live shard).
+        """
+        sd: Dict[str, Any] = {}
+        for param_group in self.param_groups:
+            for name, param in param_group["named_params"].items():
+                if not param.requires_grad:
+                    continue
+                all_suffixes = self._state_suffixes_for_param(name)
+                if param_group["pg"] == "ep_dp":
+                    for suffix in all_suffixes:
+                        state_key = f"{name}.{suffix}"
+                        live_state_dt = self.states[state_key]
+                        if suffix != "step":
+                            ckpt_dt = self._ep_dp_state_to_checkpoint(live_state_dt)
+                            sd[state_key] = ckpt_dt.detach().to(device="cpu", copy=True)
+                            del ckpt_dt
+                        else:
+                            sd[state_key] = live_state_dt.detach().to(device="cpu", copy=True)
+                else:
+                    for suffix in all_suffixes:
+                        state_key = f"{name}.{suffix}"
+                        sd[state_key] = self.states[state_key].detach().to(
+                            device="cpu", copy=True
+                        )
+
+        assert set(sd.keys()) == set(
+            self.states.keys()
+        ), f"State dict keys do not match live states: {set(sd.keys()) ^ set(self.states.keys())}"
+
+        # Store rolling skip-step statistics as plain lists so they can be checkpointed as a single BYTE_IO entry.
+        sd[self.LOSSES_STATE_DICT_KEY] = [float(v.detach().cpu().item()) for v in self._losses]
+        sd[self.GRAD_NORMS_STATE_DICT_KEY] = [
+            float(v.detach().cpu().item()) for v in self._grad_norms
+        ]
+
+        return sd
+
     def _ensure_local_state_storage(self, state_key: str) -> DTensor:
         state_dt = self.states[state_key]
         if state_dt.to_local().numel() != 0:

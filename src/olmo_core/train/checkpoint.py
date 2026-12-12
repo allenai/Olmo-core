@@ -158,7 +158,8 @@ class Checkpointer:
             raise OLMoConfigurationError(
                 "a checkpointer process group is required for async checkpointing!"
             )
-        if hasattr(train_module, "save_state_dict_direct"):
+        has_direct_async = hasattr(train_module, "save_state_dict_direct_async")
+        if hasattr(train_module, "save_state_dict_direct") and not has_direct_async:
             raise OLMoConfigurationError(
                 f"{type(train_module).__name__} does not support async checkpointing. "
                 "Set save_async=False for this train module."
@@ -174,27 +175,45 @@ class Checkpointer:
 
         # Save model and optim state.
         train_module_dir = f"{dir}/model_and_optim"
-        future = async_save_state_dict(
-            train_module_dir,
-            train_module.state_dict_to_save(),
-            process_group=self.process_group,
-            thread_count=self.save_thread_count,
-            #  process_count=self.save_process_count,
-            throttle_uploads=self.throttle_uploads,
-            enable_plan_caching=True,
-            # NOTE: we've already checked and cleared the directory at this point so we can skip
-            # the extra synchronization.
-            _skip_prepare=True,
-        )
+        if has_direct_async:
+            inner_future = train_module.save_state_dict_direct_async(  # type: ignore[attr-defined]
+                train_module_dir,
+                process_group=self.process_group,
+                save_overwrite=self.save_overwrite,
+                thread_count=self.save_thread_count,
+                throttle_uploads=self.throttle_uploads,
+                _skip_prepare=True,
+            )
+        else:
+            inner_future = async_save_state_dict(
+                train_module_dir,
+                train_module.state_dict_to_save(),
+                process_group=self.process_group,
+                thread_count=self.save_thread_count,
+                #  process_count=self.save_process_count,
+                throttle_uploads=self.throttle_uploads,
+                enable_plan_caching=True,
+                # NOTE: we've already checked and cleared the directory at this point so we can skip
+                # the extra synchronization.
+                _skip_prepare=True,
+            )
+
+        # Expose an outer future that only resolves *after* metadata is written, so callers
+        # awaiting `future.result()` never race with `.metadata.json` publication.
+        outer_future: Future[None] = Future()
 
         def done_callback(fut: Future):
-            del fut
-            self._save_metadata(dir, CheckpointMetadata(ephemeral=ephemeral))
+            try:
+                fut.result()
+                self._save_metadata(dir, CheckpointMetadata(ephemeral=ephemeral))
+            except BaseException as exc:
+                outer_future.set_exception(exc)
+            else:
+                outer_future.set_result(None)
 
-        # Upload metadata when everything else is done.
-        future.add_done_callback(done_callback)
+        inner_future.add_done_callback(done_callback)
 
-        return future
+        return outer_future
 
     def load(
         self,
