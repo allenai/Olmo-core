@@ -79,7 +79,13 @@ def _num_experts(text_config: Mapping[str, Any]) -> int:
 def get_qwen3_moe_text_config_overrides(hf_config: Mapping[str, Any]) -> dict[str, Any]:
     text_config = _text_config(hf_config)
     head_dim = int(text_config["head_dim"])
-    partial_rotary_factor = float(text_config.get("partial_rotary_factor", 1.0))
+    # Top-level in transformers <5.24 configs, only in ``rope_parameters`` in later ones; Qwen3-MoE
+    # (no partial rotary) has neither.
+    partial_rotary_factor = float(
+        text_config.get("partial_rotary_factor")
+        or (text_config.get("rope_parameters") or {}).get("partial_rotary_factor")
+        or 1.0
+    )
     common = {
         "vocab_size": text_config["vocab_size"],
         "d_model": text_config["hidden_size"],
