@@ -122,10 +122,11 @@ def test_qwen3_5_vl_image_to_text_parity(model_id: str):
     device = torch.device("cuda")
     dtype = _pick_dtype_or_skip(model_id)
     is_fp32 = dtype == torch.float32
-    # Vision parity is checked *relatively*: the merger activations are large
-    # (O(100s)), so bf16 rounding over a deep tower yields a big absolute diff
-    # (~few units) that is still only ~1-2% relative. fp32 stays near-exact.
-    vis_rtol = 1e-3 if is_fp32 else 5e-2
+    # Vision parity runs both towers in fp32 whatever the LM dtype (the towers are small, and
+    # bf16 <-> fp32 casts of the weights are exact), so it is checked tightly. It is relative:
+    # the merger activations are O(100s). In bf16, rounding over the 27-layer tower alone
+    # reached ~5% relative (Qwen3.6-35B-A3B, transformers 5.24.1).
+    vis_rtol = 1e-3
 
     processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
     inputs = _build_inputs(processor, device)
@@ -147,7 +148,9 @@ def test_qwen3_5_vl_image_to_text_parity(model_id: str):
     hf = hf.to(device).eval()
     try:
         with torch.inference_mode():
-            ref_vis = hf.model.visual(pv, grid_thw=gthw).pooler_output.float().cpu()
+            visual = hf.model.visual.float()
+            ref_vis = visual(pv.float(), grid_thw=gthw).pooler_output.float().cpu()
+            visual.to(dtype)
             ref_logits = hf(**inputs).logits[0, -1].float().cpu()
             ref_gen = hf.generate(**inputs, max_new_tokens=40, do_sample=False)
         ref_text = tok.decode(
@@ -164,7 +167,9 @@ def test_qwen3_5_vl_image_to_text_parity(model_id: str):
     try:
         # (1) Vision tower parity (relative).
         with torch.inference_mode():
-            our_vis = model.vision(pv, gthw).float().cpu()
+            vision = model.vision.float()
+            our_vis = vision(pv.float(), gthw).float().cpu()
+            vision.to(dtype)
         vis_rel = (ref_vis - our_vis).abs().max() / ref_vis.abs().max().clamp_min(1e-6)
         assert vis_rel.item() < vis_rtol, f"{model_id}: vision mismatch (rel={vis_rel.item():.3g})"
 
