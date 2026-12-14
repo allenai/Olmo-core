@@ -35,7 +35,7 @@ Image preprocessing reuses the HF ``AutoProcessor`` (``pixel_values`` /
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn.functional as F
@@ -480,7 +480,15 @@ class Qwen3_5VL(nn.Module):
         h: torch.Tensor,
         position_ids: torch.Tensor,
         logits_to_keep: int,
+        rope_rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        """
+        Run the LM on embeddings ``h`` with M-RoPE ``position_ids`` of shape ``(3, 1, T)``.
+
+        :param rope_rows: For batched single-token decoding: ``position_ids`` then lists one
+            position per batch row (``T == B``), and ``rope_rows`` (``(B, 1)``, ``arange(B)``)
+            makes row ``b`` read row ``b`` of the resulting table.
+        """
         pos_sin, pos_cos = build_mrope_sin_cos(
             position_ids,
             head_dim=self.head_dim,
@@ -498,6 +506,8 @@ class Qwen3_5VL(nn.Module):
                 input_ids, None, logits_to_keep=logits_to_keep
             )
             block_kwargs.update(pos_sin=pos_sin, pos_cos=pos_cos)
+            if rope_rows is not None:
+                block_kwargs["position_ids"] = rope_rows
             h = self.lm._forward_blocks(h, block_kwargs, per_block_kwargs)
             return self.lm.lm_head(h, **lm_head_kwargs)
         return self.lm(
@@ -505,6 +515,7 @@ class Qwen3_5VL(nn.Module):
             input_embeddings=h,
             pos_sin=pos_sin,
             pos_cos=pos_cos,
+            position_ids=rope_rows,
             logits_to_keep=logits_to_keep,
         )
 
@@ -553,36 +564,129 @@ class Qwen3_5VL(nn.Module):
 
         :returns: The generated token ids, without the prompt and without the EOS token.
         """
-        input_ids = input_ids.to(self.device)
-        if not use_cache:
-            gen = input_ids
-            start = gen.shape[1]
-            for _ in range(max_new_tokens):
-                logits = self.forward(gen, pixel_values, image_grid_thw, logits_to_keep=1)
-                nxt = int(logits[0, -1].argmax().item())
-                if nxt in eos_token_ids:
-                    break
-                gen = torch.cat([gen, torch.tensor([[nxt]], device=gen.device)], dim=1)
-            return gen[0, start:].tolist()
+        if use_cache:
+            return self.generate_batch(
+                [(input_ids, pixel_values, image_grid_thw)],
+                max_new_tokens=max_new_tokens,
+                eos_token_ids=eos_token_ids,
+            )[0]
+        gen = input_ids.to(self.device)
+        start = gen.shape[1]
+        for _ in range(max_new_tokens):
+            logits = self.forward(gen, pixel_values, image_grid_thw, logits_to_keep=1)
+            nxt = int(logits[0, -1].argmax().item())
+            if nxt in eos_token_ids:
+                break
+            gen = torch.cat([gen, torch.tensor([[nxt]], device=gen.device)], dim=1)
+        return gen[0, start:].tolist()
 
-        out: List[int] = []
-        with _decode_cache(self.lm):
-            position_ids = self._position_ids(input_ids, image_grid_thw)
-            h = self._embed(input_ids, pixel_values, image_grid_thw)
-            logits = self._run_lm(input_ids, h, position_ids, logits_to_keep=1)
-            # After the prompt every M-RoPE axis advances together, one position per token.
-            next_pos = int(position_ids.max().item()) + 1
-            for step in range(max_new_tokens):
-                nxt = int(logits[0, -1].argmax().item())
-                if nxt in eos_token_ids:
-                    break
-                out.append(nxt)
-                if step == max_new_tokens - 1:
-                    break
-                ids = torch.tensor([[nxt]], device=self.device)
-                pos = torch.full((3, 1, 1), next_pos + step, device=self.device, dtype=torch.long)
-                logits = self._run_lm(ids, self.lm.embeddings(ids), pos, logits_to_keep=1)
-        return out
+    @torch.inference_mode()
+    def generate_batch(
+        self,
+        prompts: Sequence[Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]],
+        *,
+        max_new_tokens: Union[int, Sequence[int]] = 40,
+        eos_token_ids: Tuple[int, ...] = (),
+    ) -> List[List[int]]:
+        """
+        Greedy cached decoding for several prompts at once.
+
+        Each prompt (``input_ids`` of shape ``(1, T_i)``, its ``pixel_values`` and
+        ``image_grid_thw``) is prefilled on its own, so prompts of different lengths and image
+        sizes never share padding inside a forward pass. Their caches are then stacked and every
+        decode step runs one token for all unfinished prompts together: the Gated DeltaNet
+        states and short-convolution tails stack along the batch, and the softmax-attention
+        keys/values are left-padded to a common length with a key mask. A prompt drops out of
+        the batch when it emits an EOS token or reaches its budget.
+
+        Each prompt's tokens are the same as :meth:`generate` would produce for it alone, up to
+        floating-point differences between batched and unbatched kernels.
+
+        :param max_new_tokens: Generation budget, one for all prompts or one per prompt.
+        :param eos_token_ids: Tokens that end a prompt's generation (not included in the output).
+
+        :returns: The generated token ids for each prompt, in order.
+        """
+        n = len(prompts)
+        if n == 0:
+            return []
+        budgets = (
+            [int(max_new_tokens)] * n
+            if isinstance(max_new_tokens, int)
+            else [int(b) for b in max_new_tokens]
+        )
+        if len(budgets) != n:
+            raise ValueError(f"got {len(budgets)} budgets for {n} prompts")
+        outs: List[List[int]] = [[] for _ in range(n)]
+
+        with _decode_cache(self.lm) as slots:
+            per_prompt: List[List[_MixerCache]] = []
+            first: List[int] = []
+            next_pos: List[int] = []
+            for input_ids, pixel_values, image_grid_thw in prompts:
+                input_ids = input_ids.to(self.device)
+                if input_ids.shape[0] != 1:
+                    raise ValueError("each prompt must have batch size 1")
+                for slot in slots:
+                    slot.cache = _MixerCache()
+                position_ids = self._position_ids(input_ids, image_grid_thw)
+                h = self._embed(input_ids, pixel_values, image_grid_thw)
+                logits = self._run_lm(input_ids, h, position_ids, logits_to_keep=1)
+                first.append(int(logits[0, -1].argmax().item()))
+                # After the prompt every M-RoPE axis advances together, one position per token.
+                next_pos.append(int(position_ids.max().item()) + 1)
+                per_prompt.append([slot.cache for slot in slots])
+
+            active: List[int] = []
+            tokens: List[int] = []
+            for i, tok in enumerate(first):
+                if tok in eos_token_ids or budgets[i] <= 0:
+                    continue
+                outs[i].append(tok)
+                if len(outs[i]) < budgets[i]:
+                    active.append(i)
+                    tokens.append(tok)
+            if not active:
+                return outs
+
+            capacity = max(budgets[i] for i in active)
+            for j, slot in enumerate(slots):
+                slot.cache = _MixerCache.stack([per_prompt[i][j] for i in active], capacity)
+            del per_prompt
+
+            pos = torch.tensor([next_pos[i] for i in active], device=self.device)
+            while active:
+                ids = torch.tensor(tokens, device=self.device).view(-1, 1)
+                b = ids.shape[0]
+                # One position per row: the rows of the M-RoPE table are the rows of the batch.
+                rows = torch.arange(b, device=self.device).view(b, 1)
+                logits = self._run_lm(
+                    ids,
+                    self.lm.embeddings(ids),
+                    pos.view(1, 1, b).expand(3, 1, b),
+                    logits_to_keep=1,
+                    rope_rows=rows,
+                )
+                nxt = logits[:, -1].argmax(dim=-1).tolist()
+                pos = pos + 1
+                keep: List[int] = []
+                tokens = []
+                for row, (i, tok) in enumerate(zip(active, nxt)):
+                    if tok in eos_token_ids:
+                        continue
+                    outs[i].append(tok)
+                    if len(outs[i]) < budgets[i]:
+                        keep.append(row)
+                        tokens.append(tok)
+                if len(keep) < len(active):
+                    if not keep:
+                        break
+                    idx = torch.tensor(keep, device=self.device)
+                    for slot in slots:
+                        slot.cache.select(idx)
+                    pos = pos.index_select(0, idx)
+                    active = [active[r] for r in keep]
+        return outs
 
 
 # ---------------------------------------------------------------------------
@@ -591,38 +695,106 @@ class Qwen3_5VL(nn.Module):
 
 
 class _MixerCache:
-    """Per-block decode state kept by :func:`_decode_cache`."""
+    """Decode state for one sequence mixer.
+
+    During a prompt's prefill (batch size 1) the attention fields ``k``/``v`` hold that
+    prompt's keys/values. :meth:`stack` turns several prefilled caches into one batched
+    decode cache: preallocated ``k``/``v`` buffers with room for ``capacity`` more tokens,
+    a key ``mask``, and the filled ``length``.
+    """
 
     def __init__(self) -> None:
         self.k: Optional[torch.Tensor] = None
         self.v: Optional[torch.Tensor] = None
+        self.mask: Optional[torch.Tensor] = None
+        self.length = 0
         self.state: Optional[torch.Tensor] = None
         self.conv: Optional[List[torch.Tensor]] = None
+        self.decoding = False
+
+    @classmethod
+    def stack(cls, caches: List["_MixerCache"], capacity: int) -> "_MixerCache":
+        out = cls()
+        out.decoding = True
+        if caches[0].k is not None:
+            k0 = caches[0].k
+            lens = [c.k.shape[1] for c in caches]  # type: ignore[union-attr]
+            longest = max(lens)
+            b, size = len(caches), longest + capacity
+            out.k = k0.new_zeros((b, size) + tuple(k0.shape[2:]))
+            out.v = caches[0].v.new_zeros((b, size) + tuple(caches[0].v.shape[2:]))  # type: ignore[union-attr]
+            out.mask = torch.zeros((b, size), dtype=torch.bool, device=k0.device)
+            for row, (c, n) in enumerate(zip(caches, lens)):
+                # Left-pad so every row's next token lands in the same column.
+                out.k[row, longest - n : longest] = c.k[0]  # type: ignore[index]
+                out.v[row, longest - n : longest] = c.v[0]  # type: ignore[index]
+                out.mask[row, longest - n : longest] = True
+            out.length = longest
+        if caches[0].state is not None:
+            out.state = torch.cat([c.state for c in caches], dim=0)  # type: ignore[misc]
+            out.conv = [
+                torch.cat([c.conv[j] for c in caches], dim=0)  # type: ignore[index]
+                for j in range(len(caches[0].conv))  # type: ignore[arg-type]
+            ]
+        return out
+
+    def select(self, rows: torch.Tensor) -> None:
+        """Keep only the given batch rows."""
+        if self.k is not None:
+            self.k = self.k.index_select(0, rows)
+            self.v = self.v.index_select(0, rows)  # type: ignore[union-attr]
+            self.mask = self.mask.index_select(0, rows)  # type: ignore[union-attr]
+        if self.state is not None:
+            self.state = self.state.index_select(0, rows)
+            self.conv = [t.index_select(0, rows) for t in self.conv]  # type: ignore[union-attr]
 
 
-def _cached_sdpa(attn: nn.Module, cache: _MixerCache):
-    """An ``Attention.sdpa`` replacement that appends each call's keys/values to ``cache``.
+class _Slot:
+    """The cache a patched mixer currently reads and writes; swapped between prompts."""
 
-    ``q``/``k``/``v`` arrive with RoPE applied. The first call (the prompt) is causal over itself;
-    later calls are single tokens that attend to everything cached.
+    def __init__(self) -> None:
+        self.cache = _MixerCache()
+
+
+def _cached_sdpa(attn: nn.Module, slot: _Slot):
+    """An ``Attention.sdpa`` replacement that keeps keys/values in ``slot.cache``.
+
+    ``q``/``k``/``v`` arrive with RoPE applied. In prefill (one prompt) attention is causal over
+    the prompt; while decoding each call is one token per row that attends to that row's
+    unmasked cached keys.
     """
 
     def sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         del kwargs
-        if cache.k is not None:
+        cache = slot.cache
+        if not cache.decoding:
+            if cache.k is not None:
+                raise RuntimeError("a prompt is prefilled in one call")
+            cache.k, cache.v = k, v
+            out = F.scaled_dot_product_attention(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                is_causal=q.shape[1] > 1,
+                scale=attn.backend.scale,
+                enable_gqa=True,
+            )
+        else:
             if q.shape[1] != 1:
                 raise RuntimeError("cached decoding feeds one token per step after the prompt")
-            k = torch.cat([cache.k, k], dim=1)
-            v = torch.cat([cache.v, v], dim=1)  # type: ignore[list-item]
-        cache.k, cache.v = k, v
-        out = F.scaled_dot_product_attention(
-            q.transpose(1, 2),
-            k.transpose(1, 2),
-            v.transpose(1, 2),
-            is_causal=q.shape[1] > 1,
-            scale=attn.backend.scale,
-            enable_gqa=True,
-        )
+            t = cache.length
+            cache.k[:, t] = k[:, 0]  # type: ignore[index]
+            cache.v[:, t] = v[:, 0]  # type: ignore[index]
+            cache.mask[:, t] = True  # type: ignore[index]
+            cache.length = t + 1
+            out = F.scaled_dot_product_attention(
+                q.transpose(1, 2),
+                cache.k[:, : t + 1].transpose(1, 2),  # type: ignore[index]
+                cache.v[:, : t + 1].transpose(1, 2),  # type: ignore[index]
+                attn_mask=cache.mask[:, None, None, : t + 1],  # type: ignore[index]
+                scale=attn.backend.scale,
+                enable_gqa=True,
+            )
         # The caller views the result as (B, T, -1).
         return out.transpose(1, 2).contiguous()
 
@@ -638,19 +810,34 @@ def _causal_conv_tail(conv: nn.Module, window: torch.Tensor, steps: int) -> torc
     return F.silu(out) if conv.activation is not None else out
 
 
-def _cached_gdn_forward(gdn: nn.Module, cache: _MixerCache):
-    """A ``GatedDeltaNet.forward`` that continues from (and updates) the state in ``cache``.
+def _recurrent_step_kernel() -> Optional[Callable[..., Any]]:
+    """fla's single-token gated delta rule kernel, if fla is installed."""
+    try:
+        from fla.ops.gated_delta_rule import fused_recurrent_gated_delta_rule
+    except ImportError:
+        return None
+    return fused_recurrent_gated_delta_rule
 
-    Restates :meth:`~olmo_core.nn.attention.recurrent.GatedDeltaNet.forward` for an unpadded
-    single sequence, keeping the recurrent state and each short convolution's last
-    ``kernel_size - 1`` inputs.
+
+def _cached_gdn_forward(gdn: nn.Module, slot: _Slot):
+    """A ``GatedDeltaNet.forward`` that continues from (and updates) the state in ``slot.cache``.
+
+    Restates :meth:`~olmo_core.nn.attention.recurrent.GatedDeltaNet.forward` for unpadded
+    sequences, keeping the recurrent state and each short convolution's last
+    ``kernel_size - 1`` inputs. Prefill runs the chunked kernel; single-token decode steps run
+    fla's fused recurrent kernel when available.
     """
-    from olmo_core.nn.attention.flash_linear_attn_api import dispatch_chunk_gated_delta_rule
+    from olmo_core.nn.attention.flash_linear_attn_api import (
+        dispatch_chunk_gated_delta_rule,
+    )
+
+    step_kernel = _recurrent_step_kernel()
 
     def forward(x: torch.Tensor, cu_doc_lens: Optional[torch.Tensor] = None, **kwargs: Any):
         del kwargs
         if cu_doc_lens is not None:
             raise RuntimeError("cached decoding does not support intra-document masking")
+        cache = slot.cache
         B, T, _ = x.shape
         q, k, v = gdn.w_q(x), gdn.w_k(x), gdn.w_v(x)
         beta = gdn.w_b(x).sigmoid()
@@ -675,7 +862,12 @@ def _cached_gdn_forward(gdn: nn.Module, cache: _MixerCache):
             repeat_factor = gdn.n_v_heads // gdn.n_heads
             q = q.repeat_interleave(repeat_factor, dim=-2)
             k = k.repeat_interleave(repeat_factor, dim=-2)
-        o, cache.state = dispatch_chunk_gated_delta_rule(  # type: ignore[misc]
+        kernel: Any = (
+            step_kernel
+            if (T == 1 and cache.state is not None and step_kernel is not None)
+            else dispatch_chunk_gated_delta_rule
+        )
+        o, cache.state = kernel(  # type: ignore[misc]
             q=q,
             k=k,
             v=v,
@@ -692,31 +884,35 @@ def _cached_gdn_forward(gdn: nn.Module, cache: _MixerCache):
 
 
 @contextmanager
-def _decode_cache(lm: nn.Module) -> Iterator[None]:
+def _decode_cache(lm: nn.Module) -> Iterator[List[_Slot]]:
     """Give every block's sequence mixer decode state for the duration of the context.
 
     Softmax-attention mixers get a caching ``sdpa``; Gated DeltaNet mixers a state-keeping
     ``forward``. Both are instance attributes, removed on exit, so the module is unchanged
-    afterwards.
+    afterwards. Yields one :class:`_Slot` per block, in block order; assigning a slot's
+    ``cache`` switches which state that block uses.
     """
     from olmo_core.nn.attention import Attention
     from olmo_core.nn.attention.recurrent import GatedDeltaNet
 
     patched: List[Tuple[nn.Module, str]] = []
+    slots: List[_Slot] = []
     try:
         for block in lm.blocks.values():  # type: ignore[union-attr, operator]
             mixer = block.attention
+            slot = _Slot()
             if isinstance(mixer, GatedDeltaNet):
-                mixer.forward = _cached_gdn_forward(mixer, _MixerCache())  # type: ignore[method-assign]
+                mixer.forward = _cached_gdn_forward(mixer, slot)  # type: ignore[method-assign]
                 patched.append((mixer, "forward"))
             elif isinstance(mixer, Attention):
-                mixer.sdpa = _cached_sdpa(mixer, _MixerCache())  # type: ignore[method-assign]
+                mixer.sdpa = _cached_sdpa(mixer, slot)  # type: ignore[method-assign]
                 patched.append((mixer, "sdpa"))
             else:
                 raise NotImplementedError(
                     f"cached decoding does not support {type(mixer).__name__} blocks"
                 )
-        yield
+            slots.append(slot)
+        yield slots
     finally:
         for mixer, name in patched:
             del mixer.__dict__[name]

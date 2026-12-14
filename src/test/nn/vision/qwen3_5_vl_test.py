@@ -308,3 +308,37 @@ def test_qwen3_5_vl_cached_generation_matches_uncached(moe: bool):
     assert cached == uncached
     # The module is unpatched afterwards and a second cached run starts from fresh state.
     assert model.generate(input_ids, pixel_values, grid, **kw) == cached
+
+
+@requires_gpu
+@requires_fla
+@pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
+def test_qwen3_5_vl_batched_generation_matches_single(moe: bool):
+    device = torch.device("cuda")
+    model, vis_cfg = _tiny_vl(moe, device)
+    patch_dim = vis_cfg.in_channels * vis_cfg.temporal_patch_size * vis_cfg.patch_size**2
+    torch.manual_seed(1)
+    # Different prompt lengths, image sizes (4 and 8 merged tokens) and a text-only prompt, so
+    # rows are left-padded by different amounts and continue from different M-RoPE positions.
+    prompts = [
+        (
+            torch.tensor([[5, 6, 7, 101, 100, 100, 100, 100, 102, 8, 9, 10, 11]], device=device),
+            torch.randn(16, patch_dim, device=device),
+            torch.tensor([[1, 4, 4]], device=device),
+        ),
+        (torch.tensor([[12, 13, 14, 15, 16]], device=device), None, None),
+        (
+            torch.tensor([[17, 101] + [100] * 8 + [102, 18, 19]], device=device),
+            torch.randn(32, patch_dim, device=device),
+            torch.tensor([[1, 8, 4]], device=device),
+        ),
+    ]
+    eos = (100, 101, 102)
+    budgets = [32, 20, 28]
+    batched = model.generate_batch(prompts, max_new_tokens=budgets, eos_token_ids=eos)
+    for (ids, px, grid), budget, got in zip(prompts, budgets, batched):
+        want = model.generate(
+            ids, px, grid, max_new_tokens=budget, eos_token_ids=eos, use_cache=False
+        )
+        print(f"batched decoding generated {len(got)} tokens (budget {budget})")
+        assert got == want
