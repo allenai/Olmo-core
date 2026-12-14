@@ -45,6 +45,7 @@ from olmo_core.config import DType
 from olmo_core.nn.attention import AttentionBackendName
 from olmo_core.nn.rope import build_mrope_sin_cos, compute_inv_freqs
 from olmo_core.nn.transformer import Transformer, TransformerConfig
+from olmo_core.nn.transformer.config import _qwen3_5_partial_rotary_factor
 
 __all__ = [
     "Qwen3_5VisionConfig",
@@ -594,11 +595,7 @@ def load_qwen3_5_vl_from_hf(
         vision_start_token_id=hf_config.vision_start_token_id,
         spatial_merge_size=vis_cfg.spatial_merge_size,
         head_dim=text_cfg.head_dim,
-        # Top-level in transformers <5.24, only in rope_parameters in later releases.
-        partial_rotary_factor=float(
-            getattr(text_cfg, "partial_rotary_factor", None)
-            or rp.get("partial_rotary_factor", 0.25)
-        ),
+        partial_rotary_factor=_qwen3_5_partial_rotary_factor(text_cfg),
         rope_theta=rp.get("rope_theta", getattr(text_cfg, "rope_theta", 10_000_000)),
         mrope_section=rp.get("mrope_section", [11, 11, 10]),
     )
