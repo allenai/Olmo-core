@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed `SplitInstanceSourceConfig` splitting composable instance sources off a `max_sequence_length` chunk boundary when `sequence_length < max_sequence_length`, which dropped instances from the second split and changed its data when the sequence length changed.
 - Let OLMoDDP release its process groups when its wrapper goes out of scope, preventing CPU Gloo shutdown aborts caused by retained gradient hooks (https://github.com/allenai/Olmo-core/pull/973).
 - Keep Kimi Delta Attention decay parameters in FP32 through OLMoDDP initialization, training, and eval-only scoring, and synchronize mixed-dtype model weights without rounding FP32 parameters to BF16.
 - Preserve FP32 Kimi Delta Attention decay parameters when exporting Olmo 3.5 checkpoints to Hugging Face with a requested dtype such as BF16.
