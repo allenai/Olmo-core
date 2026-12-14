@@ -337,7 +337,11 @@ class SplitInstanceSourceConfig(InstanceSourceConfig):
         from .sliced_instance_source import SlicedInstanceSource
 
         source = self.source.build(work_dir)
-        split_idx = int(self.ratio * len(source))
+        # Split on a multiple of the chunk size (``max_sequence_length // sequence_length``), like
+        # :meth:`InstanceSource.split()`, so that both splits contain whole chunks and select the
+        # same tokens regardless of ``sequence_length`` when ``max_sequence_length`` is fixed.
+        chunk_size = source.max_sequence_length // source.sequence_length
+        split_idx = int(self.ratio * (len(source) // chunk_size)) * chunk_size
         seed = resolve_seed(self.seed)
         if self.idx == 0:
             return SlicedInstanceSource(source, slice(0, split_idx), seed=seed, work_dir=work_dir)
