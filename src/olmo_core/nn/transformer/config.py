@@ -1726,8 +1726,10 @@ class TransformerConfig(ModelConfig):
             rope_theta=rope_params.get("rope_theta", getattr(text_cfg, "rope_theta", 10_000_000)),
             # transformers <5.24 has a top-level attribute; later releases keep it only in
             # rope_parameters.
-            partial_rotary_factor=getattr(text_cfg, "partial_rotary_factor", None)
-            or rope_params.get("partial_rotary_factor", 0.25),
+            partial_rotary_factor=float(
+                getattr(text_cfg, "partial_rotary_factor", None)
+                or rope_params.get("partial_rotary_factor", 0.25)
+            ),
             attn_backend=attn_backend,
             dtype=dtype,
             tie_word_embeddings=getattr(text_cfg, "tie_word_embeddings", True),
