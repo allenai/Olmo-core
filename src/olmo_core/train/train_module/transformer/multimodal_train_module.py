@@ -1130,8 +1130,7 @@ class MultimodalOLMoDDPTrainModule(OLMoDDPTrainModule):
         )
         if self._diagnostics_enabled_for_step() and not collect_diagnostics:
             warn_once(
-                log,
-                "Component gradient-norm diagnostics need MultimodalOLMoDDPOptimizer; skipping",
+                "Component gradient-norm diagnostics need MultimodalOLMoDDPOptimizer; skipping"
             )
         if collect_diagnostics:
             assert isinstance(optim, MultimodalOLMoDDPOptimizer)

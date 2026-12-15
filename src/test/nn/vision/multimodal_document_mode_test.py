@@ -231,3 +231,18 @@ def test_document_mode_rejects_sibling_branch_packing():
             subsegment_ids=torch.tensor([[0, 0, 1, 1, 2, 2]]),
             position_ids=torch.tensor([[0, 1, 2, 3, 2, 3]]),
         )
+
+
+def test_eval_only_cast_keeps_the_language_models_fp32_parameters(monkeypatch):
+    model = _attention_model()
+    seen = []
+    monkeypatch.setattr(
+        model._olmo_lm,
+        "_cast_to_fwd_bwd_precision",
+        lambda root_module=None: seen.append(root_module),
+    )
+
+    model._cast_to_fwd_bwd_precision()
+
+    # The language model's rule runs over the whole multimodal model, not just the LM.
+    assert seen == [model]

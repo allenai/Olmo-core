@@ -1085,6 +1085,14 @@ class MultimodalOLMoDDPModel(MultimodalLM):
         """Compile the language-model blocks."""
         self._olmo_lm.apply_compile()
 
+    def _cast_to_fwd_bwd_precision(self, root_module: Optional[torch.nn.Module] = None) -> None:
+        """
+        Cast the whole multimodal model for training with the language model's dtype rule (which
+        keeps the KDA decay parameters in FP32). The train module calls this without arguments
+        when it skips data parallelism, as in evaluation.
+        """
+        self._olmo_lm._cast_to_fwd_bwd_precision(self if root_module is None else root_module)
+
     def apply_dp(self, *args, **kwargs):
         """Wrap the complete multimodal model (not just the LM) in data parallelism."""
         return self._olmo_lm.apply_dp(*args, root_module=self, **kwargs)

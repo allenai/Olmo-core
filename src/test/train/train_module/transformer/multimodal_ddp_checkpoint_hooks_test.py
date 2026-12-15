@@ -308,3 +308,15 @@ def test_connector_activation_checkpointing_is_rejected():
         MultimodalOLMoDDPTrainModule(
             SimpleNamespace(), connector_activation_checkpointing=True  # type: ignore[arg-type]
         )
+
+
+def test_diagnostics_warning_for_another_optimizer_does_not_crash(monkeypatch):
+    from olmo_core.train.train_module.transformer import ddp_train_module
+
+    module, _, _, _ = _module({})
+    module.optim = object()  # type: ignore[assignment]
+    module._diagnostics_enabled_for_step = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr(ddp_train_module.OLMoDDPTrainModule, "optim_step", lambda self: None)
+
+    with pytest.warns(UserWarning, match="need MultimodalOLMoDDPOptimizer"):
+        module.optim_step()
