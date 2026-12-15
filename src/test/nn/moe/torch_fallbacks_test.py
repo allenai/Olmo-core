@@ -1,3 +1,5 @@
+"""CPU fallbacks of the MoE-v2 kernels for environments without TransformerEngine or grouped_gemm."""
+
 import pytest
 import torch
 
@@ -29,3 +31,21 @@ def test_torch_moe_permute_fallback_round_trip(top_k: int):
         for j in range(top_k):
             want[t] += probs[t, j] * (x[t] @ w[routing[t, j]])
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("trans_b", [False, True])
+def test_gmm_loop_fallback(trans_b: bool):
+    from olmo_core.nn.moe.v2.routed_experts import _gmm_loop
+
+    torch.manual_seed(0)
+    sizes = torch.tensor([3, 0, 5, 1])
+    k, n = 6, 4
+    a = torch.randn(int(sizes.sum()) + 2, k)  # two padded rows past the groups
+    b = torch.randn(len(sizes), n, k) if trans_b else torch.randn(len(sizes), k, n)
+    got = _gmm_loop(a, b, sizes, trans_b=trans_b)
+    start = 0
+    for e, size in enumerate(sizes.tolist()):
+        w = b[e].t() if trans_b else b[e]
+        torch.testing.assert_close(got[start : start + size], a[start : start + size] @ w)
+        start += size
+    assert torch.all(got[start:] == 0)
