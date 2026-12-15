@@ -294,22 +294,30 @@ class MatrixAwareOptimConfig(OptimConfig, Generic[Opt]):
     def categorize_parameters(self, model: nn.Module) -> Dict[str, List[str]]:
         assert isinstance(model, Transformer)
 
+        flatten = bool(getattr(self, "flatten", False))
+        params_3d_plus = [n for n, p in model.named_parameters() if p.requires_grad and p.ndim > 2]
+        if params_3d_plus and not flatten:
+            if hasattr(self, "flatten"):
+                raise OLMoConfigurationError(
+                    f"3D+ parameters require flatten=True for {self.__class__.__name__}: {params_3d_plus}"
+                )
+            raise OLMoConfigurationError(
+                f"3D+ parameters are not supported for {self.__class__.__name__}: {params_3d_plus}"
+            )
+
         embed_params = [
             f"embeddings.{n}" for n, p in model.embeddings.named_parameters() if p.ndim == 2
         ]
-        matrix_params = [f"blocks.{n}" for n, p in model.blocks.named_parameters() if p.ndim == 2]
+        matrix_params = [
+            f"blocks.{n}"
+            for n, p in model.blocks.named_parameters()
+            if (p.ndim >= 2 if flatten else p.ndim == 2)
+        ]
         vector_params = [f"blocks.{n}" for n, p in model.blocks.named_parameters() if p.ndim < 2]
         vector_params += [f"lm_head.{n}" for n, p in model.lm_head.named_parameters() if p.ndim < 2]
         lm_head_params = [
             f"lm_head.{n}" for n, p in model.lm_head.named_parameters() if p.ndim == 2
         ]
-
-        # Convolution layers typically use parameter tensors with 3+ dimensions. These are currently
-        # not supported. Experimental support for for 3+ dim parameters is available in the Muon
-        # optimizer. It simply flattens the parameters into a 2D tensor.
-        # Check for 3D+ parameters which are not supported
-        params_3d_plus = [n for n, p in model.named_parameters() if p.ndim > 2]
-        assert not params_3d_plus, f"3D+ parameters are not supported: {params_3d_plus}"
 
         # Assert all parameters are categorized
         all_model_params = {n for n, p in model.named_parameters() if p.requires_grad}
@@ -416,19 +424,27 @@ class MatrixAwareOptimConfig(OptimConfig, Generic[Opt]):
         # Set 'lr' and 'initial_lr' in each group if needed.
         fixed_fields_per_group: list[dict[str, Any]] = [{} for _ in optim.param_groups]
         for fixed_fields, group in zip(fixed_fields_per_group, optim.param_groups):
-            lr: float | None = None
+            lr: float | torch.Tensor | None = None
             if LR_FIELD in group:
                 lr = group[LR_FIELD]
             elif hasattr(self, LR_FIELD):
                 lr = getattr(self, LR_FIELD)
 
             if lr is not None:
+                # Extract a plain float for initial_lr so tensor-backed group['lr'] (used by
+                # DistributedOrthoBase optimizers like Muon/NorMuon/Dion3) is not aliased by
+                # initial_lr and mutated in place by Scheduler.set_lr().
+                initial_lr = float(lr.item()) if isinstance(lr, torch.Tensor) else lr
                 if self.compile:
                     # 'lr' should be a tensor.
-                    group[LR_FIELD] = move_to_device(torch.tensor(lr), self.device)
+                    group[LR_FIELD] = (
+                        lr
+                        if isinstance(lr, torch.Tensor)
+                        else move_to_device(torch.tensor(lr), self.device)
+                    )
                 else:
                     group[LR_FIELD] = lr
-                group.setdefault(INITIAL_LR_FIELD, lr)
+                group.setdefault(INITIAL_LR_FIELD, initial_lr)
 
             for k in self.fixed_fields:
                 if k in group:
