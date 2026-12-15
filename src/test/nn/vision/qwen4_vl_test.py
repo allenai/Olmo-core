@@ -7,7 +7,7 @@ Parity tests for native multimodal **Qwen4-MoE** (:class:`~olmo_core.nn.vision.q
    must match HF's.
 2. On the same tiny model, cached and batched greedy decoding must reproduce uncached decoding.
 3. ``Qwen/Qwen4-35B-A3B`` (if in the local HF cache), in fp32: logits teacher-forced over HF's greedy
-   continuation of a synthetic image prompt, and our cached greedy decode against our own argmax.
+   continuation of a synthetic image prompt, and our cached greedy decode against HF's.
 
 All need a GPU, the FLA kernels and transformers with Qwen4-MoE (5.27+).
 """
@@ -183,6 +183,16 @@ def test_qwen4_vl_batched_generation_matches_uncached():
         (torch.randint(8, 190, (1, 9), device=device), None, None),
     ]
     budgets = [24, 20, 28]
+
+    # The random tiny model can emit the image token, which uncached decoding (re-running the
+    # whole sequence) would then read as an image slot. Real checkpoints never emit it; keep the
+    # image and vision-boundary tokens out of the argmax so both paths decode plain text.
+    special = torch.tensor([IMAGE_TOKEN, VISION_START, VISION_END], device=device)
+
+    def _mask_special(module, args, out):
+        return out.index_fill(-1, special, float("-inf"))
+
+    model.lm.lm_head.register_forward_hook(_mask_special)
     with torch.no_grad():
         batched = model.generate_batch(prompts, max_new_tokens=budgets)
         for (p, pv, g), budget, got in zip(prompts, budgets, batched):
@@ -203,9 +213,8 @@ def _hf_cache_has(model_id: str) -> bool:
 @requires_qwen4
 def test_qwen4_35b_a3b_parity(monkeypatch):
     """
-    fp32, so kernel-order noise stays below the logit margins: HF's greedy continuation is
-    teacher-forced through both models (the argmax must match at every position), and our cached
-    greedy decode must follow our own teacher-forced argmax.
+    fp32: HF's greedy continuation is teacher-forced through both models (the argmax must match at
+    every position), and our cached greedy decode must equal HF's.
     """
     model_id = "Qwen/Qwen4-35B-A3B"
     if not _hf_cache_has(model_id):
@@ -270,8 +279,6 @@ def test_qwen4_35b_a3b_parity(monkeypatch):
         gen = model.generate(
             ids, pixels, inputs["image_grid_thw"], max_new_tokens=n_new, eos_token_ids=eos
         )
-        own = model(torch.cat([ids[0], torch.tensor(gen)])[None], pixels, inputs["image_grid_thw"])
-        own = own[0, n_prompt - 1 : n_prompt - 1 + len(gen)].argmax(-1).tolist()
 
     hf_gen = seq[n_prompt:].tolist()
     diff = (out - ref).abs().max().item()
@@ -286,5 +293,8 @@ def test_qwen4_35b_a3b_parity(monkeypatch):
     # No bound on the logit difference: an fp32 MoE routing near-tie (8th/9th router logits
     # 1.6e-5 apart on one image token at layer 25) moves later logits by ~2 here. Layer-local
     # checks put the layers themselves at <=1e-5 (attention ~5e-8); the tiny test pins the math.
+    # The same near-tie makes cached decoding and a full forward differ in kernel order, and so
+    # pick different tokens from position 12 on, in HF as in ours. So compare like with like:
+    # full forward against HF's full forward, cached greedy against HF's cached greedy.
     assert agree == 1.0
-    assert gen[: len(own)] == own
+    assert gen == [t for t in hf_gen if t not in eos]
