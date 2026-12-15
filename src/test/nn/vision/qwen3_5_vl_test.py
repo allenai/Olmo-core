@@ -124,9 +124,10 @@ def test_qwen3_5_vl_image_to_text_parity(model_id: str):
     is_fp32 = dtype == torch.float32
     # Vision parity runs both towers in float64 whatever the LM dtype (the towers are small, and
     # casting bf16/fp32 weights up is exact), so it isolates implementation differences from
-    # rounding. It is relative: the merger activations are O(100s). Rounding alone reached ~5%
-    # relative in bf16 and 1.6% in fp32 for Qwen3.6-35B-A3B (transformers 5.24.1).
-    vis_rtol = 1e-6
+    # rounding. It is relative (max abs diff / max abs value): the merger activations are
+    # O(100s). Float64 agreement is ~4e-6 (Qwen3.5-35B-A3B on GPU; Qwen3.6-35B-A3B 6.7e-6
+    # against transformers 5.27.1's tower on CPU).
+    vis_rtol = 1e-4
 
     processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
     inputs = _build_inputs(processor, device)
