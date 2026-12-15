@@ -442,7 +442,9 @@ def _apply_qwen3_5_norm_transform(state: Dict[str, Any]) -> Dict[str, Any]:
     Transform Qwen3.5 norm weights from HF format to OLMo format.
 
     HF Qwen3.5 uses zero-initialized RMSNorm weights with ``hidden_states * (1 + weight)``,
-    while OLMo uses ones-initialized weights with ``hidden_states * weight``.
+    while OLMo uses ones-initialized weights with ``hidden_states * weight``. The ``+ 1`` is done in
+    fp32: in a bf16 checkpoint's own dtype it would round the scales to 8 mantissa bits (HF adds the
+    1 in fp32 at run time).
     """
     norm_patterns = [
         "attention_norm.weight",
@@ -455,7 +457,7 @@ def _apply_qwen3_5_norm_transform(state: Dict[str, Any]) -> Dict[str, Any]:
     for key, value in state.items():
         if any(pattern in key for pattern in norm_patterns):
             if isinstance(value, torch.Tensor):
-                state[key] = value + 1.0
+                state[key] = value.float() + 1.0
 
     return state
 
