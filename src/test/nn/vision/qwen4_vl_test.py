@@ -37,7 +37,7 @@ def _has_qwen4() -> bool:
 requires_qwen4 = pytest.mark.skipif(not _has_qwen4(), reason="transformers without Qwen4-MoE")
 
 
-def _tiny(gate: str, device: torch.device):
+def _tiny(gate: str, device: torch.device, experts_per_tok: int = 2):
     from transformers.models.qwen4_moe import modeling_qwen4_moe as hfm
 
     from olmo_core.nn.vision.qwen4_vl import load_qwen4_vl_from_hf
@@ -56,7 +56,7 @@ def _tiny(gate: str, device: torch.device):
         linear_conv_kernel_dim=4,
         layer_types=["linear_attention"] * 3 + ["full_attention"],
         num_experts=8,
-        num_experts_per_tok=2,
+        num_experts_per_tok=experts_per_tok,
         moe_intermediate_size=32,
         shared_expert_intermediate_size=32,
         hc_count=4,
@@ -175,7 +175,11 @@ def test_qwen4_vl_tiny_logit_parity(gate: str):
 @requires_qwen4
 def test_qwen4_vl_batched_generation_matches_uncached():
     device = torch.device("cuda")
-    _, model = _tiny("sigmoid", device)
+    # Every token uses all 8 experts. With top-2 routing, a random tiny model has router near-ties
+    # (2nd/3rd logits 6e-5 apart) that the GPU linear-attention kernels' chunked-prefill vs
+    # one-step-decode noise (~1e-4) flips, after which exact token equality no longer holds.
+    # Routing doesn't touch the decode cache; the parity tests above cover top-2 routing.
+    _, model = _tiny("sigmoid", device, experts_per_tok=8)
     ids, pix, grid = _image_prompt(device)
     prompts = [
         (ids, pix, grid),
