@@ -200,8 +200,6 @@ def test_qwen4_35b_a3b_parity():
     model_id = "Qwen/Qwen4-35B-A3B"
     if not _hf_cache_has(model_id):
         pytest.skip(f"{model_id} not in the local HF cache")
-    if torch.cuda.device_count() < 2:
-        pytest.skip("needs two GPUs (HF reference on one, OLMo-core on the other)")
     from PIL import Image, ImageDraw
     from transformers import AutoProcessor
     from transformers.models.qwen4_moe import modeling_qwen4_moe as hfm
@@ -228,9 +226,10 @@ def test_qwen4_35b_a3b_parity():
     n_new = 32
 
     hf = hfm.Qwen4MoeForConditionalGeneration.from_pretrained(model_id, dtype=torch.bfloat16)
-    hf = hf.to("cuda:0").eval()
+    # One model on the GPU at a time (each is ~112 GB in bf16): HF references first.
+    hf = hf.to("cuda").eval()
     with torch.no_grad():
-        hf_in = {k: v.to("cuda:0") for k, v in inputs.items() if torch.is_tensor(v)}
+        hf_in = {k: v.to("cuda") for k, v in inputs.items() if torch.is_tensor(v)}
         ref = hf(**hf_in).logits[0, -1].float().cpu()
         hf_gen = hf.generate(**hf_in, max_new_tokens=n_new, do_sample=False)[
             0, hf_in["input_ids"].shape[1] :
@@ -239,15 +238,16 @@ def test_qwen4_35b_a3b_parity():
     torch.cuda.empty_cache()
 
     model, _ = load_qwen4_vl_from_hf(
-        model_id, device="cuda:1", dtype=torch.bfloat16, load_processor=False
+        model_id, device="cuda", dtype=torch.bfloat16, load_processor=False
     )
     ids = inputs["input_ids"]
+    pixels = inputs["pixel_values"].to(torch.bfloat16)
     with torch.no_grad():
-        out = model(ids, inputs["pixel_values"], inputs["image_grid_thw"], logits_to_keep=1)
+        out = model(ids, pixels, inputs["image_grid_thw"], logits_to_keep=1)
         out = out[0, -1].float().cpu()
         gen = model.generate(
             ids,
-            inputs["pixel_values"],
+            pixels,
             inputs["image_grid_thw"],
             max_new_tokens=n_new,
             eos_token_ids=(248044, 248046),
