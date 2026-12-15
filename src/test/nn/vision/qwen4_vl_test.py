@@ -6,8 +6,8 @@ Parity tests for native multimodal **Qwen4-MoE** (:class:`~olmo_core.nn.vision.q
    image) converted through :func:`~olmo_core.nn.vision.qwen4_vl.load_qwen4_vl_from_hf`: logits
    must match HF's.
 2. On the same tiny model, cached and batched greedy decoding must reproduce uncached decoding.
-3. ``Qwen/Qwen4-35B-A3B`` (if in the local HF cache): prefill logits and greedy generation on a
-   synthetic image prompt against HF.
+3. ``Qwen/Qwen4-35B-A3B`` (if in the local HF cache), in fp32: logits teacher-forced over HF's greedy
+   continuation of a synthetic image prompt, and our cached greedy decode against our own argmax.
 
 All need a GPU, the FLA kernels and transformers with Qwen4-MoE (5.27+).
 """
@@ -196,7 +196,12 @@ def _hf_cache_has(model_id: str) -> bool:
 @requires_gpu
 @requires_fla
 @requires_qwen4
-def test_qwen4_35b_a3b_parity():
+def test_qwen4_35b_a3b_parity(monkeypatch):
+    """
+    fp32, so kernel-order noise stays far below the logit margins: HF's greedy continuation is
+    teacher-forced through both models (logits and argmax must match), and our cached greedy
+    decode must follow our own teacher-forced argmax.
+    """
     model_id = "Qwen/Qwen4-35B-A3B"
     if not _hf_cache_has(model_id):
         pytest.skip(f"{model_id} not in the local HF cache")
@@ -204,7 +209,12 @@ def test_qwen4_35b_a3b_parity():
     from transformers import AutoProcessor
     from transformers.models.qwen4_moe import modeling_qwen4_moe as hfm
 
+    import olmo_core.nn.moe.v2.routed_experts as routed
     from olmo_core.nn.vision.qwen4_vl import load_qwen4_vl_from_hf
+
+    # torch grouped_mm and grouped_gemm are bf16-only: use the per-expert matmul loop.
+    monkeypatch.setattr(routed, "USE_TORCH_GROUPED_MM", False)
+    monkeypatch.setattr(routed, "grouped_gemm", None)
 
     img = Image.new("RGB", (448, 448), "white")
     draw = ImageDraw.Draw(img)
@@ -223,39 +233,51 @@ def test_qwen4_35b_a3b_parity():
     inputs = processor.apply_chat_template(
         messages, tokenize=True, return_dict=True, add_generation_prompt=True, return_tensors="pt"
     )
-    n_new = 32
+    ids = inputs["input_ids"]
+    n_prompt, n_new = ids.shape[1], 32
+    eos = (248044, 248046)
 
-    hf = hfm.Qwen4MoeForConditionalGeneration.from_pretrained(model_id, dtype=torch.bfloat16)
-    # One model on the GPU at a time (each is ~112 GB in bf16): HF references first.
+    # One model on the GPU at a time (each is ~140 GB in fp32): HF references first.
+    hf = hfm.Qwen4MoeForConditionalGeneration.from_pretrained(model_id, dtype=torch.float32)
     hf = hf.to("cuda").eval()
     with torch.no_grad():
         hf_in = {k: v.to("cuda") for k, v in inputs.items() if torch.is_tensor(v)}
-        ref = hf(**hf_in).logits[0, -1].float().cpu()
-        hf_gen = hf.generate(**hf_in, max_new_tokens=n_new, do_sample=False)[
-            0, hf_in["input_ids"].shape[1] :
-        ].tolist()
-    del hf
+        seq = hf.generate(**hf_in, max_new_tokens=n_new, do_sample=False)[0].cpu()
+        seq = seq[
+            : n_prompt
+            + next((i + 1 for i, t in enumerate(seq[n_prompt:].tolist()) if t in eos), n_new)
+        ]
+        hf_in["input_ids"] = seq[None].cuda()
+        for k in ("attention_mask", "mm_token_type_ids"):
+            if k in hf_in:
+                pad = torch.zeros(1, len(seq) - n_prompt, dtype=hf_in[k].dtype, device="cuda")
+                hf_in[k] = torch.cat([hf_in[k], pad + (1 if k == "attention_mask" else 0)], dim=1)
+        ref = hf(**hf_in).logits[0, n_prompt - 1 : -1].float().cpu()
+    del hf, hf_in
     torch.cuda.empty_cache()
 
     model, _ = load_qwen4_vl_from_hf(
-        model_id, device="cuda", dtype=torch.bfloat16, load_processor=False
+        model_id, device="cuda", dtype=torch.float32, load_processor=False
     )
-    ids = inputs["input_ids"]
-    pixels = inputs["pixel_values"].to(torch.bfloat16)
+    pixels = inputs["pixel_values"].float()
     with torch.no_grad():
-        out = model(ids, pixels, inputs["image_grid_thw"], logits_to_keep=1)
-        out = out[0, -1].float().cpu()
+        out = model(seq[None], pixels, inputs["image_grid_thw"])[0, n_prompt - 1 : -1].float().cpu()
         gen = model.generate(
-            ids,
-            pixels,
-            inputs["image_grid_thw"],
-            max_new_tokens=n_new,
-            eos_token_ids=(248044, 248046),
+            ids, pixels, inputs["image_grid_thw"], max_new_tokens=n_new, eos_token_ids=eos
         )
-    print(f"{model_id}: last-token max|diff| {(out - ref).abs().max().item():.3f}")
-    assert out.argmax() == ref.argmax()
-    hf_gen = [t for t in hf_gen if t not in (248044, 248046)]
-    n = min(len(gen), len(hf_gen))
-    first = next((i for i in range(n) if gen[i] != hf_gen[i]), n)
-    print(f"{model_id}: generation agrees on {first}/{max(len(gen), len(hf_gen))} tokens")
-    assert first >= min(16, n), (gen, hf_gen)
+        own = model(torch.cat([ids[0], torch.tensor(gen)])[None], pixels, inputs["image_grid_thw"])
+        own = own[0, n_prompt - 1 : n_prompt - 1 + len(gen)].argmax(-1).tolist()
+
+    hf_gen = seq[n_prompt:].tolist()
+    diff = (out - ref).abs().max().item()
+    agree = (out.argmax(-1) == ref.argmax(-1)).float().mean().item()
+    top2 = ref.topk(2, dim=-1).values
+    print(
+        f"{model_id} fp32 teacher-forced over {len(hf_gen)} tokens: max|diff| {diff:.2e} "
+        f"(ref scale {ref.abs().max().item():.1f}), argmax agree {agree:.3f}, "
+        f"min top1-top2 margin {(top2[:, 0] - top2[:, 1]).min().item():.3f}"
+    )
+    print(f"cached greedy == HF greedy: {gen == [t for t in hf_gen if t not in eos]}")
+    assert agree == 1.0
+    assert diff < 0.05
+    assert gen[: len(own)] == own
