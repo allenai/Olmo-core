@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added `Dion3Config` (registered as `dion3` and `nordion2`) for configuring the Dion3 (`NorDion2`) optimizer, including support for `fraction`, `muon_beta2`, `selection_scope`, `adjust_lr`, `flatten`, and orthogonalization kernel options.
+- Added support in `MatrixAwareOptimConfig.categorize_parameters()` for categorizing 3D+ block parameters (such as 1D causal convolutions in hybrid attention blocks) into the matrix parameter group when `flatten=True`, and raising `OLMoConfigurationError` otherwise.
 - Added Qwen3-0.6B and Qwen3-1.7B variants of the Molmo2 stage-1 recipe (`MultimodalLMConfig.molmo2_0_6B()` / `molmo2_1_7B()`, `--model_size=0.6b|1.7b`).
 - Added the Molmo2 stage-2 (SFT) recipe: `src/scripts/train/Molmo2-Stage2.py`, the `image_only_v9` dataset mixture, multi-image datasets, and the `sft_demo` mode of `PixMoCapDataset`.
 - Reworked the multimodal data pipeline for epoch-aware, resumable mixture loading: per-source epochs (`get(index, epoch)`), a `qwen3` or `document` message layout (`document_layout`, `Molmo2TokenIds`, `prepare_molmo2_tokenizer`), a filesystem cache for decoded documents (`fs_cache`), configurable `MultimodalMixtureConfig` / `MultimodalSourceConfig` mixtures, and weighted truncation that only rescales branches when asked (`truncate_example(..., recompute_root_subsegments=...)`).
@@ -37,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed `DionConfig.default_group_overrides()` incorrectly dividing the `lm_head` learning rate by `sqrt(model_dim)` when optimizing `lm_head` with AdamW (`1 / sqrt(model_dim)` scaling is Lion-specific).
+- Fixed `NorMuonConfig` missing the `@dataclass` decorator, which caused `muon_beta2` to be ignored by `as_dict()`, config overrides, and optimizer construction.
+- Fixed `MatrixAwareOptimConfig.build()` aliasing `group["initial_lr"]` to tensor-valued `group["lr"]` for `DistributedOrthoBase` optimizers (`Muon`, `NorMuon`, `Dion3`), preventing `Scheduler.set_lr()` from mutating `initial_lr` in place and breaking checkpoint recovery.
 - Let OLMoDDP release its process groups when its wrapper goes out of scope, preventing CPU Gloo shutdown aborts caused by retained gradient hooks (https://github.com/allenai/Olmo-core/pull/973).
 - Keep Kimi Delta Attention decay parameters in FP32 through OLMoDDP initialization, training, and eval-only scoring, and synchronize mixed-dtype model weights without rounding FP32 parameters to BF16.
 - Preserve FP32 Kimi Delta Attention decay parameters when exporting Olmo 3.5 checkpoints to Hugging Face with a requested dtype such as BF16.
