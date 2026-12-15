@@ -10,7 +10,7 @@ embeddings into that stream, runs the blocks, mixes the copies back with the fin
 
 import json
 import os
-from typing import Any, Dict, Iterator, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Tuple, TypeVar
 
 import torch
 
@@ -27,6 +27,8 @@ from olmo_core.nn.vision.qwen3_5_vl import (
 )
 
 __all__ = ["Qwen4VL", "load_qwen4_vl_from_hf"]
+
+M = TypeVar("M", bound=torch.nn.Module)
 
 
 class Qwen4VL(Qwen3_5VL):
@@ -103,6 +105,19 @@ def _iter_hf_safetensors(model_id: str) -> Iterator[Tuple[str, torch.Tensor]]:
                 yield key, f.get_tensor(key)
 
 
+def _materialize(module: M, device: str) -> M:
+    """
+    Allocate a ``meta``-built module's parameters on ``device`` (uninitialized), keeping the
+    buffers that were computed at construction time (e.g. the n-gram hash tables' multipliers).
+    """
+    kept = {name: buf for name, buf in module.named_buffers() if not buf.is_meta}
+    module.to_empty(device=device)
+    for name, buf in kept.items():
+        owner, _, attr = name.rpartition(".")
+        module.get_submodule(owner)._buffers[attr] = buf.to(device)
+    return module
+
+
 def load_qwen4_vl_from_hf(
     model_id: str = "Qwen/Qwen4-35B-A3B",
     *,
@@ -144,7 +159,9 @@ def load_qwen4_vl_from_hf(
         router_aux_loss_weight=None,
     )
     lm_state, mixer_state = convert_qwen4_moe_state_from_hf(text, hf_state)
-    lm = lm_cfg.build(init_device=device)
+    # Built on ``meta`` and filled from the checkpoint: random init on the GPU would JIT
+    # ``erfinv`` through NVRTC, which fails on GPUs newer than the torch build's CUDA.
+    lm = _materialize(lm_cfg.build(init_device="meta"), device)
     lm.load_state_dict(lm_state, strict=True)
     del lm_state
     hc_mixer = Qwen4HyperConnection(
@@ -154,8 +171,9 @@ def load_qwen4_vl_from_hf(
         eps=opts.rms_norm_eps,
         inject=False,
         dtype=dtype,
-        init_device=device,
+        init_device="meta",
     )
+    hc_mixer = _materialize(hc_mixer, device)
     hc_mixer.load_state_dict(mixer_state, strict=True)
 
     vis_cfg = Qwen3_5VisionConfig.from_hf(config["vision_config"])

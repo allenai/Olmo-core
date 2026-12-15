@@ -189,7 +189,8 @@ def qsa_causal_selection(
     blocks ``g < count // group_size``; it attends to the tokens of the top
     ``budget // group_size`` of those by ``scores`` and to its own unfinished block
     (tokens ``count // group_size * group_size .. count - 1``). Equal scores go to the earlier
-    block, as in HF.
+    block. HF uses ``topk``, whose order among equal scores is unspecified, so the two can pick
+    different blocks when a query's ``k``-th and ``k+1``-th scores tie (in practice both 0).
 
     :param scores: ``(..., Q, G)`` block scores.
     :param counts: ``(..., Q)`` tokens per query, in the same logical positions as the keys.
@@ -208,8 +209,8 @@ def qsa_causal_selection(
     elif k >= n_groups:
         selected = valid
     else:
-        # Stable sort, not topk: ReLU scores tie (often at 0) and HF breaks ties towards earlier
-        # blocks; topk's tie order also changes with the number of candidate blocks.
+        # Stable sort, not topk: ReLU scores tie (often at 0), and topk's order among ties changes
+        # with the number of candidate blocks, so cached decode would disagree with a full pass.
         top_scores, top = scores.masked_fill(~valid, float("-inf")).sort(
             dim=-1, descending=True, stable=True
         )
