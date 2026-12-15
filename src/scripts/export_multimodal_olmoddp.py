@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Set
 
 import click
 import torch
+import torch.distributed.checkpoint as dist_cp
 
 from olmo_core.distributed.checkpoint import get_checkpoint_metadata, load_keys
 from olmo_core.nn.ddp.model import fp32_decay_parameters
@@ -151,7 +152,21 @@ def verify_against_train_module(
     train_module.expand_shared_qk_norm_on_load = False
     dcp_dir = str(step_dir / "model_and_optim")
     reader = RemoteFileSystemReader(dcp_dir)
-    train_module._load_model_state_dict_direct(reader.read_metadata(), dcp_dir, reader, None)
+    metadata = reader.read_metadata()
+    train_module._load_model_state_dict_direct(metadata, dcp_dir, reader, None)
+    # That loads parameters only; the train module restores persistent buffers (the routers'
+    # score_bias) in a separate pass, so do the same before comparing.
+    buffers = {
+        key: buffer
+        for key, buffer in train_module._persistent_model_buffer_state_dict().items()
+        if key in metadata.state_dict_metadata
+    }
+    saved = {key: torch.empty(buffer.shape, dtype=torch.float32) for key, buffer in buffers.items()}
+    if saved:
+        dist_cp.load(saved, checkpoint_id=dcp_dir, storage_reader=RemoteFileSystemReader(dcp_dir))
+    with torch.no_grad():
+        for key, buffer in buffers.items():
+            buffer.copy_(saved[key])
 
     reference = model.state_dict()
     if set(reference) != set(state_dict):
