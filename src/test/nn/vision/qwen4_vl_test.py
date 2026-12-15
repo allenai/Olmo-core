@@ -227,9 +227,8 @@ def test_qwen4_35b_a3b_parity():
     )
     n_new = 32
 
-    hf = hfm.Qwen4MoeForConditionalGeneration.from_pretrained(
-        model_id, dtype=torch.bfloat16, device_map={"": 0}
-    ).eval()
+    hf = hfm.Qwen4MoeForConditionalGeneration.from_pretrained(model_id, dtype=torch.bfloat16)
+    hf = hf.to("cuda:0").eval()
     with torch.no_grad():
         hf_in = {k: v.to("cuda:0") for k, v in inputs.items() if torch.is_tensor(v)}
         ref = hf(**hf_in).logits[0, -1].float().cpu()
