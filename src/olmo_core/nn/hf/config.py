@@ -772,6 +772,13 @@ def get_hf_config(model: Transformer) -> PretrainedConfig:
     if first_block.attention.backend is None:
         raise ValueError("Attention backend is not set.")
 
+    for block in blocks:
+        attention = block.attention
+        if attention.backend.scale not in (None, attention.head_dim**-0.5):
+            raise NotImplementedError(
+                "HF export does not support a custom attention softmax scale."
+            )
+
     has_rope = first_block.attention.rope is not None
 
     if has_rope:

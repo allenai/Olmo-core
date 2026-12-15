@@ -22,6 +22,15 @@ def test_get_hf_config():
     assert hf_config.num_hidden_layers == model_config.n_layers
 
 
+def test_get_hf_config_rejects_custom_softmax_scale():
+    model_config = TransformerConfig.olmo2_190M(4096)
+    model_config.block.sequence_mixer.softmax_scale = 0.1
+    model = model_config.build()
+
+    with pytest.raises(NotImplementedError, match="softmax scale"):
+        get_hf_config(model)
+
+
 def test_get_hf_config_default_block():
     vocab_size = 4096
     model_config = TransformerConfig.llama2_271M(vocab_size)
