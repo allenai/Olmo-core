@@ -849,8 +849,10 @@ def convert_qwen4_moe_state_from_hf(
                 pre_norms=False,
             )
             for name in ("q_norm", "k_norm"):
+                # In fp32: ``1 + w`` in the checkpoint's bf16 rounds to 8 mantissa bits (HF adds
+                # the 1 in fp32 at run time).
                 layer[f"{olmo}attention.{name}.weight"] = (
-                    layer[f"{olmo}attention.{name}.weight"] + 1.0
+                    layer[f"{olmo}attention.{name}.weight"].float() + 1.0
                 )
             state.update(layer)
             idx = f"{prefix}self_attn.indexer."
