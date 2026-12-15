@@ -122,11 +122,11 @@ def test_qwen3_5_vl_image_to_text_parity(model_id: str):
     device = torch.device("cuda")
     dtype = _pick_dtype_or_skip(model_id)
     is_fp32 = dtype == torch.float32
-    # Vision parity runs both towers in fp32 whatever the LM dtype (the towers are small, and
-    # bf16 <-> fp32 casts of the weights are exact), so it is checked tightly. It is relative:
-    # the merger activations are O(100s). In bf16, rounding over the 27-layer tower alone
-    # reached ~5% relative (Qwen3.6-35B-A3B, transformers 5.24.1).
-    vis_rtol = 1e-3
+    # Vision parity runs both towers in float64 whatever the LM dtype (the towers are small, and
+    # casting bf16/fp32 weights up is exact), so it isolates implementation differences from
+    # rounding. It is relative: the merger activations are O(100s). Rounding alone reached ~5%
+    # relative in bf16 and 1.6% in fp32 for Qwen3.6-35B-A3B (transformers 5.24.1).
+    vis_rtol = 1e-6
 
     processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
     inputs = _build_inputs(processor, device)
@@ -148,8 +148,8 @@ def test_qwen3_5_vl_image_to_text_parity(model_id: str):
     hf = hf.to(device).eval()
     try:
         with torch.inference_mode():
-            visual = hf.model.visual.float()
-            ref_vis = visual(pv.float(), grid_thw=gthw).pooler_output.float().cpu()
+            visual = hf.model.visual.double()
+            ref_vis = visual(pv.double(), grid_thw=gthw).pooler_output.double().cpu()
             visual.to(dtype)
             ref_logits = hf(**inputs).logits[0, -1].float().cpu()
             ref_gen = hf.generate(**inputs, max_new_tokens=40, do_sample=False)
@@ -167,10 +167,11 @@ def test_qwen3_5_vl_image_to_text_parity(model_id: str):
     try:
         # (1) Vision tower parity (relative).
         with torch.inference_mode():
-            vision = model.vision.float()
-            our_vis = vision(pv.float(), gthw).float().cpu()
+            vision = model.vision.double()
+            our_vis = vision(pv.double(), gthw).double().cpu()
             vision.to(dtype)
         vis_rel = (ref_vis - our_vis).abs().max() / ref_vis.abs().max().clamp_min(1e-6)
+        print(f"{model_id}: vision rel diff {vis_rel.item():.3g} (float64)")
         assert vis_rel.item() < vis_rtol, f"{model_id}: vision mismatch (rel={vis_rel.item():.3g})"
 
         # (2) Full-forward logit parity. Per-token argmax must match exactly; the
