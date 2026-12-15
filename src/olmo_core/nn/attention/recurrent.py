@@ -15,14 +15,8 @@ from olmo_core.distributed.parallel.context_parallel import (
     all_to_all_single_hp2cp,
 )
 from olmo_core.nn.attention.base import SequenceMixer, SequenceMixerConfig
-from olmo_core.nn.attention.flash_linear_attn_api import (
-    dispatch_chunk_gated_delta_rule,
-    has_fla,
-)
-from olmo_core.nn.attention.ring import (
-    RingContextParallelStyle,
-    UlyssesContextParallelStyle,
-)
+from olmo_core.nn.attention.flash_linear_attn_api import dispatch_chunk_gated_delta_rule, has_fla
+from olmo_core.nn.attention.ring import RingContextParallelStyle, UlyssesContextParallelStyle
 from olmo_core.nn.buffer_cache import BufferCache
 from olmo_core.nn.convolution import CausalConv1d
 from olmo_core.nn.feed_forward import ActivationFunction
@@ -52,6 +46,8 @@ class GatedDeltaNet(SequenceMixer):
     :param conv_size: The kernel size of the short convolution. Default: 4.
     :param conv_bias: Whether to use bias in the short convolution. Default: ``False``.
     :param norm_eps: The epsilon value for the normalization layer. Default: 1e-5.
+    :param gate_activation: The activation applied to the output gate in the gated output norm,
+        ``"swish"`` (default) or ``"sigmoid"`` (Qwen4).
     :param dtype: The default data type to use for parameters.
     :param init_device: The device to initialize weights on.
     """
@@ -68,11 +64,16 @@ class GatedDeltaNet(SequenceMixer):
         conv_size: int = 4,
         conv_bias: bool = False,
         norm_eps: float = 1e-5,
+        gate_activation: str = "swish",
         dtype: torch.dtype = torch.float32,
         init_device: str = "cpu",
     ):
         super().__init__()
         assert has_fla()
+        if gate_activation not in ("swish", "sigmoid"):
+            raise ValueError(
+                f"gate_activation must be 'swish' or 'sigmoid', got {gate_activation!r}"
+            )
         from fla.modules import FusedRMSNormGated
 
         self.d_model = d_model
@@ -127,7 +128,9 @@ class GatedDeltaNet(SequenceMixer):
             init_device=init_device,
         )
         self.w_g = nn.Linear(d_model, self.value_dim, bias=False, dtype=dtype, device=init_device)
-        self.o_norm = FusedRMSNormGated(self.head_v_dim, eps=norm_eps, device=init_device)  # type: ignore
+        self.o_norm = FusedRMSNormGated(  # type: ignore
+            self.head_v_dim, eps=norm_eps, activation=gate_activation, device=init_device
+        )
         self.w_out = nn.Linear(self.value_dim, d_model, bias=False, dtype=dtype, device=init_device)
 
         self.cp_enabled = False
@@ -248,11 +251,7 @@ class GatedDeltaNet(SequenceMixer):
         std: float = 0.02,
         generator: Optional[torch.Generator] = None,
     ) -> None:
-        from olmo_core.nn.transformer.init import (
-            InitMethod,
-            init_linear,
-            init_linear_nanochat,
-        )
+        from olmo_core.nn.transformer.init import InitMethod, init_linear, init_linear_nanochat
 
         if init_method == InitMethod.fan_in:
             raise NotImplementedError(
@@ -398,6 +397,11 @@ class GatedDeltaNetConfig(SequenceMixerConfig[GatedDeltaNet]):
     """
     The epsilon value for the normalization layer.
     """
+    gate_activation: str = "swish"
+    """
+    The activation applied to the output gate in the gated output norm (``"swish"`` or
+    ``"sigmoid"``).
+    """
     dtype: DType = DType.float32
     """
     The default data type to use for parameters.
@@ -475,6 +479,7 @@ class GatedDeltaNetConfig(SequenceMixerConfig[GatedDeltaNet]):
             conv_size=self.conv_size,
             conv_bias=self.conv_bias,
             norm_eps=self.norm_eps,
+            gate_activation=self.gate_activation,
             dtype=self.dtype.as_pt(),
             init_device=init_device,
         )

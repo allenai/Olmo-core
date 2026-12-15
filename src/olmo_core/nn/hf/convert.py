@@ -1,6 +1,6 @@
 import logging
 import re
-from typing import Any, Dict, Iterator, List, Mapping
+from typing import Any, Dict, Iterator, List, Mapping, Tuple
 
 import torch
 from transformers import PretrainedConfig
@@ -529,6 +529,7 @@ def _convert_qwen3_5_gdn_layer(
     value_dim: int,
     *,
     dense_mlp: bool = True,
+    pre_norms: bool = True,
 ) -> Dict[str, Any]:
     prefix = f"model.layers.{layer_idx}."
     olmo_prefix = f"blocks.{layer_idx}."
@@ -563,10 +564,11 @@ def _convert_qwen3_5_gdn_layer(
     state[f"{olmo_prefix}attention.A_log"] = hf_state[f"{prefix}linear_attn.A_log"]
     state[f"{olmo_prefix}attention.dt_bias"] = hf_state[f"{prefix}linear_attn.dt_bias"]
 
-    state[f"{olmo_prefix}attention_norm.weight"] = hf_state[f"{prefix}input_layernorm.weight"]
-    state[f"{olmo_prefix}feed_forward_norm.weight"] = hf_state[
-        f"{prefix}post_attention_layernorm.weight"
-    ]
+    if pre_norms:
+        state[f"{olmo_prefix}attention_norm.weight"] = hf_state[f"{prefix}input_layernorm.weight"]
+        state[f"{olmo_prefix}feed_forward_norm.weight"] = hf_state[
+            f"{prefix}post_attention_layernorm.weight"
+        ]
     if dense_mlp:
         state[f"{olmo_prefix}feed_forward.w1.weight"] = hf_state[f"{prefix}mlp.gate_proj.weight"]
         state[f"{olmo_prefix}feed_forward.w2.weight"] = hf_state[f"{prefix}mlp.down_proj.weight"]
@@ -598,6 +600,7 @@ def _convert_qwen3_5_attn_layer(
     head_dim: int,
     *,
     dense_mlp: bool = True,
+    pre_norms: bool = True,
 ) -> Dict[str, Any]:
     prefix = f"model.layers.{layer_idx}."
     olmo_prefix = f"blocks.{layer_idx}."
@@ -614,10 +617,11 @@ def _convert_qwen3_5_attn_layer(
     state[f"{olmo_prefix}attention.q_norm.weight"] = hf_state[f"{prefix}self_attn.q_norm.weight"]
     state[f"{olmo_prefix}attention.k_norm.weight"] = hf_state[f"{prefix}self_attn.k_norm.weight"]
 
-    state[f"{olmo_prefix}attention_norm.weight"] = hf_state[f"{prefix}input_layernorm.weight"]
-    state[f"{olmo_prefix}feed_forward_norm.weight"] = hf_state[
-        f"{prefix}post_attention_layernorm.weight"
-    ]
+    if pre_norms:
+        state[f"{olmo_prefix}attention_norm.weight"] = hf_state[f"{prefix}input_layernorm.weight"]
+        state[f"{olmo_prefix}feed_forward_norm.weight"] = hf_state[
+            f"{prefix}post_attention_layernorm.weight"
+        ]
     if dense_mlp:
         state[f"{olmo_prefix}feed_forward.w1.weight"] = hf_state[f"{prefix}mlp.gate_proj.weight"]
         state[f"{olmo_prefix}feed_forward.w2.weight"] = hf_state[f"{prefix}mlp.down_proj.weight"]
@@ -767,6 +771,145 @@ def convert_qwen3_5_moe_state_from_hf(
         olmo_state.update(_convert_qwen3_5_moe_mlp(hf_state, layer_idx))
 
     return _apply_qwen3_5_norm_transform(olmo_state)
+
+
+def _qwen4_hc_state(hf_state: Dict[str, Any], hf_prefix: str, olmo_prefix: str) -> Dict[str, Any]:
+    state = {
+        f"{olmo_prefix}hc_norm.weight": hf_state[f"{hf_prefix}hc_norm.weight"],
+        f"{olmo_prefix}w_mix_down.weight": hf_state[f"{hf_prefix}input_mix_weight_down.weight"],
+        f"{olmo_prefix}w_mix_up.weight": hf_state[f"{hf_prefix}input_mix_weight_up.weight"],
+    }
+    if f"{hf_prefix}block_inject_weight.weight" in hf_state:
+        state[f"{olmo_prefix}w_inject.weight"] = hf_state[f"{hf_prefix}block_inject_weight.weight"]
+    return state
+
+
+@beta_feature
+def convert_qwen4_moe_state_from_hf(
+    text_config: Mapping[str, Any],
+    hf_state: Dict[str, Any],
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Convert a Hugging Face Qwen4-MoE checkpoint's text weights (``Qwen/Qwen4-35B-A3B``) to the
+    layout built by :func:`~olmo_core.nn.moe.v2.qwen4.build_qwen4_moe_config_from_hf_config`.
+
+    The Gated DeltaNet, attention and MoE weights convert as for Qwen3.5-MoE (there are no
+    per-sub-layer pre-norms); each block also gets its two hyper-connections (``attn_hc``,
+    ``mlp_hc``), the QSA indexer of attention layers (``indexer``) and the PLE module of the
+    ``ple_layer_ids`` layers (``ple``; the checkpoint's ``ngram_embedding.shard_*`` slices are
+    concatenated in shard order). Qwen4's own norms (hyper-connection, indexer, PLE) keep HF's
+    ``1 + weight`` form; only the attention q/k norms (OLMo-core ``qwen_rms``) get ``+ 1``.
+    Multi-token-prediction weights (``mtp.*``) are ignored.
+
+    :param text_config: The HF ``text_config`` as a mapping.
+    :param hf_state: The checkpoint state dict (``model.language_model.*`` or ``model.*`` keys).
+
+    :returns: ``(lm_state, mixer_state)``: the LM's state dict and the final hyper-connection
+        mixer's (``hc_norm`` / ``w_mix_down`` / ``w_mix_up``).
+    """
+    from olmo_core.nn.moe.v2.qwen4 import Qwen4NGramEmbedding, Qwen4Options
+
+    raw = {k: v for k, v in hf_state.items() if not k.startswith("mtp.")}
+    mixer_prefix = next(
+        (k[: k.index("hyper_connection_mixer.")] for k in raw if "hyper_connection_mixer." in k),
+        None,
+    )
+    if mixer_prefix is None:
+        raise KeyError("no hyper_connection_mixer weights in the Qwen4 state dict")
+    mixer_state = _qwen4_hc_state(raw, f"{mixer_prefix}hyper_connection_mixer.", "")
+    hf = _normalize_qwen3_5_hf_state(raw)
+
+    layer_types = [
+        "full_attention" if t in ("full_attention", "indexed_attention") else t
+        for t in text_config["layer_types"]
+    ]
+    key_dim = text_config["linear_num_key_heads"] * text_config["linear_key_head_dim"]
+    value_dim = text_config["linear_num_value_heads"] * text_config["linear_value_head_dim"]
+    ple_layer_ids = sorted(set(text_config.get("ple_layer_ids") or []))
+
+    state: Dict[str, Any] = {"embeddings.weight": hf["model.embed_tokens.weight"]}
+    state["lm_head.w_out.weight"] = (
+        hf["lm_head.weight"] if "lm_head.weight" in hf else hf["model.embed_tokens.weight"]
+    )
+    for i, layer_type in enumerate(layer_types):
+        prefix, olmo = f"model.layers.{i}.", f"blocks.{i}."
+        if layer_type == "linear_attention":
+            state.update(
+                _convert_qwen3_5_gdn_layer(
+                    hf, i, key_dim, value_dim, dense_mlp=False, pre_norms=False
+                )
+            )
+        elif layer_type == "full_attention":
+            layer = _convert_qwen3_5_attn_layer(
+                hf,
+                i,
+                text_config["num_attention_heads"],
+                text_config["head_dim"],
+                dense_mlp=False,
+                pre_norms=False,
+            )
+            for name in ("q_norm", "k_norm"):
+                layer[f"{olmo}attention.{name}.weight"] = (
+                    layer[f"{olmo}attention.{name}.weight"] + 1.0
+                )
+            state.update(layer)
+            idx = f"{prefix}self_attn.indexer."
+            state[f"{olmo}indexer.w_qk.weight"] = hf[f"{idx}index_qk_proj.weight"]
+            state[f"{olmo}indexer.q_norm.weight"] = hf[f"{idx}q_layernorm.weight"]
+            state[f"{olmo}indexer.k_norm.weight"] = hf[f"{idx}k_layernorm.weight"]
+        else:
+            raise ValueError(f"Unknown Qwen4 layer type {layer_type!r} at layer {i}")
+        state.update(_convert_qwen3_5_moe_mlp(hf, i))
+        state.update(_qwen4_hc_state(hf, f"{prefix}attn_hyper_connection.", f"{olmo}attn_hc."))
+        state.update(_qwen4_hc_state(hf, f"{prefix}mlp_hyper_connection.", f"{olmo}mlp_hc."))
+
+        if i + 1 in ple_layer_ids:
+            ple = f"{prefix}ple."
+            state[f"{olmo}ple.w_key.weight"] = hf[f"{ple}key_proj.weight"]
+            state[f"{olmo}ple.w_value.weight"] = hf[f"{ple}value_proj.weight"]
+            state[f"{olmo}ple.key_norm.weight"] = hf[f"{ple}norm_key.weight"]
+            state[f"{olmo}ple.query_norm.weight"] = hf[f"{ple}norm_query.weight"]
+            state[f"{olmo}ple.conv_norm.weight"] = hf[f"{ple}norm_conv.weight"]
+            state[f"{olmo}ple.conv_weight"] = hf[f"{ple}conv1d.weight"].squeeze(1)
+            emb = f"{ple}ple_embedding.ngram_embedding."
+            if f"{emb}weight" in hf:
+                table = hf[f"{emb}weight"]
+            else:
+                n_shards = sum(1 for k in hf if k.startswith(f"{emb}shard_"))
+                table = torch.cat([hf[f"{emb}shard_{j}.weight"] for j in range(n_shards)], dim=0)
+            state[f"{olmo}ple.ngram.embedding.weight"] = table
+            # The hash multipliers, head sizes and offsets are recomputed from the config; check
+            # them against the checkpoint's copies.
+            opts = Qwen4Options(
+                vocab_size=text_config["vocab_size"],
+                ngram_size=text_config.get("ngram_size", 3),
+                heads_per_ngram=text_config.get("heads_per_ngram", 8),
+                ngram_vocab_size_base=text_config.get("ngram_vocab_size_base", 20_000_000),
+                make_ngram_vocab_size_divisible_by=text_config.get(
+                    "make_ngram_vocab_size_divisible_by", 128
+                ),
+                seed=text_config.get("seed", 1234),
+            )
+            ngram = Qwen4NGramEmbedding(
+                opts,
+                text_config.get("ple_embed_dim") or text_config["hidden_size"],
+                ple_layer_ids.index(i + 1),
+                init_device="meta",
+            )
+            for ours, theirs in (
+                ("multipliers", "layer_multipliers"),
+                ("head_sizes", "ngram_heads_vocab_sizes"),
+                ("head_offsets", "ngram_heads_offsets"),
+            ):
+                ref = hf.get(f"{ple}ple_embedding.{theirs}")
+                if ref is not None and not torch.equal(getattr(ngram, ours).cpu(), ref.cpu()):
+                    raise ValueError(f"Qwen4 PLE {theirs} at layer {i} differ from the config's")
+            if table.shape[0] != ngram.embedding.num_embeddings:
+                raise ValueError(
+                    f"Qwen4 PLE table at layer {i} has {table.shape[0]} rows, expected "
+                    f"{ngram.embedding.num_embeddings}"
+                )
+    return state, mixer_state
 
 
 # ---------------------------------------------------------------------------

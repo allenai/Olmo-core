@@ -711,6 +711,9 @@ class _MixerCache:
         self.state: Optional[torch.Tensor] = None
         self.conv: Optional[List[torch.Tensor]] = None
         self.decoding = False
+        # Model-specific block state (e.g. Qwen4's QSA index keys and PLE context), stacked and
+        # row-selected alongside the mixer state through its own ``stack``/``select``.
+        self.aux: Optional[Any] = None
 
     @classmethod
     def stack(cls, caches: List["_MixerCache"], capacity: int) -> "_MixerCache":
@@ -736,6 +739,8 @@ class _MixerCache:
                 torch.cat([c.conv[j] for c in caches], dim=0)  # type: ignore[index]
                 for j in range(len(caches[0].conv))  # type: ignore[arg-type]
             ]
+        if caches[0].aux is not None:
+            out.aux = type(caches[0].aux).stack([c.aux for c in caches], capacity)
         return out
 
     def select(self, rows: torch.Tensor) -> None:
@@ -747,6 +752,8 @@ class _MixerCache:
         if self.state is not None:
             self.state = self.state.index_select(0, rows)
             self.conv = [t.index_select(0, rows) for t in self.conv]  # type: ignore[union-attr]
+        if self.aux is not None:
+            self.aux.select(rows)
 
 
 class _Slot:
@@ -761,21 +768,35 @@ def _cached_sdpa(attn: nn.Module, slot: _Slot):
 
     ``q``/``k``/``v`` arrive with RoPE applied. In prefill (one prompt) attention is causal over
     the prompt; while decoding each call is one token per row that attends to that row's
-    unmasked cached keys.
+    unmasked cached keys. An ``and_mask`` further restricts the keys: ``(B, 1, T, T)`` in
+    prefill, ``(B, 1, 1, S)`` over the cache columns ``0 .. S - 1`` (``S`` = filled length after
+    this step) while decoding.
     """
 
-    def sdpa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+    def sdpa(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        and_mask: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
         del kwargs
         cache = slot.cache
         if not cache.decoding:
             if cache.k is not None:
                 raise RuntimeError("a prompt is prefilled in one call")
             cache.k, cache.v = k, v
+            mask = None
+            if and_mask is not None:
+                T = q.shape[1]
+                causal = torch.ones(T, T, dtype=torch.bool, device=q.device).tril()
+                mask = and_mask.to(torch.bool) & causal
             out = F.scaled_dot_product_attention(
                 q.transpose(1, 2),
                 k.transpose(1, 2),
                 v.transpose(1, 2),
-                is_causal=q.shape[1] > 1,
+                attn_mask=mask,
+                is_causal=mask is None and q.shape[1] > 1,
                 scale=attn.backend.scale,
                 enable_gqa=True,
             )
@@ -787,11 +808,14 @@ def _cached_sdpa(attn: nn.Module, slot: _Slot):
             cache.v[:, t] = v[:, 0]  # type: ignore[index]
             cache.mask[:, t] = True  # type: ignore[index]
             cache.length = t + 1
+            mask = cache.mask[:, None, None, : t + 1]  # type: ignore[index]
+            if and_mask is not None:
+                mask = mask & and_mask[..., : t + 1].to(torch.bool)
             out = F.scaled_dot_product_attention(
                 q.transpose(1, 2),
                 cache.k[:, : t + 1].transpose(1, 2),  # type: ignore[index]
                 cache.v[:, : t + 1].transpose(1, 2),  # type: ignore[index]
-                attn_mask=cache.mask[:, None, None, : t + 1],  # type: ignore[index]
+                attn_mask=mask,
                 scale=attn.backend.scale,
                 enable_gqa=True,
             )
@@ -827,9 +851,7 @@ def _cached_gdn_forward(gdn: nn.Module, slot: _Slot):
     ``kernel_size - 1`` inputs. Prefill runs the chunked kernel; single-token decode steps run
     fla's fused recurrent kernel when available.
     """
-    from olmo_core.nn.attention.flash_linear_attn_api import (
-        dispatch_chunk_gated_delta_rule,
-    )
+    from olmo_core.nn.attention.flash_linear_attn_api import dispatch_chunk_gated_delta_rule
 
     step_kernel = _recurrent_step_kernel()
 
@@ -890,13 +912,16 @@ def _decode_cache(lm: nn.Module) -> Iterator[List[_Slot]]:
     Softmax-attention mixers get a caching ``sdpa``; Gated DeltaNet mixers a state-keeping
     ``forward``. Both are instance attributes, removed on exit, so the module is unchanged
     afterwards. Yields one :class:`_Slot` per block, in block order; assigning a slot's
-    ``cache`` switches which state that block uses.
+    ``cache`` switches which state that block uses. A block with a ``bind_decode_slot`` method
+    (e.g. :class:`~olmo_core.nn.moe.v2.qwen4.Qwen4TransformerBlock`) is handed its slot too, and
+    ``None`` on exit, so it can keep its own state in ``slot.cache.aux``.
     """
     from olmo_core.nn.attention import Attention
     from olmo_core.nn.attention.recurrent import GatedDeltaNet
 
     patched: List[Tuple[nn.Module, str]] = []
     slots: List[_Slot] = []
+    bound: List[nn.Module] = []
     try:
         for block in lm.blocks.values():  # type: ignore[union-attr, operator]
             mixer = block.attention
@@ -912,10 +937,15 @@ def _decode_cache(lm: nn.Module) -> Iterator[List[_Slot]]:
                     f"cached decoding does not support {type(mixer).__name__} blocks"
                 )
             slots.append(slot)
+            if hasattr(block, "bind_decode_slot"):
+                block.bind_decode_slot(slot)
+                bound.append(block)
         yield slots
     finally:
         for mixer, name in patched:
             del mixer.__dict__[name]
+        for block in bound:
+            block.bind_decode_slot(None)  # type: ignore[operator]
 
 
 # ---------------------------------------------------------------------------
