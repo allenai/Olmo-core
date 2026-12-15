@@ -373,6 +373,10 @@ class AttentionConfig(SequenceMixerConfig["SequenceMixer"]):
     clip_qkv: Optional[float] = None
     qk_norm: Optional[LayerNormConfig] = None
     dropout: Optional[float] = None
+    softmax_scale: Optional[float] = None
+    """
+    The factor the attention logits are multiplied by. Defaults to ``head_dim ** -0.5``.
+    """
     use_flash: Optional[bool] = None
     """Deprecated input retained for old configs; use :data:`backend` in new configs."""
     backend: Optional[AttentionBackendName] = None
