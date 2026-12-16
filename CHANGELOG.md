@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Fixed
+
+- Preserve the requested index dtype when expanding shuffled chunks, preventing `SamplingInstanceSource` from duplicating and dropping training samples when `sequence_length` is shorter than `max_sequence_length`.
+
 ### Added
 
 - Added the stage-1 v7 visual data for mixed mid-training (Nemotron-Image-Training caption and reasoning sources, MolmoPoint-GUISyn, PixMo-Points halved, per-source passes over the 256K hero) and an opt-in skip of optimizer steps with a non-finite gradient norm in the multimodal optimizer.
