@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from olmo_core.data.multimodal.mixtures import olmo35_sft_mm_v1 as v1
@@ -108,3 +110,20 @@ def test_validate_prompt_style():
         validate_prompt_style("chat")
     with pytest.raises(OLMoConfigurationError):
         validate_prompt_style("instruction", "no_such_style")
+
+
+@pytest.mark.parametrize("name", v4.SOURCES)
+def test_data_root_points_copied_sources_under_the_root(name):
+    root = "/copy/v4"
+    default = v4.build_source_config(name).as_config_dict()
+    moved = v4.build_source_config(name, data_root=root).as_config_dict()
+    # JSON round trip: tuples (MVP's path_prefix_map) serialize as lists.
+    overrides = json.loads(json.dumps(v4.data_root_overrides(name, root)))
+    for field_name, value in moved.items():
+        if field_name in overrides:
+            assert value == overrides[field_name]
+        else:
+            assert value == default[field_name]
+    for value in overrides.values():
+        if isinstance(value, str):
+            assert value.startswith(root + "/")

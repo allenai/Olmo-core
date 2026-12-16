@@ -46,6 +46,7 @@ from . import olmo35_sft_mm_v1 as v1
 __all__ = [
     "C18_DOSE_TOKENS",
     "GROUPS",
+    "MMSFT_V4_DATA",
     "MEAN_TOKENS",
     "OCR_REPLAY",
     "PENDING_PORT",
@@ -57,6 +58,7 @@ __all__ = [
     "TOKEN_SHARES",
     "V1_SOURCES",
     "build_source_config",
+    "data_root_overrides",
     "expected_examples",
     "expected_tokens",
     "missing_mean_tokens",
@@ -309,12 +311,50 @@ def visual_loss_mass(
     return sum(n * weights[name] for name, n in examples.items())
 
 
+MMSFT_V4_DATA = "/weka/oe-training-default/jasonr/mmsft-v4-data"
+"""The copied v4 data tree (the copy manifests' ``dest_subpath`` layout); TPU pods mount its GCS
+mirror at this path."""
+
+
+def data_root_overrides(name: str, data_root: str = MMSFT_V4_DATA) -> Dict[str, Any]:
+    """Config fields that point source ``name`` at a copy of the v4 data laid out under
+    ``data_root`` as the copy manifests say. Empty for sources that read only the shared corpora
+    (``MOLMO_DATA_DIR`` and the other trees they already name).
+
+    :param name: A key of :data:`TOKEN_SHARES`.
+    :param data_root: Root of the copied tree.
+    """
+    from os.path import join
+
+    if name in ER_SOURCES:
+        out: Dict[str, Any] = dict(er_data_root=join(data_root, "er"))
+        if name == "er_dopoints_mcq":
+            out["dopoints_root"] = join(data_root, "er", "dopoint-mcq")
+        return out
+    if name in ("affordance_hova", "affordance_reasonaff"):
+        return dict(data_root=join(data_root, "affordance", "points_train"))
+    if name in ("robovqa_star_frames", "egoplan_frames"):
+        return dict(root=join(data_root, "er15_qa"), holdout_dir=join(data_root, "er15_holdouts"))
+    if name == "evud_frames":
+        return dict(evud_home=join(data_root, "evud"), frames_root=join(data_root, "frames"))
+    if name == "star_frames":
+        return dict(star_home=join(data_root, "star"), frames_root=join(data_root, "frames"))
+    if name == "spatial_corpus_v3":
+        return dict(data_root=join(data_root, "spatial_corpus_v3"))
+    if name == "mvp_2d":
+        from olmo_core.data.multimodal.multi_view_point import mvp_copied_tree_paths
+
+        return mvp_copied_tree_paths(join(data_root, "mvp"))
+    return {}
+
+
 def build_source_config(
     name: str,
     *,
     seed: int = 0,
     token_ids: Molmo2TokenIds = OLMO35_TOKEN_IDS,
     max_sequence_length: int = v1.SEQUENCE_LENGTH,
+    data_root: Optional[str] = None,
 ) -> Config:
     """The config of one v4 source in the ``olmo35`` layout.
 
@@ -322,10 +362,31 @@ def build_source_config(
     :param seed: Dataset seed.
     :param token_ids: Image token IDs (the mixture overwrites them with the model's).
     :param max_sequence_length: The mixture's sequence length.
+    :param data_root: Read the sources that have a copy in the v4 data tree from the copy under
+        this root (:func:`data_root_overrides`, e.g. :data:`MMSFT_V4_DATA`) instead of their
+        original locations. ``None`` keeps each loader's defaults.
 
     :raises KeyError: If ``name`` is not a v4 source.
     :raises NotImplementedError: If the source's loader is not ported yet (:data:`PENDING_PORT`).
     """
+    config = _build_source_config(
+        name, seed=seed, token_ids=token_ids, max_sequence_length=max_sequence_length
+    )
+    if data_root is not None:
+        for field_name, value in data_root_overrides(name, data_root).items():
+            if not hasattr(config, field_name):
+                raise AttributeError(f"{type(config).__name__} has no field {field_name!r}")
+            setattr(config, field_name, value)
+    return config
+
+
+def _build_source_config(
+    name: str,
+    *,
+    seed: int,
+    token_ids: Molmo2TokenIds,
+    max_sequence_length: int,
+) -> Config:
     if name not in TOKEN_SHARES:
         raise KeyError(f"{name} is not a v4 source")
     if name in PENDING_PORT:
