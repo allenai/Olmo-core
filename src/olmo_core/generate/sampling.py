@@ -48,10 +48,10 @@ def top_p_filtering(logits: torch.Tensor, top_p: float) -> torch.Tensor:
     sorted_probs = torch.softmax(sorted_logits, dim=-1)
     cumulative_probs = torch.cumsum(sorted_probs, dim=-1)
     sorted_indices_to_remove = cumulative_probs > top_p
-    sorted_indices_to_remove[..., 0] = False
 
     # Shift the mask to include the token that crosses the threshold
     sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
+    sorted_indices_to_remove[..., 0] = False
 
     indices_to_remove = sorted_indices_to_remove.scatter(
         -1, sorted_indices, sorted_indices_to_remove
