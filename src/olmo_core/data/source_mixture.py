@@ -142,6 +142,9 @@ class SourceMixtureList(Config):
         if not self.sources:
             raise OLMoConfigurationError("sources must not be empty")
 
+        for source in self.sources:
+            source.validate()
+
         summed_weights = np.sum([source.target_ratio for source in self.sources])
 
         if not np.allclose(summed_weights, 1.0):

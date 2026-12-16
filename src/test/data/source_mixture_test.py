@@ -88,6 +88,39 @@ def test_source_mixture_config_validation():
     config.validate()
 
 
+@pytest.mark.parametrize(
+    "bad_source_kwargs",
+    [
+        pytest.param({"target_ratio": 1.5}, id="target_ratio_above_one"),
+        pytest.param({"target_ratio": -0.5}, id="negative_target_ratio"),
+        pytest.param({"max_repetition_ratio": 0.5}, id="max_repetition_ratio_below_one"),
+        pytest.param({"max_source_fraction": 1.5}, id="max_source_fraction_above_one"),
+        pytest.param({"paths": []}, id="empty_paths"),
+    ],
+)
+def test_source_mixture_list_validates_each_source(bad_source_kwargs):
+    # The ratios sum to 1.0, so only the per-source validation can reject the bad source.
+    bad_kwargs = {"source_name": "bad", "target_ratio": 0.5, "paths": ["/path/to/bad"]}
+    bad_kwargs.update(bad_source_kwargs)
+    good_ratio = 1.0 - bad_kwargs["target_ratio"]
+    sources = [
+        SourceMixtureConfig(source_name="good", target_ratio=good_ratio, paths=["/path/to/good"]),
+        SourceMixtureConfig(**bad_kwargs),
+    ]
+
+    with pytest.raises(OLMoConfigurationError):
+        SourceMixtureList(sources).validate()
+
+    with pytest.raises(OLMoConfigurationError):
+        SourceMixtureDatasetConfig(
+            source_list=SourceMixtureList(sources),
+            requested_tokens=1000,
+            global_batch_size=100,
+            quiet=True,
+            render_tables=False,
+        ).build(npdtype=np.uint32, sequence_length=100)
+
+
 def test_dataset_mixture_config_validation():
     source_configs = SourceMixtureList(
         [
