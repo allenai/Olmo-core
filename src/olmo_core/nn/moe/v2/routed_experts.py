@@ -1183,6 +1183,12 @@ class RoutedExperts(nn.Module):
             if self.activation in (ExpertActivation.swiglu, ExpertActivation.gpt_oss_swiglu)
             else 1
         )
+        # The parameters are replaced below; keep any freeze applied before EP was set up.
+        trainable = {
+            name: getattr(self, name).requires_grad
+            for name in ("w_up_gate", "w_down", "b_up_gate", "b_down")
+            if getattr(self, name, None) is not None
+        }
         self.w_up_gate = nn.Parameter(
             torch.empty(
                 self.num_local_experts,
@@ -1220,6 +1226,8 @@ class RoutedExperts(nn.Module):
                     device=self.b_down.device,
                 ),
             )
+        for name, requires_grad in trainable.items():
+            getattr(self, name).requires_grad_(requires_grad)
         owner_ref = weakref.ref(self)
         self.w_up_gate._moe_rowwise_fp8_cache_owner = owner_ref  # type: ignore[attr-defined]
         self.w_down._moe_rowwise_fp8_cache_owner = owner_ref  # type: ignore[attr-defined]
