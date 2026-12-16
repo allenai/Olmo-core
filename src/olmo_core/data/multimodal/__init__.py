@@ -44,6 +44,12 @@ from .mmfinereason import (
     MMFineReasonDatasetConfig,
     extract_answer_text,
 )
+from .multi_view_point import (
+    MultiViewPoint2DMixtureDataset,
+    MultiViewPoint2DMixtureDatasetConfig,
+    MultiViewPointLegDataset,
+    MultiViewPointLegDatasetConfig,
+)
 from .nemotron_image import NemotronImageDataset, NemotronImageDatasetConfig
 from .ocr_caption_tars import (
     OcrCaptionTarsDataset,
@@ -142,6 +148,10 @@ __all__ = [
     "PixMoCountV2DatasetConfig",
     "GuiSynDataset",
     "GuiSynDatasetConfig",
+    "MultiViewPoint2DMixtureDataset",
+    "MultiViewPoint2DMixtureDatasetConfig",
+    "MultiViewPointLegDataset",
+    "MultiViewPointLegDatasetConfig",
     "OlmOcrMixDataset",
     "OlmOcrMixDatasetConfig",
     "OcrCaptionTarsDataset",
