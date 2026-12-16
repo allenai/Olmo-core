@@ -379,8 +379,13 @@ def test_epoch_mode_sequence_and_exhaustion_match(tmp_path, depth, process):
     assert 0 < len(expected) == sync.total_batches
     loader = _loader(tmp_path, depth=depth, continuous=False, process=process)
     loader.reshuffle(epoch=1)
-    actual = list(loader)
-    _assert_equal(actual, expected)
+    # Compare as the batches arrive: a child process hands each tensor over through a file
+    # descriptor, so holding the whole epoch's batches would exhaust a low open-files limit.
+    batches = iter(loader)
+    for want in expected:
+        _assert_equal(next(batches), want)
+    with pytest.raises(StopIteration):
+        next(batches)
     assert loader.batches_processed == sync.batches_processed
     assert _no_prefetch_threads()
 
