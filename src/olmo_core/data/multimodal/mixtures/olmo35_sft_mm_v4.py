@@ -51,6 +51,7 @@ __all__ = [
     "PENDING_PORT",
     "ER_SOURCES",
     "AFFORDANCE_SOURCES",
+    "FRAME_SOURCES",
     "RESTORED_ACADEMIC",
     "SOURCES",
     "TOKEN_SHARES",
@@ -184,10 +185,6 @@ V1_SOURCES: Tuple[str, ...] = tuple(
 PENDING_PORT: Tuple[str, ...] = (
     "mvp_2d",
     "spatial_corpus_v3",
-    "robovqa_star_frames",
-    "egoplan_frames",
-    "evud_frames",
-    "star_frames",
 )
 """Molmo3 sources with no OLMo-core loader yet."""
 
@@ -356,6 +353,8 @@ def build_source_config(
         return _er_config(name, max_sequence_length=max_sequence_length, **common)
     if name in AFFORDANCE_SOURCES:
         return _affordance_config(name, max_sequence_length=max_sequence_length, **common)
+    if name in FRAME_SOURCES:
+        return _frames_config(name, max_sequence_length=max_sequence_length, **common)
     return _pointing_v2_config(name, max_sequence_length=max_sequence_length, **common)
 
 
@@ -424,6 +423,30 @@ def _affordance_config(name: str, *, max_sequence_length: int, **common) -> Conf
         )
     if name == "pixmo_multi_points_v2":
         return PixMoMultiPointsDatasetConfig(version="v2", message_weight=0.2, **kw)
+    raise KeyError(name)
+
+
+FRAME_SOURCES: Tuple[str, ...] = (
+    "robovqa_star_frames",
+    "egoplan_frames",
+    "evud_frames",
+    "star_frames",
+)
+"""Video sources as up to 8 still frames (:mod:`olmo_core.data.multimodal.video_frames`)."""
+
+
+def _frames_config(name: str, *, max_sequence_length: int, **common) -> Config:
+    from olmo_core.data.multimodal import video_frames as vf
+
+    kw: Dict[str, Any] = dict(max_sequence_length=max_sequence_length, **common)
+    if name == "robovqa_star_frames":
+        return vf.Er15QaFramesDatasetConfig(subset="robovqa_star", yes_fraction=0.5, **kw)
+    if name == "egoplan_frames":
+        return vf.Er15QaFramesDatasetConfig(subset="egoplan", **kw)
+    if name == "evud_frames":
+        return vf.EvudFramesDatasetConfig(**kw)
+    if name == "star_frames":
+        return vf.StarFramesDatasetConfig(**kw)
     raise KeyError(name)
 
 
