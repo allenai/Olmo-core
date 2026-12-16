@@ -182,10 +182,7 @@ V1_SOURCES: Tuple[str, ...] = tuple(
 )
 """v4 sources built exactly as in v1 (only their share changes)."""
 
-PENDING_PORT: Tuple[str, ...] = (
-    "mvp_2d",
-    "spatial_corpus_v3",
-)
+PENDING_PORT: Tuple[str, ...] = ("mvp_2d",)
 """Molmo3 sources with no OLMo-core loader yet."""
 
 _GROUP_OF: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
@@ -355,6 +352,10 @@ def build_source_config(
         return _affordance_config(name, max_sequence_length=max_sequence_length, **common)
     if name in FRAME_SOURCES:
         return _frames_config(name, max_sequence_length=max_sequence_length, **common)
+    if name == "spatial_corpus_v3":
+        from olmo_core.data.multimodal.spatial_corpus_v3 import SpatialCorpusV3DatasetConfig
+
+        return SpatialCorpusV3DatasetConfig(max_sequence_length=max_sequence_length, **common)
     return _pointing_v2_config(name, max_sequence_length=max_sequence_length, **common)
 
 
