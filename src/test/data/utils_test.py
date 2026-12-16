@@ -1,5 +1,6 @@
 import gzip
 from collections import namedtuple
+from typing import List
 
 import numpy as np
 import pytest
@@ -252,6 +253,65 @@ def test_instance_packer():
     # And here we extend the example...
     assert packer._pack_document(5, 2) == 1
     assert packer._pack_document(6, 3) == 4
+
+
+@pytest.mark.parametrize("n", [1, 3, 5, 6, 7, 12, 100])
+def test_segment_tree_non_power_of_2(n: int):
+    seg_tree = SegmentTree(n)
+    assert seg_tree.root_node.weight == n
+    assert seg_tree.query(n).leaf_id == n - 1
+    assert seg_tree.query(1).leaf_id == n - 1
+
+
+def _best_fit_decreasing_reference(doc_lengths, capacity):
+    # Straightforward O(n^2) best-fit-decreasing: put each document (longest first) into the
+    # open bin with the least space left that still fits it, or open a new bin.
+    bins: List[int] = []
+    for length in sorted(doc_lengths, reverse=True):
+        fits = [i for i, space in enumerate(bins) if space >= length]
+        if fits:
+            best = min(fits, key=lambda i: bins[i])
+            bins[best] -= length
+        else:
+            bins.append(capacity - length)
+    return sorted(bins)
+
+
+@pytest.mark.parametrize("max_sequence_length", [8, 12, 24, 100])
+def test_instance_packer_matches_best_fit_decreasing(max_sequence_length: int):
+    rng = np.random.default_rng(0)
+    doc_lengths = rng.integers(1, max_sequence_length + 1, size=200)
+    ends = np.cumsum(doc_lengths)
+    document_indices = np.stack([ends - doc_lengths, ends], axis=1).astype(np.uint64)
+
+    packer = InstancePacker(max_sequence_length)
+    instances, sorted_document_indices, total_tokens = packer.pack_documents(document_indices)
+
+    assert total_tokens == int(doc_lengths.sum())
+    assert sorted(doc_id for instance in instances for doc_id in instance) == list(
+        range(len(doc_lengths))
+    )
+    sorted_lengths = sorted_document_indices[:, 1] - sorted_document_indices[:, 0]
+    space_left = sorted(
+        max_sequence_length - int(sum(sorted_lengths[doc_id] for doc_id in instance))
+        for instance in instances
+    )
+    assert space_left == _best_fit_decreasing_reference(doc_lengths.tolist(), max_sequence_length)
+
+
+def test_pack_documents_into_instances_non_power_of_2_sequence_length(tmp_path):
+    data = [1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 0, 1, 2, 0]
+    data_path = tmp_path / "data.npy"
+    mmap = np.memmap(data_path, dtype=np.uint16, mode="w+", shape=(len(data),))
+    mmap[:] = data
+    mmap.flush()
+
+    instances, document_indices, total_tokens = pack_documents_into_instances(
+        data_path, max_sequence_length=12, eos_token_id=0, dtype=np.uint16
+    )
+    # Document lengths, longest first: 8, 6, 6, 4, 3.
+    assert instances == [[0, 3], [1, 2], [4]]
+    assert total_tokens == len(data)
 
 
 def test_pack_documents_into_instances(tmp_path):
