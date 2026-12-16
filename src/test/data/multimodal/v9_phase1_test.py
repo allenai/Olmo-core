@@ -800,3 +800,46 @@ def test_vision_midtraining_recipe_wires_v9_phase1_flags():
     assert sources["pixmo_points_v2"].coord_format == "spaced_digits"
     assert sources["sa1b_points"].coord_format == "spaced_digits"
     assert sources["cosyn_point_v2"].coord_format == "spaced_digits"
+
+
+def test_prepare_molmo2_tokenizer_registers_coord_tokens_as_non_special():
+    from olmo_core.nn.vision.molmo2_tokens import (
+        COORD_SPECIAL_TOKENS,
+        IMAGE_SPECIAL_TOKENS,
+        prepare_molmo2_tokenizer,
+    )
+
+    class _StubTok:
+        def __init__(self):
+            self._vocab = {"<|im_end|>": 100265, "a": 100277}
+            self.added_calls = []
+
+        def add_tokens(self, tokens, special_tokens=False):
+            self.added_calls.append((tuple(tokens), special_tokens))
+            next_id = max(self._vocab.values()) + 1
+            for t in tokens:
+                if t not in self._vocab:
+                    self._vocab[t] = next_id
+                    next_id += 1
+            return len(tokens)
+
+        def get_vocab(self):
+            return dict(self._vocab)
+
+        def convert_tokens_to_ids(self, tok):
+            return self._vocab.get(tok, -1)
+
+    tok = _StubTok()
+    ids = prepare_molmo2_tokenizer(tok, model_vocab_size=100352, add_coord_tokens=True)
+    assert ids.im_start_id == 100278
+    assert ids.image_placeholder_id == 100283
+    assert tok.added_calls == [
+        (IMAGE_SPECIAL_TOKENS, True),
+        (COORD_SPECIAL_TOKENS, False),
+    ]
+    assert [tok.convert_tokens_to_ids(t) for t in COORD_SPECIAL_TOKENS] == list(
+        range(100284, 100294)
+    )
+    # Rejects if model_vocab_size cannot fit the extra 10 coord tokens.
+    with pytest.raises(ValueError, match="Adapted tokenizer requires token ID"):
+        prepare_molmo2_tokenizer(_StubTok(), model_vocab_size=100290, add_coord_tokens=True)

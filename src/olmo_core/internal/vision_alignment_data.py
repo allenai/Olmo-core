@@ -1733,6 +1733,64 @@ STAGE1_V9_PHASE1_DROPPED_V8_SOURCES: tuple[str, ...] = (
 )
 """Wave-1 junk v8 sources to drop in v9 Phase 1 (empty gibberish tables and leaked SFT CoT)."""
 
+#: Calibrated ``mean_loss_weight`` (active non--100 loss tokens/example) for v9 Phase-1 upgraded
+#: sources under Dolma2 rev ``5292e5d6``, ``sequence_length=262144``, ``annotation_layout="branched"``,
+#: and v8 high-res settings (``p_high_res=0.3 @ 24 crops`` where enabled; ``n=256`` draws/source).
+STAGE1_V9_PHASE1_MEAN_LOSS_WEIGHTS: dict[str, float] = {
+    "pdfa_transcribe_page": 2391.3203,
+    "pdfa_transcribe_page_long": 2096.1406,
+    "pdfa_find_page": 37.6406,
+    "pdfa_find_page_long": 38.7656,
+    "text_rich_chart": 1376.2578,
+    "text_rich_diagram": 1341.6172,
+    "text_rich_doc": 2580.4375,
+    "text_rich_graphic": 1283.8203,
+    "text_rich_table": 1937.0547,
+    "textocr": 57.8828,
+    "sa1b_points": 207.4414,
+    "pixmo_points_v2": 275.9219,
+}
+
+#: Calibrated ``mean_loss_weight`` for all 6 pointing sources under single-digit coordinate formats
+#: (``coord_tokens`` with ``<|coord_0|>..<|coord_9|>`` at IDs 100284..100293, and ``spaced_digits``).
+#: ``iso_v8`` keeps v8 pointing configs unchanged for pure coordinate-format ablations; ``v9_clean``
+#: applies v9 SA-1B cleaning (``max_points=30`` + stuff filter) and PixMo refusal balancing
+#: (``n_easy_samples=0, p_annotated_negatives=0.4``).
+STAGE1_V9_COORD_MEAN_LOSS_WEIGHTS: dict[str, dict[str, float]] = {
+    "iso_v8_coord_tokens": {
+        "pixmo_points_v2": 381.4648,
+        "pixmo_count_v2": 46.1641,
+        "cosyn_point_v2": 104.7852,
+        "lvis_points": 140.7070,
+        "sa1b_points": 607.6992,
+        "pixmo_multi_points_v2": 148.7695,
+    },
+    "iso_v8_spaced_digits": {
+        "pixmo_points_v2": 477.1055,
+        "pixmo_count_v2": 58.9297,
+        "cosyn_point_v2": 126.8477,
+        "lvis_points": 170.4375,
+        "sa1b_points": 817.3398,
+        "pixmo_multi_points_v2": 200.8789,
+    },
+    "v9_clean_coord_tokens": {
+        "pixmo_points_v2": 371.5625,
+        "pixmo_count_v2": 46.1641,
+        "cosyn_point_v2": 104.7852,
+        "lvis_points": 140.7070,
+        "sa1b_points": 301.1289,
+        "pixmo_multi_points_v2": 148.7695,
+    },
+    "v9_clean_spaced_digits": {
+        "pixmo_points_v2": 467.2031,
+        "pixmo_count_v2": 58.9297,
+        "cosyn_point_v2": 126.8477,
+        "lvis_points": 170.4375,
+        "sa1b_points": 394.8164,
+        "pixmo_multi_points_v2": 200.8789,
+    },
+}
+
 
 def apply_v9_phase1_cleanups(
     sources: dict[str, Any],

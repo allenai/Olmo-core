@@ -191,6 +191,9 @@ class MultimodalMixtureConfig(Config):
     (``".\\n\\n"`` becomes three tokens instead of one, ``" 2024"`` becomes ``" 20" "24"`` instead
     of ``" 202" "4"``). Use ``False`` only to resume or reproduce such a run. Evaluation follows
     the value saved in a checkpoint's config, and a saved config without it means ``False``."""
+    add_coord_tokens: bool = False
+    """Register ``<|coord_0|>..<|coord_9|>`` as special tokens (also enabled automatically when
+    any configured source sets ``coord_format="coord_tokens"``)."""
 
     def validate(self):
         """Validate source names and loss targets without opening datasets."""
@@ -225,7 +228,15 @@ class MultimodalMixtureConfig(Config):
         for name in ("eos_token_id", "pad_token_id"):
             if getattr(tokenizer, name) != getattr(self.tokenizer, name):
                 raise ValueError(f"Loaded tokenizer {name} differs from the configured tokenizer")
-        token_ids = prepare_molmo2_tokenizer(tokenizer, model_vocab_size=self.model_vocab_size)
+        use_coord_tokens = self.add_coord_tokens or any(
+            getattr(getattr(src, "dataset", src), "coord_format", None) == "coord_tokens"
+            for src in self.sources.values()
+        )
+        token_ids = prepare_molmo2_tokenizer(
+            tokenizer,
+            model_vocab_size=self.model_vocab_size,
+            add_coord_tokens=use_coord_tokens,
+        )
         return tokenizer, token_ids
 
     def _legacy_auto_tokenizer(self) -> Any:

@@ -65,6 +65,11 @@ IMAGE_SPECIAL_TOKENS = (
     IMAGE_PLACEHOLDER_TOKEN,
 )
 
+# Dedicated single-digit coordinate tokens for v9 pointing (``coord_format="coord_tokens"``).
+# Added after IMAGE_SPECIAL_TOKENS so existing image token IDs stay unchanged; fits inside the
+# 68 remaining padded model-vocabulary rows of dolma2 (100284..100293 < 100352) with no resize.
+COORD_SPECIAL_TOKENS = tuple(f"<|coord_{d}|>" for d in range(10))
+
 
 @dataclass
 class Molmo2TokenIds(Config):
@@ -99,19 +104,27 @@ def prepare_molmo2_tokenizer(
     tokenizer: Any,
     *,
     model_vocab_size: Optional[int] = None,
+    add_coord_tokens: bool = False,
 ) -> Molmo2TokenIds:
     """Add Molmo2 image tokens to ``tokenizer`` and return their resolved IDs.
 
     Existing tokens are retained at their current IDs. New image tokens are appended in
-    :data:`IMAGE_SPECIAL_TOKENS` order. ``<|im_end|>`` must already be supplied by the
-    tokenizer's chat vocabulary; it is not added because changing the chat template is a
-    separate model-format decision.
+    :data:`IMAGE_SPECIAL_TOKENS` order. When ``add_coord_tokens=True``, also appends
+    :data:`COORD_SPECIAL_TOKENS` (``<|coord_0|>..<|coord_9|>``) immediately after the image
+    tokens, fitting inside the padded vocabulary without resizing embeddings. ``<|im_end|>`` must
+    already be supplied by the tokenizer's chat vocabulary; it is not added because changing the
+    chat template is a separate model-format decision.
 
     :param tokenizer: A Hugging Face-compatible tokenizer.
     :param model_vocab_size: Optional fixed embedding-table size. When provided, reject an
         adapted tokenizer that would require resizing model weights.
+    :param add_coord_tokens: When ``True``, register :data:`COORD_SPECIAL_TOKENS` as special tokens.
     """
     tokenizer.add_tokens(list(IMAGE_SPECIAL_TOKENS), special_tokens=True)
+    if add_coord_tokens:
+        # Register coord tokens as regular (non-special) added tokens so inference decoders
+        # (e.g. vLLM / olmo-eval with skip_special_tokens=True) never strip generated coordinates.
+        tokenizer.add_tokens(list(COORD_SPECIAL_TOKENS), special_tokens=False)
 
     vocab = tokenizer.get_vocab()
 
@@ -141,6 +154,8 @@ def prepare_molmo2_tokenizer(
         token_ids.image_placeholder_id,
         token_ids.im_end_turn_id,
     ]
+    if add_coord_tokens:
+        resolved_ids.extend(require_id(tok) for tok in COORD_SPECIAL_TOKENS)
     if len(set(resolved_ids)) != len(resolved_ids):
         raise ValueError(f"Molmo2 special tokens did not resolve to unique IDs: {resolved_ids}")
     if model_vocab_size is not None and (max_token_id := max(vocab.values())) >= model_vocab_size:

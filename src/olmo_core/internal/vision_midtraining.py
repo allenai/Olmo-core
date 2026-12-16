@@ -386,6 +386,10 @@ class MixedMidtrainingRecipeConfig(Config):
     pointing_coord_format: str = "html-v2"
     """Coordinate encoding for all pointing sources (``"html-v2"``, ``"spaced_digits"``, or
     ``"coord_tokens"``)."""
+    splice_before_embedding_norm: bool | None = None
+    """Optional explicit override for ``model.splice_before_embedding_norm`` when loading a
+    pre-field v8 parent checkpoint through ``scaling-ladders`` (whose text config rejects
+    ``--model.splice_before_embedding_norm``)."""
 
 
 @dataclass
@@ -1746,7 +1750,9 @@ def build_config(
     token_ids: Molmo2TokenIds | None = None
     if recipe.parent_checkpoint:
         model = _build_model(parent, text)
-        if (
+        if recipe.splice_before_embedding_norm is not None:
+            model.splice_before_embedding_norm = recipe.splice_before_embedding_norm
+        elif (
             model.connector.pre_norm
             and "splice_before_embedding_norm" not in parent["model"]
             and not any(name == "model.splice_before_embedding_norm" for name, _ in overrides)
@@ -1805,6 +1811,7 @@ def build_config(
         tokenizer_revision=revision,
         tokenizer_cache_dir=recipe.hf_cache_dir,
         model_vocab_size=model.lm.vocab_size,
+        add_coord_tokens=recipe.pointing_coord_format == "coord_tokens",
     )
     assert recipe.connector_lr_scale is not None
     assert recipe.connector_weight_decay is not None
