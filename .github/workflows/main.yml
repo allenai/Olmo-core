@@ -28,7 +28,9 @@ jobs:
   checks:
     name: ${{ matrix.task.name }}
     runs-on: [ubuntu-latest]
-    timeout-minutes: 15
+    # The CPU "Test" task alone takes 12-14 minutes and its post-step cache save about a minute
+    # more, so a 15 minute limit cancels it on any slower runner.
+    timeout-minutes: 25
     env:
       # HF models downloaded by the HF roundtrip tests are cached here across runs
       # (see the "Cache HuggingFace models" step) to avoid re-downloading every run.
