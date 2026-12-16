@@ -182,7 +182,7 @@ V1_SOURCES: Tuple[str, ...] = tuple(
 )
 """v4 sources built exactly as in v1 (only their share changes)."""
 
-PENDING_PORT: Tuple[str, ...] = ("mvp_2d",)
+PENDING_PORT: Tuple[str, ...] = ()
 """Molmo3 sources with no OLMo-core loader yet."""
 
 _GROUP_OF: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
@@ -352,6 +352,20 @@ def build_source_config(
         return _affordance_config(name, max_sequence_length=max_sequence_length, **common)
     if name in FRAME_SOURCES:
         return _frames_config(name, max_sequence_length=max_sequence_length, **common)
+    if name == "mvp_2d":
+        # Release MVP legs use the normal multi-image path (8 crops per view, at most 8 views)
+        # and the group weight 0.2 * 2.284 (the config's default); the 3-D legs are excluded.
+        from olmo_core.data.multimodal.multi_view_point import (
+            MultiViewPoint2DMixtureDatasetConfig,
+        )
+
+        return MultiViewPoint2DMixtureDatasetConfig(
+            max_crops=8,
+            max_images=8,
+            loss_token_weighting="none",
+            max_sequence_length=max_sequence_length,
+            **common,
+        )
     if name == "spatial_corpus_v3":
         from olmo_core.data.multimodal.spatial_corpus_v3 import SpatialCorpusV3DatasetConfig
 
