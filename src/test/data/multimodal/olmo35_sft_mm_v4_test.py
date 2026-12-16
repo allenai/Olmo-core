@@ -66,11 +66,22 @@ def test_ocr_replay_follows_stage1_loss_shares():
 
 
 def test_expected_examples_needs_every_mean():
+    partial = {name: 1000.0 for name in v4.SOURCES[1:]}
     with pytest.raises(ValueError, match="mean-token measurement"):
-        v4.expected_examples()
+        v4.expected_examples(mean_tokens=partial)
     means = {name: 1000.0 for name in v4.SOURCES}
     examples = v4.expected_examples(1e9, mean_tokens=means)
     assert sum(examples.values()) == pytest.approx(1e6)
+
+
+def test_every_source_is_measured():
+    assert v4.missing_mean_tokens() == ()
+    assert set(v4.MEAN_LOSS_WEIGHTS) == set(v4.SOURCES)
+    examples = v4.expected_examples(v4.C18_DOSE_TOKENS)
+    assert sum(n * v4.MEAN_TOKENS[name] for name, n in examples.items()) == pytest.approx(
+        v4.C18_DOSE_TOKENS
+    )
+    assert v4.visual_loss_mass() > 0
 
 
 @pytest.mark.parametrize("name", [n for n in v4.SOURCES if n not in v4.PENDING_PORT])

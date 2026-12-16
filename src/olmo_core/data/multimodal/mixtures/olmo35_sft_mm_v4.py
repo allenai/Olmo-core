@@ -262,13 +262,116 @@ _GROUP_OF: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 GROUPS: Dict[str, str] = {name: group for group, names in _GROUP_OF for name in names}
 """Each source's group, for reporting."""
 
-MEAN_TOKENS: Dict[str, float] = {name: v1.MEAN_TOKENS[name] for name in V1_SOURCES}
-"""Mean tokens per example in the olmo35 layout (128 rows per source, seed 0). The v1 sources
-carry v1's measurement; every other source must be measured with
-``src/scripts/olmo35_sft_mm_probe.py`` before :func:`expected_examples` can run."""
+_V4_MEAN_TOKENS: Dict[str, float] = {
+    "dv_qa": 1120.3,  # n=400
+    "figure_qa": 1190.8,  # n=400
+    "plot_qa": 6974.7,  # n=400
+    "cosyn_chart_exp": 1963.4,  # n=400
+    "cosyn_document": 1383.0,  # n=400
+    "cosyn_table_exp": 1910.7,  # n=400
+    "cosyn_diagram_exp": 1810.9,  # n=400
+    "cosyn_music_exp": 1534.3,  # n=400
+    "cosyn_chemical_exp": 1390.4,  # n=400
+    "cosyn_math_exp": 1474.1,  # n=400
+    "pixmo_points_v2": 1614.4,  # n=400
+    "pixmo_count_v2": 1501.4,  # n=400
+    "cosyn_point_v2": 1660.6,  # n=400
+    "gui_syn_points": 2796.0,  # n=400
+    "pixmo_multi_points_v2": 2970.9,  # n=800
+    "mvp_2d": 2689.3,  # n=1000
+    "spatial_corpus_v3": 1641.8,  # n=1000
+    "er_robopoint": 860.5,  # n=400
+    "er_refspatial": 1605.8,  # n=400
+    "er_spatial_qa": 854.8,  # n=600
+    "er_traces": 1077.6,  # n=400
+    "affordance_hova": 992.9,  # n=400
+    "affordance_reasonaff": 845.5,  # n=400
+    "er_fit_yesno": 854.9,  # n=400
+    "er_dopoints_mcq": 1147.9,  # n=400
+    "robovqa_star_frames": 3414.6,  # n=400
+    "egoplan_frames": 3202.7,  # n=400
+    "evud_frames": 3585.3,  # n=500
+    "star_frames": 3490.4,  # n=500
+    "olmocr_documents": 1769.0,  # n=600
+    "olmocr_books": 1747.9,  # n=600
+    "olmocr_loc_transcripts": 1410.5,  # n=600
+    "olmocr_national_archives": 1382.3,  # n=600
+    "text_rich_chart": 1329.3,  # n=400
+    "text_rich_diagram": 1364.4,  # n=400
+    "text_rich_doc": 1394.6,  # n=400
+    "text_rich_graphic": 1055.8,  # n=400
+    "text_rich_table": 1425.0,  # n=400
+    "textocr": 1173.3,  # n=400
+    "nvidia_synth_en": 1264.3,  # n=400
+    "synth_receipts_en": 1209.0,  # n=400
+}
+"""Mean tokens per example of the non-v1 sources: the full encoded example in the ``olmo35``
+layout, image tokens included, as v1 measured it. Measured 2026-12-16 with
+``src/scripts/olmo35_sft_mm_probe.py --mixture v4`` (n random rows per source as listed, seed 0,
+epoch 0, the text SFT tokenizer ``allenai/dolma2-tokenizer-olmo35@8b97170`` with the think tags
+promoted). The pointing sources include :data:`POINTING_HIGH_RES` and CoSyn's audit filter.
+EVUD and STAR were measured on the rows whose frames were extracted at the time (about 19% and
+14%, from uniformly strided extraction shards; every example is 8 frames, 3,280 image tokens).
+Receipt ``/weka/oe-training-default/jasonr/mmsft-v4-data/probe-v4/probe.json``."""
 
-MEAN_LOSS_WEIGHTS: Dict[str, float] = {name: v1.MEAN_LOSS_WEIGHTS[name] for name in V1_SOURCES}
-"""Mean summed loss weight per example, same probe and coverage as :data:`MEAN_TOKENS`."""
+_V4_MEAN_LOSS_WEIGHTS: Dict[str, float] = {
+    "dv_qa": 36.65,
+    "figure_qa": 39.57,
+    "plot_qa": 836.08,
+    "cosyn_chart_exp": 458.63,
+    "cosyn_document": 58.89,
+    "cosyn_table_exp": 444.87,
+    "cosyn_diagram_exp": 346.1,
+    "cosyn_music_exp": 269.09,
+    "cosyn_chemical_exp": 281.32,
+    "cosyn_math_exp": 393.68,
+    "pixmo_points_v2": 59.35,
+    "pixmo_count_v2": 6.96,
+    "cosyn_point_v2": 16.7,
+    "gui_syn_points": 67.53,
+    "pixmo_multi_points_v2": 27.84,
+    "mvp_2d": 24.37,
+    "spatial_corpus_v3": 20.73,
+    "er_robopoint": 4.09,
+    "er_refspatial": 38.67,
+    "er_spatial_qa": 5.24,
+    "er_traces": 8.23,
+    "affordance_hova": 6.96,
+    "affordance_reasonaff": 7.7,
+    "er_fit_yesno": 4.28,
+    "er_dopoints_mcq": 3.0,
+    "robovqa_star_frames": 9.24,
+    "egoplan_frames": 6.07,
+    "evud_frames": 52.86,
+    "star_frames": 15.74,
+    "olmocr_documents": 684.23,
+    "olmocr_books": 512.47,
+    "olmocr_loc_transcripts": 250.15,
+    "olmocr_national_archives": 276.45,
+    "text_rich_chart": 185.72,
+    "text_rich_diagram": 211.4,
+    "text_rich_doc": 268.34,
+    "text_rich_graphic": 163.39,
+    "text_rich_table": 269.87,
+    "textocr": 56.99,
+    "nvidia_synth_en": 200.38,
+    "synth_receipts_en": 160.59,
+}
+"""Mean summed ``loss_masks`` per example (the mixture's ``mean_loss_weight``) of the non-v1
+sources, same probe as :data:`_V4_MEAN_TOKENS`."""
+
+MEAN_TOKENS: Dict[str, float] = {
+    **{name: v1.MEAN_TOKENS[name] for name in V1_SOURCES},
+    **_V4_MEAN_TOKENS,
+}
+"""Mean tokens per example in the olmo35 layout for every v4 source: the v1 sources carry v1's
+128-row measurement (2026-11-11), the rest :data:`_V4_MEAN_TOKENS` (2026-12-16)."""
+
+MEAN_LOSS_WEIGHTS: Dict[str, float] = {
+    **{name: v1.MEAN_LOSS_WEIGHTS[name] for name in V1_SOURCES},
+    **_V4_MEAN_LOSS_WEIGHTS,
+}
+"""Mean summed loss weight per example, same probes and coverage as :data:`MEAN_TOKENS`."""
 
 
 def missing_mean_tokens(mean_tokens: Optional[Mapping[str, float]] = None) -> Tuple[str, ...]:
