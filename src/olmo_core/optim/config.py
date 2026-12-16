@@ -247,7 +247,10 @@ class OptimConfig(Config, Registrable, Generic[Opt], metaclass=ABCMeta):
                     group[LR_FIELD] = move_to_device(torch.tensor(lr), self.device)
                 else:
                     group[LR_FIELD] = lr
-                group.setdefault(INITIAL_LR_FIELD, lr)
+                # A tensor LR is updated in place by the scheduler.
+                group.setdefault(
+                    INITIAL_LR_FIELD, lr.clone() if isinstance(lr, torch.Tensor) else lr
+                )
 
             for k in self.fixed_fields:
                 if k in group:

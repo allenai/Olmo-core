@@ -1,18 +1,22 @@
 import math
 import warnings
+from types import SimpleNamespace
 from typing import List, Tuple, Type
 
 import pytest
+import torch
 
 import olmo_core.optim.scheduler as scheduler_module
 from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.optim import (
     WSDS,
+    AdamWConfig,
     ConstantWithWarmup,
     CosWithWarmup,
     ExponentialScheduler,
     InvSqrtWithWarmup,
     LinearWithWarmup,
+    OptimGroupOverride,
     PowerLR,
     SequentialScheduler,
 )
@@ -36,6 +40,32 @@ def test_constant_with_warmup():
     assert scheduler.get_lr(initial_lr, 3_000, max_steps) == 10.0
     assert scheduler.get_lr(initial_lr, 5_000, max_steps) == 10.0
     assert scheduler.get_lr(initial_lr, 10_000, max_steps) == 10.0
+
+
+@pytest.mark.parametrize("build_from_config", [False, True])
+def test_tensor_lr_warmup_keeps_base_lr(build_from_config):
+    model = torch.nn.Linear(2, 2, bias=False)
+    lr = torch.tensor(0.01)
+    if build_from_config:
+        optimizer = AdamWConfig(
+            group_overrides=[OptimGroupOverride(params=["weight"], opts={"lr": lr})]
+        ).build(model)
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+    group = optimizer.param_groups[0]
+    live_lr = group["lr"]
+    scheduler = ConstantWithWarmup(warmup=4)
+    trainer = SimpleNamespace(max_steps=5, global_step=0)
+
+    actual = []
+    for step in range(1, 6):
+        trainer.global_step = step
+        scheduler.set_lr(group, trainer)
+        actual.append(float(group["lr"]))
+        assert group["lr"] is live_lr
+
+    assert actual == pytest.approx([0.0025, 0.005, 0.0075, 0.01, 0.01])
+    assert float(group["initial_lr"]) == pytest.approx(0.01)
 
 
 def test_linear_with_warmup():
