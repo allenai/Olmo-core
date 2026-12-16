@@ -154,9 +154,13 @@ def main(
             callback.config = config.as_config_dict()
             break
 
-    # If we have a load path set and there is no checkpoint in the save folder, load the
-    # checkpoint from the load path.
-    if not trainer.no_checkpoints and not trainer.maybe_load_checkpoint() and config.load_path:
+    # Resume from the save folder with full state, as Trainer.fit() does.
+    # Use the experiment load path only when the save folder has no checkpoint.
+    if (
+        not trainer.no_checkpoints
+        and not trainer.maybe_load_checkpoint(load_trainer_state=True, load_optim_state=True)
+        and config.load_path
+    ):
         log.info(
             f"Loading checkpoint from {config.load_path} since no checkpoints were found in the save folder..."
         )
