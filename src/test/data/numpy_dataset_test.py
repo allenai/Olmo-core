@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from olmo_core.data import (
+    DataCollator,
     LongDocStrategy,
     NumpyFSLDataset,
     NumpyFSLDatasetConfig,
@@ -30,6 +31,7 @@ from olmo_core.data.types import NumpyDatasetDType
 from olmo_core.data.utils import (
     get_document_indices,
     get_document_lengths,
+    get_labels,
     write_document_indices,
 )
 from olmo_core.io import get_file_size
@@ -989,6 +991,41 @@ def test_numpy_packed_fsl_dataset_use_array_if_local_not_served_from_stale_cache
     # Same work_dir, so the caches from the run above are present. The metadata boundaries must
     # still be honored rather than the stale packing cache being reused.
     assert prepare(False) == len(data)
+
+
+@pytest.mark.parametrize("with_label_mask", [False, True])
+def test_packed_document_labels(tmp_path: Path, with_label_mask: bool):
+    # The first document has an internal EOS, and ends without a terminator.
+    source = tmp_path / "tokens.npy"
+    np.array([11, 0, 12, 21, 22, 0], dtype=np.uint16).tofile(source)
+    with gzip.open(source.with_suffix(".csv.gz"), "wt") as stream:
+        stream.write("0,3\n3,6\n")
+    masks = tmp_path / "masks.npy"
+    np.array([True, True, False, True, True, True]).tofile(masks)
+    config = NumpyPackedFSLDatasetConfig(
+        paths=[str(source)],
+        tokenizer=TokenizerConfig(vocab_size=32, pad_token_id=31, eos_token_id=0),
+        sequence_length=8,
+        dtype=NumpyDatasetDType.uint16,
+        use_array_if_local=False,
+        label_mask_paths=[str(masks)] if with_label_mask else None,
+        work_dir=str(tmp_path / "work"),
+    )
+    default = config.build()
+    default.prepare()
+    collate = DataCollator(pad_token_id=31)
+    continuous = get_labels(collate([default[0]]))
+    assert continuous.tolist() == [
+        [0, -100 if with_label_mask else 12, 21, 22, 0, -100, -100, -100]
+    ]
+
+    config.mask_cross_document_targets = True
+    independent = config.build()
+    independent.prepare()
+    expected = continuous.clone()
+    expected[0, 2] = -100
+    assert get_labels(collate([independent[0]])).tolist() == expected.tolist()
+    assert independent.fingerprint != default.fingerprint
 
 
 def test_numpy_packed_fsl_dataset_doc_lens_follow_metadata_boundaries(tmp_path: Path):
