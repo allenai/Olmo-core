@@ -169,6 +169,14 @@ class OLMoDDPOptimizerConfig(Config):
     The number of standard deviations above the mean loss to skip a step.
     """
 
+    skip_spike_steps: bool = True
+    """
+    When ``True``, skip optimizer updates whose loss or gradient norm exceeds
+    ``sigma_factor`` standard deviations above the rolling mean. Set ``False`` to disable
+    statistical spike skipping (e.g., on heterogeneous multimodal batches) while keeping
+    optional non-finite gradient skipping active.
+    """
+
     max_grad_norm: float = 1.0
 
     use_distributed: bool = True
@@ -501,6 +509,7 @@ class OLMoDDPOptimizer:
         weight_decay: float = 1e-2,
         rolling_interval_length: int = 128,
         sigma_factor: int = 6,
+        skip_spike_steps: bool = True,
         max_grad_norm: float = 1.0,
         dtype: Optional[Union[torch.dtype, DType]] = None,
         device: Optional[torch.device] = None,
@@ -564,6 +573,7 @@ class OLMoDDPOptimizer:
 
         self.rolling_interval_length = rolling_interval_length
         self.sigma_factor = sigma_factor
+        self.skip_spike_steps = skip_spike_steps
         self._losses: List[torch.Tensor] = []
         self._grad_norms: List[torch.Tensor] = []
         self._device: Optional[torch.device] = device
@@ -576,6 +586,9 @@ class OLMoDDPOptimizer:
         self.main_grad_dtype = torch.float32
 
         self._step_skipped: Optional[torch.Tensor] = None
+        self._step_skipped_nonfinite: Optional[torch.Tensor] = None
+        self._step_skipped_loss_spike: Optional[torch.Tensor] = None
+        self._step_skipped_grad_spike: Optional[torch.Tensor] = None
         self.do_not_shard_tensor_smaller_than = do_not_shard_tensor_smaller_than
         # MultiGroupDDP owns normal-parameter gradient synchronization. Its
         # default is all-reduce, and the opt-in reduce-scatter path still enters
@@ -1008,6 +1021,21 @@ class OLMoDDPOptimizer:
             return self._step_skipped
         else:
             return torch.tensor(0.0)
+
+    @property
+    def step_skipped_nonfinite(self) -> torch.Tensor:
+        val: Optional[torch.Tensor] = getattr(self, "_step_skipped_nonfinite", None)
+        return val if val is not None else torch.tensor(0.0)
+
+    @property
+    def step_skipped_loss_spike(self) -> torch.Tensor:
+        val: Optional[torch.Tensor] = getattr(self, "_step_skipped_loss_spike", None)
+        return val if val is not None else torch.tensor(0.0)
+
+    @property
+    def step_skipped_grad_spike(self) -> torch.Tensor:
+        val: Optional[torch.Tensor] = getattr(self, "_step_skipped_grad_spike", None)
+        return val if val is not None else torch.tensor(0.0)
 
     def normal_params_with_sharded_optimizer_state(self) -> set[torch.nn.Parameter]:
         """Return normal model parameters whose FP32 main state is sharded.
@@ -2048,20 +2076,28 @@ class OLMoDDPOptimizer:
         The tensor can be used within the optimizer's step computation to essentially skip a step
         without a host-device sync.
         """
-        if len(self._losses) < max(2, self.rolling_interval_length // 2):
-            return move_to_device(torch.tensor(1.0), self.device)
+        target_device = self._losses[-1].device if self._losses else self.device
+        if not self.skip_spike_steps or len(self._losses) < max(
+            2, self.rolling_interval_length // 2
+        ):
+            zero = torch.zeros((), device=target_device)
+            self._step_skipped_loss_spike = zero
+            self._step_skipped_grad_spike = zero
+            return torch.ones((), device=target_device)
 
         loss_std, loss_mean = torch.std_mean(torch.stack(self._losses[:-1]))
         assert self.latest_loss is not None
+        loss_ok = (self.latest_loss - loss_mean) <= self.sigma_factor * loss_std
+        self._step_skipped_loss_spike = (~loss_ok).float()
         if self._grad_norms:
             assert self.latest_grad_norm is not None
             grad_norm_std, grad_norm_mean = torch.std_mean(torch.stack(self._grad_norms[:-1]))
-            step_factor = torch.logical_and(
-                (self.latest_loss - loss_mean) <= self.sigma_factor * loss_std,
-                (self.latest_grad_norm - grad_norm_mean) <= self.sigma_factor * grad_norm_std,
-            )
+            grad_ok = (self.latest_grad_norm - grad_norm_mean) <= self.sigma_factor * grad_norm_std
+            self._step_skipped_grad_spike = (~grad_ok).float()
+            step_factor = torch.logical_and(loss_ok, grad_ok)
         else:
-            step_factor = (self.latest_loss - loss_mean) <= self.sigma_factor * loss_std
+            self._step_skipped_grad_spike = torch.zeros_like(self._step_skipped_loss_spike)
+            step_factor = loss_ok
 
         return step_factor.float()
 

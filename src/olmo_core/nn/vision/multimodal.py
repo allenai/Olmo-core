@@ -137,6 +137,22 @@ class MultimodalLMConfig(Config):
     an attention LM keeps the mask path.
     """
 
+    bidirectional_image_attention: bool = True
+    """
+    Allow each contiguous image span to attend bidirectionally within itself in softmax
+    attention blocks (including Full-Attention layers of hybrid KDA+Attn models in
+    ``document_mode``). Recorded in saved checkpoint configs so evaluation matches the
+    checkpoint's training attention pattern.
+    """
+
+    splice_before_embedding_norm: bool = False
+    """
+    When ``True``, splice projected image features into ``<im_patch>`` positions before applying
+    ``lm.embed_scale`` and ``lm.embedding_norm``. Defaults to ``False`` so checkpoints saved
+    before this field existed retain post-norm splicing; fresh vision stacks
+    (:meth:`molmo2_vision_stack`) and v8 recipes set ``True``.
+    """
+
     loss_chunk_size: int = 4096
     """
     Tokens scored per chunk by the OLMoDDP model's weighted loss, so that a micro-batch's
@@ -160,6 +176,7 @@ class MultimodalLMConfig(Config):
         connector_mlp_hidden_size: int,
         response_residual_dropout: float = 0.0,
         image_patch_token_id: int = IM_PATCH_ID,
+        connector_pre_norm: bool = False,
         **kwargs,
     ) -> "MultimodalLMConfig":
         """
@@ -211,6 +228,7 @@ class MultimodalLMConfig(Config):
                 pooling_attention_mask=True,
                 projector_type=ImageProjectorType.mlp,
                 mlp_hidden_size=connector_mlp_hidden_size,
+                pre_norm=connector_pre_norm,
             ),
             image_patch_token_id=image_patch_token_id,
             vit_layers=(24, 18),
@@ -220,25 +238,38 @@ class MultimodalLMConfig(Config):
 
     @classmethod
     def molmo2_vision_stack(
-        cls, lm: TransformerConfig, *, image_patch_token_id: int, **kwargs
+        cls,
+        lm: TransformerConfig,
+        *,
+        image_patch_token_id: int,
+        connector_pre_norm: bool = True,
+        splice_before_embedding_norm: bool = True,
+        **kwargs,
     ) -> "MultimodalLMConfig":
         """
         Molmo2's vision tower and connector around an already-built language model.
 
         The vision encoder and the connector are those of :meth:`molmo2_4B` (SigLIP2-SO400M/14
         truncated to 25 blocks, two-layer attention-pooling connector with a 9,728-wide MLP),
-        with the connector projecting into ``lm.d_model``. This is the configuration for
-        aligning a vision tower to a language model from another checkpoint; the connector
-        is freshly initialised rather than loaded from a Molmo2 checkpoint.
+        with connector pre-norm and pre-norm splicing enabled by default and the connector
+        projecting into ``lm.d_model``. This is the configuration for aligning a vision tower
+        to a language model from another checkpoint; the connector is freshly initialised
+        rather than loaded from a Molmo2 checkpoint.
 
         :param lm: The already-built language-model config.
         :param image_patch_token_id: The token id in ``lm``'s vocabulary that marks image
             patch positions.
+        :param connector_pre_norm: Enable RMSNorm pre-norm on the freshly initialised connector
+            (default ``True``).
+        :param splice_before_embedding_norm: Splice projected image features before
+            ``lm.embed_scale`` and ``lm.embedding_norm`` (default ``True``).
         """
         return cls._molmo2_like(
             lm,
             connector_mlp_hidden_size=9728,
             image_patch_token_id=image_patch_token_id,
+            connector_pre_norm=connector_pre_norm,
+            splice_before_embedding_norm=splice_before_embedding_norm,
             **kwargs,
         )
 
@@ -407,6 +438,7 @@ class MultimodalLM(nn.Module):
         self._document_mode: Optional[bool] = cfg.document_mode
         self._recurrent_mixers: Optional[bool] = None
         self._emo_routers: Optional[bool] = None
+        self._lm_structure_cache: Optional[Tuple[List[nn.Module], List[str], List[int]]] = None
         self.sync_vit_crops: bool = cfg.sync_vit_crops
         # Set by the train module through `set_crop_balance_group`.
         self._crop_balance_group: Optional[dist.ProcessGroup] = None
@@ -819,6 +851,209 @@ class MultimodalLM(nn.Module):
             barrier()
         return image_features  # (total_valid, d)
 
+    def embed_and_splice(
+        self,
+        input_ids: torch.Tensor,
+        image_features: Optional[torch.Tensor] = None,
+        *,
+        input_ids_host: Optional[torch.Tensor] = None,
+        tie_image_features: bool = False,
+    ) -> torch.Tensor:
+        """Embed ``input_ids`` and splice projected ``image_features`` at ``<im_patch>`` tokens.
+
+        Applies ``lm.embed_scale`` and ``lm.embedding_norm`` after splicing when
+        :attr:`MultimodalLMConfig.splice_before_embedding_norm` is ``True``, or before splicing
+        when ``False`` (default).
+        """
+        assert (
+            self.lm.embeddings is not None
+        ), "MultimodalLM requires the LM to have an embedding table"
+        device = input_ids.device
+        emb = self.lm.embeddings
+
+        def _full(weight: torch.Tensor) -> torch.Tensor:
+            return weight.full_tensor() if isinstance(weight, DTensor) else weight
+
+        def _apply_scale_and_norm(x: torch.Tensor) -> torch.Tensor:
+            if self.lm.embed_scale is not None:
+                x = x * self.lm.embed_scale
+            if self.lm.embedding_norm is not None:
+                x = self.lm.embedding_norm(x)
+            return x
+
+        if isinstance(emb, SplitVocabEmbedding):
+            # Image-special token IDs live in the *extra* block, so the lookup spans both.
+            emb_weight = torch.cat([_full(emb.weight), _full(emb.extra_weight)], dim=0)
+        else:
+            emb_weight = _full(emb.weight)
+        h = F.embedding(input_ids, emb_weight, padding_idx=emb.padding_idx)
+        if not self.cfg.splice_before_embedding_norm:
+            h = _apply_scale_and_norm(h)
+
+        if image_features is not None:
+            if tie_image_features:
+                # Keep vision/connector collectives in lockstep on all-text microbatches.
+                h = h + 0.0 * image_features.sum().to(h.dtype)
+            image_features = image_features.to(device)
+            ids = input_ids_host if input_ids_host is not None else input_ids
+            positions = (ids.view(-1) == self.cfg.image_patch_token_id).nonzero().squeeze(1)
+            n_patches_in_seq = positions.numel()
+            n_features = image_features.shape[0]
+            if n_patches_in_seq != n_features:
+                raise ValueError(
+                    f"Number of <im_patch> tokens in input_ids ({n_patches_in_seq}) does not "
+                    f"match the number of projected image features ({n_features}). The data "
+                    f"preprocessor must insert exactly one <im_patch> per pooled feature."
+                )
+            if n_features > 0:
+                d = h.shape[-1]
+                h = h.contiguous()
+                flat = h.view(-1, d)
+                flat.index_add_(
+                    0, positions.to(device), image_features.reshape(-1, d).to(flat.dtype)
+                )
+
+        if self.cfg.splice_before_embedding_norm:
+            h = _apply_scale_and_norm(h)
+        return h
+
+    def _lm_structure(self) -> Tuple[List[nn.Module], List[str], List[int]]:
+        """Cache static LM attention modules, unsupported branch mixers, and KDA conv sizes."""
+        if self._lm_structure_cache is None:
+            from olmo_core.nn.attention import Attention
+            from olmo_core.nn.attention.base import SequenceMixer
+            from olmo_core.nn.attention.kda import KimiDeltaAttention
+
+            attn_modules: List[nn.Module] = []
+            unsupported: set[str] = set()
+            conv_sizes: set[int] = set()
+            for m in self.lm.modules():
+                if isinstance(m, Attention):
+                    attn_modules.append(m)
+                elif isinstance(m, SequenceMixer):
+                    if isinstance(m, KimiDeltaAttention):
+                        conv_sizes.add(m.conv_size)
+                    else:
+                        unsupported.add(type(m).__name__)
+            self._lm_structure_cache = (attn_modules, sorted(unsupported), sorted(conv_sizes))
+        return self._lm_structure_cache
+
+    def _resolve_attention_plan(
+        self,
+        *,
+        device: torch.device,
+        document_mode: bool,
+        has_branches: bool,
+        token_type_ids: Optional[torch.Tensor],
+    ) -> Tuple[bool, bool, bool, bool]:
+        """Validate attention backends and determine FlexAttention / dense-mask dispatch flags."""
+        from olmo_core.nn.attention import NormalizedAttention
+        from olmo_core.nn.attention.backend import (
+            FlexAttentionBackend,
+            TorchAttentionBackend,
+        )
+
+        attn_modules, _, _ = self._lm_structure()
+        backends = [m.backend for m in attn_modules if getattr(m, "backend", None) is not None]
+        has_normalized_attn = any(isinstance(m, NormalizedAttention) for m in attn_modules)
+
+        # Pure-attention Flex models always use FlexAttention; hybrid document-mode models
+        # dual-dispatch attention blocks only when image spans or sibling branches require a mask.
+        use_flex_attn = not document_mode and any(
+            isinstance(b, FlexAttentionBackend) for b in backends
+        )
+        if use_flex_attn and has_normalized_attn:
+            raise OLMoConfigurationError(
+                "NormalizedAttention does not support FlexAttention block masks; "
+                "use the 'torch' attention backend for multimodal masking."
+            )
+        if any(isinstance(b, FlexAttentionBackend) and b.window_size != (-1, -1) for b in backends):
+            raise OLMoConfigurationError(
+                "MultimodalLM builds one shared FlexAttention block mask without a sliding "
+                "window, so LMs with sliding-window flex layers are not supported yet (those "
+                "layers would silently attend over the full context)."
+            )
+        if use_flex_attn and not all(isinstance(b, FlexAttentionBackend) for b in backends):
+            raise OLMoConfigurationError(
+                "MultimodalLM does not support mixing FlexAttention with other attention "
+                "backends across blocks: the flex block mask and the dense or/and masks are "
+                "mutually exclusive, so the non-flex blocks would silently lose packed-example "
+                "isolation and bidirectional image attention."
+            )
+
+        hybrid_bidir_image = False
+        hybrid_needs_mask = False
+        hybrid_use_dense = False
+        has_image_tokens = (
+            self.cfg.bidirectional_image_attention
+            and token_type_ids is not None
+            and bool((token_type_ids != 0).any())
+        )
+        if document_mode and attn_modules and (has_branches or has_image_tokens):
+            shared_compat = all(
+                b.window_size == (-1, -1) and not b.dropout_p and not b.cp_enabled for b in backends
+            ) and all(
+                getattr(m, "sinks", None) is None and getattr(m, "kv_cache_manager", None) is None
+                for m in attn_modules
+            )
+            can_flex = not has_normalized_attn and shared_compat
+            can_dense = shared_compat and all(
+                isinstance(b, TorchAttentionBackend) for b in backends
+            )
+            if can_flex:
+                # CPU FlexAttention does not support backward; fall back to dense SDPA on CPU.
+                hybrid_use_dense = device.type == "cpu" and can_dense
+            elif has_normalized_attn and can_dense:
+                # NormalizedAttention rejects FlexAttention BlockMasks but supports dense or/and masks.
+                hybrid_use_dense = True
+            else:
+                reason = (
+                    "Sibling-branch packing" if has_branches else "Bidirectional image attention"
+                )
+                raise ValueError(
+                    f"{reason} with hybrid attention layers requires attention blocks "
+                    "without normalized attention (unless using the 'torch' backend), "
+                    "sliding windows, dropout, sinks, KV caching, or context parallelism"
+                )
+            hybrid_needs_mask = True
+            hybrid_bidir_image = has_image_tokens
+        return use_flex_attn, hybrid_needs_mask, hybrid_use_dense, hybrid_bidir_image
+
+    @staticmethod
+    def _build_dense_masks(
+        *,
+        batch_size: int,
+        seq_len: int,
+        device: torch.device,
+        image_span_ids: Optional[torch.Tensor],
+        subsegment_ids: Optional[torch.Tensor],
+        example_ids: Optional[torch.Tensor],
+        fallback_all_ones: bool,
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Build dense ``(B, 1, S, S)`` ``or_mask`` and ``and_mask`` for Torch SDPA."""
+        or_mask: Optional[torch.Tensor] = None
+        and_mask: Optional[torch.Tensor] = None
+        if image_span_ids is not None:
+            or_mask = (
+                (image_span_ids[:, :, None] > 0)
+                & (image_span_ids[:, :, None] == image_span_ids[:, None, :])
+            ).unsqueeze(1)
+
+        seg_rule: Optional[torch.Tensor] = None
+        if subsegment_ids is not None:
+            seg = subsegment_ids.to(device)
+            seg_rule = seg[:, :, None] <= seg[:, None, :]
+        if example_ids is not None:
+            eid = example_ids.to(device)
+            same_example = eid[:, :, None] == eid[:, None, :]
+            combined = same_example & seg_rule if seg_rule is not None else same_example
+            and_mask = combined.unsqueeze(1)
+        elif seg_rule is not None:
+            and_mask = seg_rule.unsqueeze(1)
+        elif fallback_all_ones:
+            and_mask = torch.ones(batch_size, 1, seq_len, seq_len, dtype=torch.bool, device=device)
+        return or_mask, and_mask
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -937,69 +1172,40 @@ class MultimodalLM(nn.Module):
             # sequence is one causal stream, so nothing is masked, bounded or positioned.
             subsegment_ids = position_ids = example_ids = token_type_ids = None
 
-        # Choose the mask representation from the LM's actual attention backend (not the
-        # environment), so a mismatched OLMO2_FLEX_ATTN can never silently drop the masks.
-        from olmo_core.nn.attention.backend import FlexAttentionBackend
-
-        backends = [m.backend for m in self.lm.modules() if getattr(m, "backend", None) is not None]
-        # Document mode (recurrent-mixer LMs) passes document lengths, never a flex mask.
-        use_flex_attn = not document_mode and any(
-            isinstance(b, FlexAttentionBackend) for b in backends
+        (
+            use_flex_attn,
+            hybrid_needs_mask,
+            hybrid_use_dense,
+            hybrid_bidir_image,
+        ) = self._resolve_attention_plan(
+            device=device,
+            document_mode=document_mode,
+            has_branches=False,
+            token_type_ids=token_type_ids,
         )
-        if any(isinstance(b, FlexAttentionBackend) and b.window_size != (-1, -1) for b in backends):
-            raise OLMoConfigurationError(
-                "MultimodalLM builds one shared FlexAttention block mask without a sliding "
-                "window, so LMs with sliding-window flex layers are not supported yet (those "
-                "layers would silently attend over the full context)."
-            )
-        if use_flex_attn and not all(isinstance(b, FlexAttentionBackend) for b in backends):
-            raise OLMoConfigurationError(
-                "MultimodalLM does not support mixing FlexAttention with other attention "
-                "backends across blocks: the flex block mask and the dense or/and masks are "
-                "mutually exclusive, so the non-flex blocks would silently lose packed-example "
-                "isolation and bidirectional image attention."
-            )
-        or_mask: Optional[torch.Tensor] = None
-        and_mask: Optional[torch.Tensor] = None
-        flex_attn_block_mask = None
+
+        image_span_ids: Optional[torch.Tensor] = None
+        if (
+            self.cfg.bidirectional_image_attention
+            and token_type_ids is not None
+            and (not document_mode or hybrid_bidir_image)
+        ):
+            eid_dev = example_ids.to(device) if example_ids is not None else None
+            image_span_ids = image_span_ids_from_token_types(token_type_ids.to(device), eid_dev)
+
         flex_mask_kwargs: Optional[dict] = None
-        if use_flex_attn:
+        if use_flex_attn or (hybrid_needs_mask and not hybrid_use_dense):
             B, S = input_ids.shape
-            flex_is_image = token_type_ids.to(device) != 0 if token_type_ids is not None else None
-            flex_subseg = subsegment_ids.to(device) if subsegment_ids is not None else None
-            flex_eid = example_ids.to(device) if example_ids is not None else None
             flex_mask_kwargs = dict(
                 B=B,
                 S=S,
                 device=device,
-                is_image=flex_is_image,
-                subsegment_ids=flex_subseg,
-                example_id=flex_eid,
+                image_span_id=image_span_ids,
+                subsegment_ids=subsegment_ids.to(device) if subsegment_ids is not None else None,
+                example_id=example_ids.to(device) if example_ids is not None else None,
             )
 
-        # Compute LM token embeddings with any configured scale / norm. We embed here
-        # (rather than inside ``self.lm``) so image features can be spliced in below.
-        # Under FSDP the embedding weight is a sharded ``DTensor`` that only the LM's own
-        # forward would unshard, so gather it to a full tensor for the lookup (a no-op for
-        # DDP / single-GPU where the weight is already a plain tensor).
-        emb = self.lm.embeddings
-
-        def _full(weight: torch.Tensor) -> torch.Tensor:
-            return weight.full_tensor() if isinstance(weight, DTensor) else weight
-
-        if isinstance(emb, SplitVocabEmbedding):
-            # The image-special token IDs live in the *extra* block, so the lookup must span
-            # both parameters — `emb.weight` alone covers only the base vocab. Gradients still
-            # reach both blocks through the concatenation.
-            emb_weight = torch.cat([_full(emb.weight), _full(emb.extra_weight)], dim=0)
-        else:
-            emb_weight = _full(emb.weight)
-        h = F.embedding(input_ids, emb_weight, padding_idx=emb.padding_idx)
-        if self.lm.embed_scale is not None:
-            h = h * self.lm.embed_scale
-        if self.lm.embedding_norm is not None:
-            h = self.lm.embedding_norm(h)
-
+        # Compute LM token embeddings and splice projected image features.
         if images is not None and encoded_image_features is not None:
             raise ValueError("Pass either `images` or `encoded_image_features`, not both")
 
@@ -1009,40 +1215,19 @@ class MultimodalLM(nn.Module):
                 raise ValueError("`pooled_patches_idx` is required when `images` is provided")
             image_features = self.encode_images(images, pooled_patches_idx, image_crop_counts)
 
-            # Tie the connector output into the autograd graph on *every* forward that ran
-            # the vision path, even when no rows are spliced below (e.g. an all-text
-            # microbatch handed a dummy zero crop by the collator). This adds exactly 0 to
-            # the activations but keeps the connector's FSDP reduce-scatter — and the vision
-            # all-gather — firing on every rank each step, so collectives stay in lockstep
-            # across ranks regardless of how text-only vs image examples are distributed.
-            h = h + 0.0 * image_features.sum().to(h.dtype)
-
-        is_image_patch: Optional[torch.Tensor] = None
-        if image_features is not None:
-            # Splice into LM embeddings at every <im_patch> position. The positions are found
-            # on the host copy of the ids when there is one, so nothing waits on the device.
-            image_features = image_features.to(device)
-            ids = input_ids_host if input_ids_host is not None else input_ids
-            positions = (ids.view(-1) == self.cfg.image_patch_token_id).nonzero().squeeze(1)
-            n_patches_in_seq = positions.numel()
-            n_features = image_features.shape[0]
-            if n_patches_in_seq != n_features:
-                raise ValueError(
-                    f"Number of <im_patch> tokens in input_ids ({n_patches_in_seq}) does not "
-                    f"match the number of projected image features ({n_features}). The data "
-                    f"preprocessor must insert exactly one <im_patch> per pooled feature."
-                )
-            d = h.shape[-1]
-            # ``.contiguous()`` guards against a non-contiguous ``h`` (e.g. from a fused
-            # embedding_norm), for which ``.view()`` would raise. ``flat`` is a view of
-            # the contiguous ``h``, so the in-place add below propagates back into ``h``.
-            h = h.contiguous()
-            flat = h.view(-1, d)
-            flat.index_add_(0, positions.to(device), image_features.reshape(-1, d).to(flat.dtype))
-            if self._collect_input_diagnostics:
-                is_image_patch = input_ids.view(-1) == self.cfg.image_patch_token_id
+        h = self.embed_and_splice(
+            input_ids,
+            image_features,
+            input_ids_host=input_ids_host,
+            tie_image_features=images is not None,
+        )
 
         if self._collect_input_diagnostics:
+            is_image_patch = (
+                input_ids.view(-1) == self.cfg.image_patch_token_id
+                if image_features is not None
+                else None
+            )
             valid_tokens = torch.ones_like(input_ids, dtype=torch.bool)
             if token_type_ids is not None:
                 valid_tokens = valid_tokens & (token_type_ids.to(device) == 0)
@@ -1055,28 +1240,26 @@ class MultimodalLM(nn.Module):
                 )
 
         # Build flex BlockMask after vision so the mask is not resident during ViT.
+        flex_attn_block_mask = None
         if flex_mask_kwargs is not None:
+            from olmo_core.nn.attention.backend import FlexAttentionBackend
+
             flex_attn_block_mask = FlexAttentionBackend.build_block_mask_from_vectors(
                 **flex_mask_kwargs
             )
 
-        if not use_flex_attn and not document_mode:
-            # Dense (B, S, S) masks for the torch SDPA backend only.
-            if token_type_ids is not None:
-                is_image = token_type_ids.to(device) != 0  # (B, S)
-                or_mask = (is_image[:, :, None] & is_image[:, None, :]).unsqueeze(1)
-
-            seg_rule: Optional[torch.Tensor] = None
-            if subsegment_ids is not None:
-                seg = subsegment_ids.to(device)
-                seg_rule = seg[:, :, None] <= seg[:, None, :]
-            if example_ids is not None:
-                eid = example_ids.to(device)
-                same_example = eid[:, :, None] == eid[:, None, :]
-                combined = same_example & seg_rule if seg_rule is not None else same_example
-                and_mask = combined.unsqueeze(1)
-            elif seg_rule is not None:
-                and_mask = seg_rule.unsqueeze(1)
+        or_mask: Optional[torch.Tensor] = None
+        and_mask: Optional[torch.Tensor] = None
+        if (not use_flex_attn and not document_mode) or hybrid_use_dense:
+            or_mask, and_mask = self._build_dense_masks(
+                batch_size=input_ids.shape[0],
+                seq_len=input_ids.shape[1],
+                device=device,
+                image_span_ids=image_span_ids,
+                subsegment_ids=subsegment_ids,
+                example_ids=example_ids,
+                fallback_all_ones=hybrid_use_dense,
+            )
 
         if position_ids is not None:
             position_ids = position_ids.to(device)
@@ -1094,6 +1277,7 @@ class MultimodalLM(nn.Module):
             and_mask=and_mask,
             flex_attn_block_mask=flex_attn_block_mask,
             position_ids=position_ids,
+            image_span_ids=image_span_ids,
             response_logits_only=response_logits_only,
             response_mask=response_mask,
             drop_mask=drop_mask,
@@ -1129,6 +1313,25 @@ def _crop_counts(pooled_patches_idx: torch.Tensor, n_patches: int) -> List[int]:
     """
     max_idx = pooled_patches_idx.reshape(pooled_patches_idx.shape[0], -1).amax(dim=1)
     return torch.where(max_idx >= 0, max_idx // n_patches + 1, torch.zeros_like(max_idx)).tolist()
+
+
+def image_span_ids_from_token_types(
+    token_type_ids: torch.Tensor, example_ids: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """Number each contiguous non-zero image-token span ``1, 2, ...`` per row; text gets ``0``.
+
+    Isolates bidirectional image attention within each image block (e.g. each page of a multi-page
+    PDF or each packed example) while keeping global+local crops of the same image in one span.
+    """
+    is_img = token_type_ids != 0
+    starts = is_img.clone()
+    if is_img.shape[1] > 1:
+        same_run = is_img[:, 1:] & is_img[:, :-1]
+        if example_ids is not None:
+            same_run = same_run & (example_ids[:, 1:] == example_ids[:, :-1])
+        starts[:, 1:] = is_img[:, 1:] & (~same_run)
+    span_ids = starts.to(torch.long).cumsum(dim=1)
+    return torch.where(is_img, span_ids, torch.zeros_like(span_ids))
 
 
 def has_sibling_branches(

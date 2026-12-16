@@ -40,6 +40,7 @@ import torch.distributed as dist
 from olmo_core.config import DType
 from olmo_core.distributed.utils import get_rank, get_world_size
 from olmo_core.exceptions import OLMoConfigurationError
+from olmo_core.nn.vision.molmo2_tokens import IM_PATCH_ID
 
 from ..data_loader import DataLoaderBase, DataLoaderConfig
 from .batch_prefetch import BatchPrefetcher, BatchPrefetchStats, BatchProcessPrefetcher
@@ -47,12 +48,14 @@ from .collator import MultimodalCollator
 from .packing import (
     _select_buffered_pack_indices,
     example_crop_count,
+    is_at_token_capacity,
     iter_dynamic_packs,
     iter_packs,
     pack_examples,
 )
 from .prefetch import prefetch_map
 from .rng import make_random_state
+from .sft_common import track_row_skips
 
 if TYPE_CHECKING:
     from .alignment import MultimodalDatasetMixture
@@ -163,6 +166,8 @@ class MixtureDataLoaderConfig(DataLoaderConfig["MixtureDataLoader"]):
         if pad_token_id is None:
             raise OLMoConfigurationError("The tokenizer must define a pad or EOS token")
 
+        token_ids = getattr(dataset, "token_ids", None)
+        image_patch_token_id = getattr(token_ids, "im_patch_id", IM_PATCH_ID)
         return MixtureDataLoader(
             dataset.datasets,
             dataset.weights,
@@ -172,6 +177,7 @@ class MixtureDataLoaderConfig(DataLoaderConfig["MixtureDataLoader"]):
                 batch_metadata=self.batch_metadata,
                 image_dtype=self.image_dtype.as_pt() if self.image_dtype is not None else None,
                 compact_images=self.compact_images,
+                image_patch_token_id=image_patch_token_id,
             ),
             work_dir=self.work_dir,
             global_batch_size=self.global_batch_size,
@@ -250,7 +256,7 @@ class _OrderedExampleStream(Iterator[Tuple[ExampleRef, Dict[str, Any]]]):
             self.refs_consumed += 1
             if error is None:
                 assert example is not None
-                self.loader._consecutive_data_errors = 0
+                self.loader._on_example_loaded(example)
                 return ref, example
             self.loader._handle_data_error(ref, error)
 
@@ -292,11 +298,7 @@ class _BufferedPackingIterator(Iterator[Dict[str, Any]]):
             ref, example = next(self.example_stream)
             length = len(example["input_ids"])
             crops = example_crop_count(example)
-            token_granularity = max(1, self.seq_len // 512)
-            at_token_capacity = (length + token_granularity - 1) // token_granularity >= (
-                self.seq_len + token_granularity - 1
-            ) // token_granularity
-            if at_token_capacity or crops > self.max_crops_per_pack:
+            if is_at_token_capacity(length, self.seq_len) or crops > self.max_crops_per_pack:
                 self.packs_emitted += 1
                 return pack_examples([example], defer_image_copy=self.defer_image_copy)
             if len(self.buffer) < self.buffer_size:
@@ -510,6 +512,9 @@ class MixtureDataLoader(DataLoaderBase):
         self.max_total_data_errors = max_total_data_errors
         self._consecutive_data_errors = 0
         self._total_data_errors = 0
+        self._total_row_substitutions = 0
+        self._row_substitutions_by_source: Dict[str, int] = {}
+        self._replaying: bool = False
         self._sizes = [len(d) for d in self.datasets]
         self.epoch_instances = epoch_instances or sum(self._sizes)
         self._order: Optional[List[ExampleRef]] = None
@@ -833,8 +838,7 @@ class MixtureDataLoader(DataLoaderBase):
                             "previously consumed packs once for backwards compatibility",
                             packs_to_replay,
                         )
-                    for _ in range(packs_to_replay):
-                        next(packer)
+                        self._replay_packs(packer, packs_to_replay)
                 while True:
                     yield [next(packer) for _ in range(ri)]
             finally:
@@ -849,8 +853,7 @@ class MixtureDataLoader(DataLoaderBase):
         if self.pack:
             rank_refs = self._order[self.dp_rank :: self.dp_world_size]
             gen = self._pack_stream(rank_refs)
-            for _ in range(self.batches_processed * ri):  # resume: replay consumed packs
-                next(gen)
+            self._replay_packs(gen, self.batches_processed * ri)  # resume: replay consumed packs
             for _ in range(self.batches_processed, n_batches):
                 yield [next(gen) for _ in range(ri)]
             return
@@ -862,13 +865,91 @@ class MixtureDataLoader(DataLoaderBase):
             examples = [self._load_example(ref_iter) for _ in range(ri)]
             yield examples
 
+    @property
+    def row_substitution_counts(self) -> Dict[str, int]:
+        """Per-source internal row-substitution counts for batches consumed on this rank.
+
+        Persisted in :meth:`state_dict` and accumulated across checkpoint resumes.
+        """
+        consumed = self._prefetch_consumed_state
+        if consumed is not None:
+            if "groups" in consumed:
+                totals: Dict[str, int] = {}
+                for group_state in consumed["groups"].values():
+                    for name, count in (
+                        group_state.get("row_substitutions_by_source") or {}
+                    ).items():
+                        totals[name] = totals.get(name, 0) + int(count)
+                return totals
+            return {
+                str(k): int(v)
+                for k, v in (consumed.get("row_substitutions_by_source") or {}).items()
+            }
+        if self._group_loaders:
+            totals = {}
+            for loader in self._group_loaders.values():
+                for name, count in loader.row_substitution_counts.items():
+                    totals[name] = totals.get(name, 0) + count
+            return totals
+        return dict(self._row_substitutions_by_source)
+
+    @property
+    def total_row_substitutions(self) -> int:
+        """Total internal row substitutions across all sources for batches consumed on this rank.
+
+        Persisted in :meth:`state_dict` and accumulated across checkpoint resumes.
+        """
+        consumed = self._prefetch_consumed_state
+        if consumed is not None:
+            if "groups" in consumed:
+                return sum(
+                    int(group_state.get("total_row_substitutions", 0))
+                    for group_state in consumed["groups"].values()
+                )
+            return int(consumed.get("total_row_substitutions", 0))
+        if self._group_loaders:
+            return sum(loader.total_row_substitutions for loader in self._group_loaders.values())
+        return self._total_row_substitutions
+
+    def _replay_packs(self, stream: Iterator[Any], count: int) -> None:
+        """Fast-forward ``count`` previously consumed packs on resume without recounting telemetry."""
+        if count <= 0:
+            return
+        saved_consecutive_errors = self._consecutive_data_errors
+        saved_total_errors = self._total_data_errors
+        self._consecutive_data_errors = 0
+        self._total_data_errors = 0
+        self._replaying = True
+        try:
+            for _ in range(count):
+                next(stream)
+        finally:
+            self._replaying = False
+            self._consecutive_data_errors = saved_consecutive_errors
+            self._total_data_errors = saved_total_errors
+
+    def _on_example_loaded(self, example: Dict[str, Any]) -> None:
+        self._consecutive_data_errors = 0
+        skips = int(example.pop("_row_substitutions", 0))
+        if skips <= 0 or self._replaying:
+            return
+        source = str(example.get("_source_name", "<unknown>"))
+        self._total_row_substitutions += skips
+        self._row_substitutions_by_source[source] = (
+            self._row_substitutions_by_source.get(source, 0) + skips
+        )
+
     def _try_load_example(self, ref) -> Dict[str, Any]:
         src_idx, example_idx, source_epoch = ref
         dataset = self.datasets[src_idx]
         get = getattr(dataset, "get", None) if self.continuous_stream else None
-        ex = get(example_idx, source_epoch) if get is not None else dataset[example_idx]
+        with track_row_skips() as get_skips:
+            ex = get(example_idx, source_epoch) if get is not None else dataset[example_idx]
+        skips = get_skips()
         out = dict(ex)
         out["_source_name"] = self.dataset_names[src_idx]
+        if skips > 0:
+            out["_row_substitutions"] = skips
         return out
 
     def _try_load_ref(self, ref: ExampleRef) -> LoadedExample:
@@ -965,7 +1046,7 @@ class MixtureDataLoader(DataLoaderBase):
             ref = next(ref_iter)
             try:
                 out = self._try_load_example(ref)
-                self._consecutive_data_errors = 0
+                self._on_example_loaded(out)
                 return out
             except Exception as error:
                 self._handle_data_error(ref, error)
@@ -990,7 +1071,7 @@ class MixtureDataLoader(DataLoaderBase):
                 ref, example, error = next(results)
                 if error is None:
                     assert example is not None
-                    self._consecutive_data_errors = 0
+                    self._on_example_loaded(example)
                     yield example
                 else:
                     self._handle_data_error(ref, error)
@@ -1222,6 +1303,8 @@ class MixtureDataLoader(DataLoaderBase):
             "seed": self.seed,
             "consecutive_data_errors": self._consecutive_data_errors,
             "total_data_errors": self._total_data_errors,
+            "total_row_substitutions": self._total_row_substitutions,
+            "row_substitutions_by_source": dict(self._row_substitutions_by_source),
         }
         if self._active_packer is not None:
             state["packing_state"] = self._buffered_packing_state(self._active_packer)
@@ -1284,10 +1367,15 @@ class MixtureDataLoader(DataLoaderBase):
         self.seed = state_dict.get("seed", self.seed)
         self._consecutive_data_errors = state_dict.get("consecutive_data_errors", 0)
         self._total_data_errors = state_dict.get("total_data_errors", 0)
+        self._total_row_substitutions = int(state_dict.get("total_row_substitutions", 0))
+        self._row_substitutions_by_source = {
+            str(k): int(v) for k, v in (state_dict.get("row_substitutions_by_source") or {}).items()
+        }
         self._packing_state = state_dict.get("packing_state")
 
     def reset(self):
         super().reset()
         self._packing_state = None
+        self._replaying = False
         for loader in self._group_loaders.values():
             loader.reset()

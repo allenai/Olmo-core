@@ -57,7 +57,7 @@ _CORRECTION_URL_PREFIX = (
 
 
 def _open_images(paths) -> List[Image.Image]:
-    return [Image.open(p).convert("RGB") for p in paths]
+    return [Image.open(p) for p in paths]
 
 
 class _MultiImageSftDataset:
@@ -301,9 +301,14 @@ class PixMoMultiPointsDataset(_MultiImageSftDataset):
 
     def _format_row(self, row_idx: int, rng: np.random.RandomState) -> Dict[str, Any]:
         ex = dict(self._data[int(row_idx)])
-        ex["style"] = rng.choice(list(self.config.styles))
-        ex["image"] = list(ex["images"])
+        limit = self.config.max_images
+        images = list(ex["images"])[:limit]
+        ex["style"] = str(rng.choice(list(self.config.styles)))
+        ex["image"] = images
+        for key in ("labels", "normalized_labels", "points", "counts", "masks"):
+            if key in ex and isinstance(ex[key], list):
+                ex[key] = ex[key][:limit]
         ex["point_scale"] = 100
         ex["clip_points"] = True
-        ex["metadata"] = dict(image_paths=ex["images"])
+        ex["metadata"] = dict(image_paths=images)
         return ex

@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -41,6 +41,7 @@ __all__ = [
     "greedy_pack_indices",
     "iter_packs",
     "example_has_images",
+    "is_at_token_capacity",
     "select_subset_2d_knapsack",
     "PackingConstraint",
     "DynamicPacker",
@@ -108,6 +109,43 @@ def greedy_pack_indices(
     return groups
 
 
+def _top_off_pack(
+    selected: List[int],
+    lens_1: Sequence[int],
+    lens_2: Sequence[int],
+    max_1: int,
+    max_2: int,
+    obj_vals: Sequence[float],
+) -> List[int]:
+    """Greedily fill unquantized capacity left over from DP ceiling rounding."""
+    rem_1 = max_1 - sum(lens_1[i] for i in selected)
+    rem_2 = max_2 - sum(lens_2[i] for i in selected)
+    if rem_1 <= 0:
+        return selected
+    chosen = set(selected)
+    candidates = [
+        i
+        for i in range(len(lens_1))
+        if i not in chosen and lens_1[i] <= rem_1 and lens_2[i] <= rem_2
+    ]
+    if not candidates:
+        return selected
+    candidates.sort(key=lambda i: (-obj_vals[i], i))
+    out = list(selected)
+    for i in candidates:
+        if lens_1[i] <= rem_1 and lens_2[i] <= rem_2:
+            out.append(i)
+            rem_1 -= lens_1[i]
+            rem_2 -= lens_2[i]
+    return out
+
+
+def is_at_token_capacity(length: int, seq_len: int) -> bool:
+    """Return whether ``length`` reaches quantized token capacity for ``seq_len``."""
+    granularity = max(1, seq_len // 512)
+    return (length + granularity - 1) // granularity >= seq_len // granularity
+
+
 def _select_buffered_pack_indices(
     lengths: Sequence[int],
     crop_counts: Sequence[int],
@@ -115,32 +153,28 @@ def _select_buffered_pack_indices(
     max_crops_per_pack: int,
     image_weight: float = 1.0,
 ) -> List[int]:
-    """Select one pack with Molmo2's two-constraint dynamic program."""
+    """Select one pack with Molmo2's two-constraint dynamic program plus exact top-off."""
     if not np.isfinite(image_weight) or image_weight < 0:
         raise ValueError("image_weight must be finite and non-negative")
     token_granularity = max(1, seq_len // 512)
-    token_values = np.asarray(
-        [(int(n) + token_granularity - 1) // token_granularity for n in lengths],
-        dtype=np.int64,
-    )
-    crop_values = np.asarray(crop_counts, dtype=np.int64)
-    # The released 2,560-token recipe is evenly divisible by this granularity and therefore
-    # matches Molmo2 exactly. For custom unaligned lengths, floor division is deliberately
-    # conservative so quantization can never select a pack whose real tokens exceed seq_len.
+    crop_granularity = max(1, max_crops_per_pack // 256)
+    token_values = [(int(n) + token_granularity - 1) // token_granularity for n in lengths]
+    crop_values = [(int(c) + crop_granularity - 1) // crop_granularity for c in crop_counts]
+    # Floor division is conservative so quantization can never select a pack exceeding capacity.
     max_tokens = seq_len // token_granularity
+    max_crops = max_crops_per_pack // crop_granularity
 
     # Match Molmo2's objective: useful text tokens plus weighted image crops. Stage 1 uses
     # image_weight=1 while Stage 2 uses image_weight=30.
-    objective = np.asarray(lengths, dtype=np.float32) + (
-        crop_values.astype(np.float32) * float(image_weight)
-    )
-    return select_subset_2d_knapsack(
-        token_values.tolist(),
-        crop_values.tolist(),
+    objective = [float(n) + float(c) * float(image_weight) for n, c in zip(lengths, crop_counts)]
+    selected = select_subset_2d_knapsack(
+        token_values,
+        crop_values,
         max_tokens,
-        max_crops_per_pack,
-        objective.tolist(),
+        max_crops,
+        objective,
     )
+    return _top_off_pack(selected, lengths, crop_counts, seq_len, max_crops_per_pack, objective)
 
 
 def _pop_buffered_pack(
@@ -223,6 +257,17 @@ def pack_examples(
                 next_document += 1
             document_parts.append(ids)
         out["document_ids"] = np.concatenate(document_parts, axis=0)
+
+    if any("router_token_mask" in ex for ex in examples):
+        out["router_token_mask"] = np.concatenate(
+            [
+                np.asarray(ex["router_token_mask"], dtype=np.bool_)
+                if "router_token_mask" in ex
+                else np.ones(len(ex["input_ids"]), dtype=np.bool_)
+                for ex in examples
+            ],
+            axis=0,
+        )
 
     if any("_source_name" in ex for ex in examples):
         out["pack_source_names"] = [ex.get("_source_name", "?") for ex in examples]
@@ -315,14 +360,8 @@ def iter_packs(
         for ex in examples:
             length = len(ex["input_ids"])
             crops = example_crop_count(ex)
-            token_granularity = max(1, seq_len // 512)
-            at_token_capacity = (length + token_granularity - 1) // token_granularity >= (
-                seq_len + token_granularity - 1
-            ) // token_granularity
-            # Preserve the existing handling of an individually oversized example. Stage-1
-            # datasets are bounded by these constraints, but emitting alone is safer than
-            # allowing an invalid item to stall an infinite stream.
-            if at_token_capacity or crops > max_crops_per_pack:
+            # Emit individually oversized or at-capacity examples directly.
+            if is_at_token_capacity(length, seq_len) or crops > max_crops_per_pack:
                 yield pack_examples([ex], defer_image_copy=defer_image_copy)
                 continue
             if len(buffer) < buffer_size:
@@ -374,8 +413,7 @@ def iter_packs(
 # ---------------------------------------------------------------------------
 
 
-# The DP table of :func:`select_subset_2d_knapsack`, kept by each thread that packs (about
-# 400 MB at a 65K sequence's buffer).
+# Per-thread reusable DP buffers for :func:`select_subset_2d_knapsack`.
 _knapsack_tables = threading.local()
 
 
@@ -386,7 +424,7 @@ def select_subset_2d_knapsack(
     max_i: int,
     obj_vals: Sequence[float],
 ) -> List[int]:
-    """Vectorized 2D knapsack dynamic-program solver (mm_olmo's, with its table reused).
+    """Vectorized 2D knapsack dynamic-program solver (2D running DP + bool backtrack table).
 
     Selects the subset of items maximizing ``sum(obj_vals)`` subject to
     ``sum(t_values) <= max_t`` and ``sum(i_values) <= max_i``.
@@ -394,42 +432,60 @@ def select_subset_2d_knapsack(
     :returns: selected indices (descending).
     """
     M = len(t_values)
+    if M == 0:
+        return []
+    eff_t = min(max_t, sum(t_values))
+    eff_i = min(max_i, sum(i_values))
 
-    # DP table with quantized dimensions, reused across calls: row 0 stays zero and every later
-    # row is overwritten before it is read. A fresh table each time (400 MB for 384 examples
-    # of a 65K sequence with 512 crops) is mostly page faults.
-    shape = (M + 1, max_t + 1, max_i + 1)
-    dp = getattr(_knapsack_tables, "dp", None)
-    if dp is None or dp.shape != shape:
-        dp = _knapsack_tables.dp = np.zeros(shape, dtype=np.float32)
+    # Reused thread-local 2D DP frontier and bool backtrack table (grow-only to avoid realloc churn).
+    t_cap, i_cap = eff_t + 1, eff_i + 1
+    dp_buf = getattr(_knapsack_tables, "dp", None)
+    if dp_buf is None or dp_buf.shape[0] < t_cap or dp_buf.shape[1] < i_cap:
+        new_t = max(t_cap, dp_buf.shape[0] if dp_buf is not None else 0)
+        new_i = max(i_cap, dp_buf.shape[1] if dp_buf is not None else 0)
+        dp_buf = _knapsack_tables.dp = np.empty((new_t, new_i), dtype=np.float32)
+    dp = dp_buf[:t_cap, :i_cap]
+    dp.fill(0.0)
 
-    for item in range(1, M + 1):
-        t_val_q = t_values[item - 1]
-        i_val_q = i_values[item - 1]
-        obj_val = obj_vals[item - 1]
+    take_buf = getattr(_knapsack_tables, "take", None)
+    if (
+        take_buf is None
+        or take_buf.shape[0] < M
+        or take_buf.shape[1] < t_cap
+        or take_buf.shape[2] < i_cap
+    ):
+        new_m = max(M, take_buf.shape[0] if take_buf is not None else 0)
+        new_t = max(t_cap, take_buf.shape[1] if take_buf is not None else 0)
+        new_i = max(i_cap, take_buf.shape[2] if take_buf is not None else 0)
+        take_buf = _knapsack_tables.take = np.empty((new_m, new_t, new_i), dtype=np.bool_)
+    take = take_buf[:M, :t_cap, :i_cap]
 
-        # Copy previous layer.
-        dp[item] = dp[item - 1]
-
-        # Vectorized update where the item can fit.
-        if t_val_q <= max_t and i_val_q <= max_i:
-            take_val = dp[item - 1, : max_t + 1 - t_val_q, : max_i + 1 - i_val_q] + obj_val
-            dp[item, t_val_q:, i_val_q:] = np.maximum(dp[item, t_val_q:, i_val_q:], take_val)
+    for item in range(M):
+        t_val_q = t_values[item]
+        i_val_q = i_values[item]
+        obj_val = float(obj_vals[item])
+        take_layer = take[item]
+        if t_val_q <= eff_t and i_val_q <= eff_i:
+            if t_val_q:
+                take_layer[:t_val_q, :] = False
+            if i_val_q:
+                take_layer[t_val_q:, :i_val_q] = False
+            take_val = dp[: t_cap - t_val_q, : i_cap - i_val_q] + np.float32(obj_val)
+            cur = dp[t_val_q:, i_val_q:]
+            better = take_val > cur
+            take_layer[t_val_q:, i_val_q:] = better
+            np.copyto(cur, take_val, where=better)
+        else:
+            take_layer.fill(False)
 
     # Backtrack to find the solution.
     selected_indices: List[int] = []
-    t_rem_q, i_rem_q = max_t, max_i
-    for item in range(M, 0, -1):
-        t_val_q = t_values[item - 1]
-        i_val_q = i_values[item - 1]
-        if (
-            t_val_q <= t_rem_q
-            and i_val_q <= i_rem_q
-            and dp[item, t_rem_q, i_rem_q] != dp[item - 1, t_rem_q, i_rem_q]
-        ):
-            selected_indices.append(item - 1)
-            t_rem_q -= t_val_q
-            i_rem_q -= i_val_q
+    t_rem_q, i_rem_q = eff_t, eff_i
+    for item in range(M - 1, -1, -1):
+        if take[item, t_rem_q, i_rem_q]:
+            selected_indices.append(item)
+            t_rem_q -= t_values[item]
+            i_rem_q -= i_values[item]
     return selected_indices
 
 
@@ -458,7 +514,7 @@ class PackingConstraint:
         return (val + self.granularity - 1) // self.granularity
 
     def get_quantized_max_len(self) -> int:
-        return self.get_quantized_value(self.max_len)
+        return self.max_len // self.granularity
 
 
 class DynamicPacker:
@@ -486,83 +542,73 @@ class DynamicPacker:
         self.max_buffer_size = max_buffer_size
         self.constraints = list(constraints)
         self.pack_fn = pack_fn or pack_examples
-        # Parallel lists: quantized lens per constraint, objective values, examples.
-        self._buffer: List[Dict[str, np.ndarray]] = []
-        self._buffer_qlens: List[Dict[str, int]] = []
-        self._buffer_values: List[float] = []
+        # Entries: (example, (len1, len2), (qlen1, qlen2), value).
+        self._items: List[
+            Tuple[Dict[str, np.ndarray], Tuple[int, int], Tuple[int, int], float]
+        ] = []
 
     def __len__(self) -> int:
-        return len(self._buffer)
+        return len(self._items)
 
-    def _quantized_lens_and_value(self, example):
-        qlens: Dict[str, int] = {}
-        value = 0.0
-        for c in self.constraints:
-            if c.key in example:
-                n = len(example[c.key])
-                qlens[c.key] = c.get_quantized_value(n)
-                value += n * c.weight
-            else:
-                qlens[c.key] = 0
-        return qlens, value
+    def _measure(
+        self, example: Dict[str, np.ndarray]
+    ) -> Tuple[Tuple[int, int], Tuple[int, int], float]:
+        c1, c2 = self.constraints
+        n1 = len(example[c1.key]) if c1.key in example else 0
+        n2 = len(example[c2.key]) if c2.key in example else 0
+        q1 = c1.get_quantized_value(n1) if n1 else 0
+        q2 = c2.get_quantized_value(n2) if n2 else 0
+        return (n1, n2), (q1, q2), n1 * c1.weight + n2 * c2.weight
+
+    def _select_indices(self) -> List[int]:
+        c1, c2 = self.constraints
+        values = [item[3] for item in self._items]
+        indices = select_subset_2d_knapsack(
+            [item[2][0] for item in self._items],
+            [item[2][1] for item in self._items],
+            c1.get_quantized_max_len(),
+            c2.get_quantized_max_len(),
+            values,
+        )
+        return _top_off_pack(
+            indices,
+            [item[1][0] for item in self._items],
+            [item[1][1] for item in self._items],
+            c1.max_len,
+            c2.max_len,
+            values,
+        )
+
+    def _pop_pack(self, indices: List[int]) -> Dict[str, np.ndarray]:
+        out = self.pack_fn([self._items[i][0] for i in sorted(indices)])
+        for ix in sorted(indices, reverse=True):
+            self._items.pop(ix)
+        return out
 
     def __call__(self, example: Dict[str, np.ndarray]) -> Optional[Dict[str, np.ndarray]]:
         """Offer one example; returns a finished pack or ``None`` (buffered)."""
-        for c in self.constraints:
-            n = len(example[c.key]) if c.key in example else 0
-            at_capacity = c.get_quantized_value(n) >= c.get_quantized_max_len()
-            over_capacity = n > c.max_len
-            if (c.allow_shortcut and at_capacity) or over_capacity:
-                # Already fills (or exceeds) a capacity on its own — emit alone.
+        lens, qlens, value = self._measure(example)
+        for c, n, q in zip(self.constraints, lens, qlens):
+            if (c.allow_shortcut and q >= c.get_quantized_max_len()) or n > c.max_len:
                 return self.pack_fn([example])
 
-        qlens, value = self._quantized_lens_and_value(example)
-        if len(self._buffer) < self.max_buffer_size:
-            self._buffer.append(example)
-            self._buffer_qlens.append(qlens)
-            self._buffer_values.append(value)
+        entry = (example, lens, qlens, value)
+        if len(self._items) < self.max_buffer_size:
+            self._items.append(entry)
             return None
 
-        # Buffer full: solve over the buffered examples, emit the best-fitting subset.
-        c1, c2 = self.constraints
-        indices = select_subset_2d_knapsack(
-            [q[c1.key] for q in self._buffer_qlens],
-            [q[c2.key] for q in self._buffer_qlens],
-            c1.get_quantized_max_len(),
-            c2.get_quantized_max_len(),
-            self._buffer_values,
-        )
-        if len(indices) == 0:
+        indices = self._select_indices()
+        if not indices:
             raise RuntimeError("No indices returned by select_subset_2d_knapsack")
-
-        out = self.pack_fn([self._buffer[i] for i in sorted(indices)])
-        for ix in sorted(indices, reverse=True):
-            self._buffer.pop(ix)
-            self._buffer_qlens.pop(ix)
-            self._buffer_values.pop(ix)
-        self._buffer.append(example)
-        self._buffer_qlens.append(qlens)
-        self._buffer_values.append(value)
+        out = self._pop_pack(indices)
+        self._items.append(entry)
         return out
 
     def flush(self) -> Iterator[Dict[str, np.ndarray]]:
         """Drain the buffer (finite streams / end of epoch)."""
-        c1, c2 = self.constraints
-        while self._buffer:
-            indices = select_subset_2d_knapsack(
-                [q[c1.key] for q in self._buffer_qlens],
-                [q[c2.key] for q in self._buffer_qlens],
-                c1.get_quantized_max_len(),
-                c2.get_quantized_max_len(),
-                self._buffer_values,
-            )
-            if not indices:  # nothing fits (shouldn't happen; be safe)
-                indices = [len(self._buffer) - 1]
-            yield self.pack_fn([self._buffer[i] for i in sorted(indices)])
-            for ix in sorted(indices, reverse=True):
-                self._buffer.pop(ix)
-                self._buffer_qlens.pop(ix)
-                self._buffer_values.pop(ix)
+        while self._items:
+            indices = self._select_indices() or [len(self._items) - 1]
+            yield self._pop_pack(indices)
 
 
 def iter_dynamic_packs(
@@ -579,8 +625,8 @@ def iter_dynamic_packs(
 
     mm_olmo stage-2 uses ``PackingConfig(buffer_size=48, image_weight=30,
     shortcut_max_len_images=False)`` with capacities = (sequence length, per-sequence
-    crop capacity) and quantization ``(seq_len // 512, 1)``. Text-only examples pack
-    together with image examples.
+    crop capacity) and quantization ``(seq_len // 512, max(1, max_crops // 256))``. Text-only
+    examples pack together with image examples.
 
     :param seq_len: token capacity per pack.
     :param max_crops_per_pack: crop capacity per pack. Use the max crops a single
@@ -594,7 +640,13 @@ def iter_dynamic_packs(
         buffer_size,
         [
             PackingConstraint("input_ids", seq_len, True, text_weight, max(1, seq_len // 512)),
-            PackingConstraint("images", max_crops_per_pack, False, image_weight, 1),
+            PackingConstraint(
+                "images",
+                max_crops_per_pack,
+                False,
+                image_weight,
+                max(1, max_crops_per_pack // 256),
+            ),
         ],
     )
     for ex in examples:

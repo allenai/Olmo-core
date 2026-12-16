@@ -391,7 +391,8 @@ class TorchAttentionBackend(AttentionBackend):
                 base = torch.ones(q.shape[1], k.shape[1], device=q.device, dtype=torch.bool).tril()
             attn_mask = base & and_mask.to(device=q.device, dtype=torch.bool)
 
-        if any(
+        # Ignore cu_doc_lens when and_mask already encodes document isolation (e.g. hybrid CPU fallback).
+        if and_mask is None and any(
             opt is not None
             for opt in (
                 cu_doc_lens,
@@ -542,15 +543,63 @@ _compiled_flex_attention = None
 def _get_flex_attention(device: torch.device):
     """Return ``flex_attention``, compiled on CUDA (where the fused kernel lives) and
     eager on CPU (compiling FlexAttention on CPU is slow / unnecessary — used only for
-    correctness tests)."""
+    correctness tests) or when already tracing inside an outer ``torch.compile``."""
     from torch.nn.attention.flex_attention import flex_attention
 
-    if device.type != "cuda":
+    if device.type != "cuda" or torch.compiler.is_compiling():
         return flex_attention
     global _compiled_flex_attention
     if _compiled_flex_attention is None:
         _compiled_flex_attention = torch.compile(flex_attention)
     return _compiled_flex_attention
+
+
+def _to_block_sparse(mask_3d: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Convert ``(B, nq, nk)`` bool block mask into FlexAttention ``(num_blocks, indices)``.
+
+    Keeps full trailing width ``nk`` as expected by PyTorch's FlexAttention Triton kernel.
+    """
+    num_blocks = mask_3d.sum(dim=-1, dtype=torch.int32)
+    order = torch.argsort((~mask_3d).to(torch.uint8), dim=-1, stable=True).to(torch.int32)
+    return num_blocks[:, None, :].contiguous(), order[:, None, :, :].contiguous()
+
+
+def run_flex_attention(
+    qkv: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    block_mask: object,
+    *,
+    scale: Optional[float],
+    n_heads: int,
+    n_kv_heads: int,
+    dropout_p: float = 0.0,
+    cp_enabled: bool = False,
+    kv_cache_manager: Optional[KVCacheManager] = None,
+    sinks: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Execute FlexAttention on ``(B, S, H, D)`` Q/K/V tensors with a prebuilt ``BlockMask``."""
+    name = FlexAttentionBackend.__name__
+    if sinks is not None:
+        raise RuntimeError(f"'{name}' doesn't support attention sinks")
+    if isinstance(qkv, torch.Tensor):
+        raise RuntimeError(f"'{name}' doesn't support packed QKV")
+    if kv_cache_manager is not None:
+        raise RuntimeError(f"'{name}' doesn't support KV caching")
+    if dropout_p:
+        raise RuntimeError(f"'{name}' doesn't support attention dropout")
+    if cp_enabled:
+        raise RuntimeError(f"'{name}' doesn't support context parallelism")
+
+    q, k, v = qkv
+    q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    att = _get_flex_attention(q.device)(
+        q,
+        k,
+        v,
+        block_mask=block_mask,
+        scale=scale,
+        enable_gqa=n_heads != n_kv_heads,
+    )
+    return att.transpose(1, 2).contiguous()
 
 
 class FlexAttentionBackend(AttentionBackend):
@@ -606,8 +655,11 @@ class FlexAttentionBackend(AttentionBackend):
         ``(q, kv)`` matrix (which is not ``vmap``-able). Our masks are structured, so the
         vectors are recoverable exactly:
 
-        * ``or_mask[b, q, kv] = is_image[q] & is_image[kv]`` (an outer product), so
-          ``is_image`` is its diagonal.
+        * ``or_mask[b, q, kv]`` marks contiguous bidirectional image spans: each span has
+          ``or_mask[b, p, p] = True`` and ``or_mask[b, p, p - 1] = True`` inside a span, and
+          ``False`` across span boundaries. The running count of span starts recovers
+          per-token ``image_span_id`` (``0`` for non-image tokens, ``1, 2, ...`` per span),
+          preserving multi-image span isolation as well as single-image bidirectional spans.
         * ``and_mask[b, q, kv] = same_example & (seg[q] <= seg[kv])``. ``same_example``
           (block-diagonal, identity within an example, from sequence packing) is
           ``and_mask | and_mask.T`` (within an example one of the two preorder directions
@@ -620,9 +672,21 @@ class FlexAttentionBackend(AttentionBackend):
         For a single unpacked example ``same_example`` is all-true, so ``example_id`` is all
         zero (a no-op) and ``seg_code`` reduces to the plain subsegment rank.
         """
-        is_image = None
+        image_span_id = None
         if or_mask is not None:
-            is_image = or_mask[:, 0].diagonal(dim1=-2, dim2=-1).contiguous()  # (B, S) bool
+            o = or_mask[:, 0]  # (B, S, S) bool
+            is_img = o.diagonal(dim1=-2, dim2=-1)  # (B, S) bool
+            B, S = is_img.shape
+            if S == 0:
+                image_span_id = torch.zeros(B, 0, dtype=torch.int64, device=o.device)
+            else:
+                new_span = is_img.clone()
+                if S > 1:
+                    adj_same = o.diagonal(offset=-1, dim1=-2, dim2=-1)
+                    new_span[:, 1:] = is_img[:, 1:] & (~adj_same)
+                image_span_id = torch.where(
+                    is_img, torch.cumsum(new_span.to(torch.int64), dim=-1), 0
+                ).contiguous()
         seg_code = None
         example_id = None
         if and_mask is not None:
@@ -635,32 +699,33 @@ class FlexAttentionBackend(AttentionBackend):
             if S > 1:
                 adj_same = same.diagonal(offset=-1, dim1=-2, dim2=-1)  # (B, S-1): same[p, p-1]
                 example_id[:, 1:] = torch.cumsum((~adj_same).to(torch.int64), dim=-1)
-        return is_image, seg_code, example_id
+        return image_span_id, seg_code, example_id
 
+    @staticmethod
     def _build_mask_mod(
-        self,
         is_image: Optional[torch.Tensor],
         subsegment_ids: Optional[torch.Tensor],
         seg_code: Optional[torch.Tensor],
         example_id: Optional[torch.Tensor],
+        image_span_id: Optional[torch.Tensor] = None,
+        window_size: Tuple[int, int] = (-1, -1),
     ):
-        ws_left, ws_right = self.window_size
-        has_window = self.window_size != (-1, -1)
+        if image_span_id is None and is_image is not None:
+            image_span_id = is_image.to(torch.long)
+        ws_left, ws_right = window_size
+        has_window = window_size != (-1, -1)
 
         def mask_mod(b, h, q_idx, kv_idx):
             del h
-            # Causal base (+ optional sliding window), matching the dense backend.
             allow = kv_idx <= q_idx
             if has_window:
                 if ws_left >= 0:
                     allow = allow & (q_idx - kv_idx <= ws_left)
                 if ws_right >= 0:
                     allow = allow & (kv_idx - q_idx <= ws_right)
-            # OR the bidirectional image allow-mask onto the base, then AND the subsegment
-            # keep-mask and the packed-example block-diagonal — exactly
-            # `(causal | or_mask) & and_mask` from TorchAttentionBackend.
-            if is_image is not None:
-                allow = allow | (is_image[b, q_idx] & is_image[b, kv_idx])
+            if image_span_id is not None:
+                q_span = image_span_id[b, q_idx]
+                allow = allow | ((q_span > 0) & (q_span == image_span_id[b, kv_idx]))
             if subsegment_ids is not None:
                 allow = allow & (subsegment_ids[b, q_idx] <= subsegment_ids[b, kv_idx])
             elif seg_code is not None:
@@ -678,23 +743,129 @@ class FlexAttentionBackend(AttentionBackend):
         device: torch.device,
         *,
         is_image: Optional[torch.Tensor] = None,
+        image_span_id: Optional[torch.Tensor] = None,
         subsegment_ids: Optional[torch.Tensor] = None,
+        seg_code: Optional[torch.Tensor] = None,
         example_id: Optional[torch.Tensor] = None,
         window_size: Tuple[int, int] = (-1, -1),
+        block_size: int = 128,
     ):
         """Build a :class:`~torch.nn.attention.flex_attention.BlockMask` from O(S) vectors.
 
-        Call once per forward (before the vision encoder) and reuse across all attention
-        layers — matching mm_olmo's ``build_block_mask`` timing and avoiding a peak when
-        ViT activations are already resident.
+        Computes block-level sparsity directly in ``O((S / block_size)^2)`` memory instead of
+        materializing an ``O(S^2)`` boolean tensor. Call once per forward and reuse across
+        attention layers.
         """
-        from torch.nn.attention.flex_attention import create_block_mask
+        from torch.nn.attention.flex_attention import BlockMask
 
-        helper = FlexAttentionBackend(
-            head_dim=1, n_heads=1, n_kv_heads=1, scale=1.0, window_size=window_size
+        if image_span_id is None and is_image is not None:
+            image_span_id = is_image.to(torch.long)
+
+        mask_mod = FlexAttentionBackend._build_mask_mod(
+            None,
+            subsegment_ids,
+            seg_code,
+            example_id,
+            image_span_id=image_span_id,
+            window_size=window_size,
         )
-        mask_mod = helper._build_mask_mod(is_image, subsegment_ids, None, example_id)
-        return create_block_mask(mask_mod, B=B, H=None, Q_LEN=S, KV_LEN=S, device=device)
+
+        nb = (S + block_size - 1) // block_size
+        pad = nb * block_size - S
+
+        def _reshape_blocks(t: torch.Tensor) -> torch.Tensor:
+            if pad:
+                t = torch.cat([t, t[:, -1:].expand(B, pad)], dim=1)
+            return t.view(B, nb, block_size)
+
+        def _interval_overlap(lo: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
+            return (lo[:, :, None] <= hi[:, None, :]) & (lo[:, None, :] <= hi[:, :, None])
+
+        def _uniform_eq(lo: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
+            uniform = lo == hi
+            return uniform[:, :, None] & uniform[:, None, :] & (lo[:, :, None] == lo[:, None, :])
+
+        blk = torch.arange(nb, device=device)
+        causal_partial = blk[None, :] <= blk[:, None]
+        causal_full = blk[None, :] < blk[:, None]
+
+        ws_left, ws_right = window_size
+        if window_size != (-1, -1):
+            blk_min = blk * block_size
+            blk_max = blk_min + (block_size - 1)
+            if ws_left >= 0:
+                causal_partial = causal_partial & (blk_min[:, None] - blk_max[None, :] <= ws_left)
+                causal_full = causal_full & (blk_max[:, None] - blk_min[None, :] <= ws_left)
+            if ws_right >= 0:
+                causal_partial = causal_partial & (blk_min[None, :] - blk_max[:, None] <= ws_right)
+                causal_full = causal_full & (blk_max[None, :] - blk_min[:, None] <= ws_right)
+
+        any_allow = causal_partial[None, :, :].expand(B, nb, nb)
+        all_allow = causal_full[None, :, :].expand(B, nb, nb)
+
+        if image_span_id is not None:
+            img_blk = _reshape_blocks(image_span_id)
+            img_max = img_blk.amax(dim=-1)
+            img_min = img_blk.amin(dim=-1)
+            img_min_pos = torch.where(img_blk > 0, img_blk, torch.iinfo(img_blk.dtype).max).amin(
+                dim=-1
+            )
+            has_img = img_max > 0
+            any_allow = any_allow | (
+                has_img[:, :, None] & has_img[:, None, :] & _interval_overlap(img_min_pos, img_max)
+            )
+            all_allow = all_allow | (
+                (img_min > 0)[:, :, None]
+                & (img_min > 0)[:, None, :]
+                & _uniform_eq(img_min, img_max)
+            )
+
+        seg = subsegment_ids if subsegment_ids is not None else seg_code
+        if seg is not None:
+            seg_blk = _reshape_blocks(seg)
+            seg_min = seg_blk.amin(dim=-1)
+            seg_max = seg_blk.amax(dim=-1)
+            any_allow = any_allow & (seg_min[:, :, None] <= seg_max[:, None, :])
+            all_allow = all_allow & (seg_max[:, :, None] <= seg_min[:, None, :])
+
+        if example_id is not None:
+            # Map negative padding IDs above all non-negative example IDs so trailing boundary
+            # blocks do not overlap earlier example blocks.
+            neg_offset = example_id.amax(dim=-1, keepdim=True).clamp_min(0) + 1
+            eid_sep = torch.where(example_id < 0, neg_offset - example_id, example_id)
+            eid_blk = _reshape_blocks(eid_sep)
+            eid_min = eid_blk.amin(dim=-1)
+            eid_max = eid_blk.amax(dim=-1)
+            any_allow = any_allow & _interval_overlap(eid_min, eid_max)
+            all_allow = all_allow & _uniform_eq(eid_min, eid_max)
+
+        if pad:
+            # The trailing partial tile contains out-of-bounds slots and must run mask_mod.
+            all_allow = all_allow.clone()
+            all_allow[:, -1, :] = False
+            all_allow[:, :, -1] = False
+
+        partial_mask = any_allow & (~all_allow)
+        full_mask = all_allow
+
+        kv_num, kv_idx = _to_block_sparse(partial_mask)
+        full_kv_num, full_kv_idx = _to_block_sparse(full_mask)
+        q_num, q_idx = _to_block_sparse(partial_mask.transpose(-1, -2))
+        full_q_num, full_q_idx = _to_block_sparse(full_mask.transpose(-1, -2))
+
+        return BlockMask(
+            seq_lengths=(S, S),
+            kv_num_blocks=kv_num,
+            kv_indices=kv_idx,
+            full_kv_num_blocks=full_kv_num,
+            full_kv_indices=full_kv_idx,
+            q_num_blocks=q_num,
+            q_indices=q_idx,
+            full_q_num_blocks=full_q_num,
+            full_q_indices=full_q_idx,
+            BLOCK_SIZE=(block_size, block_size),
+            mask_mod=mask_mod,
+        )
 
     def forward(
         self,
@@ -710,25 +881,12 @@ class FlexAttentionBackend(AttentionBackend):
         or_mask: Optional[torch.Tensor] = None,
         and_mask: Optional[torch.Tensor] = None,
         sinks: Optional[torch.Tensor] = None,
-        flex_attn_is_image: Optional[torch.Tensor] = None,
-        flex_attn_subsegment_ids: Optional[torch.Tensor] = None,
-        flex_attn_example_ids: Optional[torch.Tensor] = None,
         flex_attn_block_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from torch.nn.attention.flex_attention import create_block_mask
 
         del local_k_slice
-        if sinks is not None:
-            raise RuntimeError(f"'{self.__class__.__name__}' doesn't support attention sinks")
-        if isinstance(qkv, torch.Tensor):
-            raise RuntimeError(f"'{self.__class__.__name__}' doesn't support packed QKV")
-        if kv_cache_manager is not None:
-            raise RuntimeError(f"'{self.__class__.__name__}' doesn't support KV caching")
-        if self.dropout_p:
-            raise RuntimeError(f"'{self.__class__.__name__}' doesn't support attention dropout")
-        if self.cp_enabled:
-            raise RuntimeError(f"'{self.__class__.__name__}' doesn't support context parallelism")
-        if any(
+        if flex_attn_block_mask is None and any(
             opt is not None
             for opt in (
                 cu_doc_lens,
@@ -740,51 +898,53 @@ class FlexAttentionBackend(AttentionBackend):
             )
         ):
             raise RuntimeError(
-                f"'{self.__class__.__name__}' doesn't support intra-document masking"
+                f"'{self.__class__.__name__}' doesn't support intra-document masking without a BlockMask"
             )
 
-        q, k, v = qkv
-        # PyTorch SDPA-style GQA expansion + (B, S, H, D) -> (B, H, S, D).
-        n_rep = self.n_heads // self.n_kv_heads
-        k = _repeat_kv(k, n_rep)
-        v = _repeat_kv(v, n_rep)
-        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
-
-        B, _, S_q, _ = q.shape
-        S_kv = k.shape[2]
         if flex_attn_block_mask is not None:
             block_mask = flex_attn_block_mask
         else:
-            if (
-                flex_attn_is_image is not None
-                or flex_attn_subsegment_ids is not None
-                or flex_attn_example_ids is not None
-            ):
-                # O(S) per-token vectors from MultimodalLM — avoids materializing (B, S, S) masks
-                # at 16k sequence length.
-                is_image = flex_attn_is_image
-                subsegment_ids = flex_attn_subsegment_ids
-                seg_code = None
-                example_id = flex_attn_example_ids
-            else:
-                om = or_mask.to(device=q.device, dtype=torch.bool) if or_mask is not None else None
-                am = (
-                    and_mask.to(device=q.device, dtype=torch.bool) if and_mask is not None else None
+            if isinstance(qkv, torch.Tensor):
+                raise RuntimeError(f"'{self.__class__.__name__}' doesn't support packed QKV")
+            q, k, _ = qkv
+            B, S_q = q.shape[0], q.shape[1]
+            S_kv = k.shape[1]
+            om = or_mask.to(device=q.device, dtype=torch.bool) if or_mask is not None else None
+            am = and_mask.to(device=q.device, dtype=torch.bool) if and_mask is not None else None
+            image_span_id, seg_code, example_id = self._per_token_from_masks(om, am)
+            if S_q == S_kv:
+                block_mask = self.build_block_mask_from_vectors(
+                    B=B,
+                    S=S_q,
+                    device=q.device,
+                    image_span_id=image_span_id,
+                    seg_code=seg_code,
+                    example_id=example_id,
+                    window_size=self.window_size,
                 )
-                is_image, seg_code, example_id = self._per_token_from_masks(om, am)
-                subsegment_ids = None
-            mask_mod = self._build_mask_mod(is_image, subsegment_ids, seg_code, example_id)
-            # `B`/`H=None` so the mask may depend on the batch index (image / subsegment ids are
-            # per-example) but broadcasts over heads. Rebuilt each step since the masks are data
-            # dependent; block-sparsity makes this cheap.
-            block_mask = create_block_mask(
-                mask_mod, B=B, H=None, Q_LEN=S_q, KV_LEN=S_kv, device=q.device
-            )
-        flex = _get_flex_attention(q.device)
-        att = flex(q, k, v, block_mask=block_mask, scale=self.scale)
-
-        # (B, H, S, D) -> (B, S, H, D)
-        return att.transpose(1, 2).contiguous()
+            else:
+                mask_mod = self._build_mask_mod(
+                    None,
+                    None,
+                    seg_code,
+                    example_id,
+                    image_span_id=image_span_id,
+                    window_size=self.window_size,
+                )
+                block_mask = create_block_mask(
+                    mask_mod, B=B, H=None, Q_LEN=S_q, KV_LEN=S_kv, device=q.device
+                )
+        return run_flex_attention(
+            qkv,
+            block_mask,
+            scale=self.scale,
+            n_heads=self.n_heads,
+            n_kv_heads=self.n_kv_heads,
+            dropout_p=self.dropout_p,
+            cp_enabled=self.cp_enabled,
+            kv_cache_manager=kv_cache_manager,
+            sinks=sinks,
+        )
 
 
 class FlashAttention2Backend(AttentionBackend):

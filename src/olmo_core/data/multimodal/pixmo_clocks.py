@@ -8,13 +8,15 @@ from typing import Any, Dict
 import numpy as np
 from PIL import Image, ImageOps
 
+from olmo_core.nn.vision.molmo2_image_processor import to_rgb_white_bg
+
 from .paths import PIXMO_DATASETS
 
 __all__ = ["format_pixmo_clocks_row"]
 
 
 def _open_image(path: str) -> Image.Image:
-    return Image.open(path).convert("RGB")
+    return to_rgb_white_bg(Image.open(path))
 
 
 def format_pixmo_clocks_row(
