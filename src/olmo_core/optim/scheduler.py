@@ -341,7 +341,7 @@ class PowerLR(Scheduler):
             return _linear_warmup(initial_lr, current, warmup, self.warmup_min_lr)
 
         # --- phase 3: linear decay tail ----------------------------------------------
-        if current >= t_max - decay:
+        if decay > 0 and current >= t_max - decay:
             # lr at the beginning of decay‑tail
             lr_start_tail = initial_lr * ((t_max - decay) / warmup) ** self.b
             return _linear_decay(lr_start_tail, t_max - current, decay, self.decay_min_lr)
