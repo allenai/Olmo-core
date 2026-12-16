@@ -9,11 +9,13 @@ small model's C18 evaluation (H269, Dec 2026) against Molmo2-4B and the Molmo3 s
   image loss, on documents, where C18 already matches Molmo2), correction QA and Mantis LLaVA cut,
   Mantis NLVR2 and spot-the-diff raised (MuirBench retrieval and difference spotting);
 * **pointing V1 -> V2**: the Molmo2 PixMo-Points / Count / CoSyn-Point / multi-point sources are
-  replaced by Molmo3's audited V2 sources plus COCO and synthetic GUI points (22%);
-* **spatial and embodied** (19%): MVP 2-D legs, Spatial Corpus V3, RefSpatial, RoboPoint, the ER
-  spatial-QA image sets without VST (CC-BY-NC) and without FSD (VABench contamination), ER
-  traces, the RefSpatial fit yes/no and DoPoints MCQ legs, affordance, multi-turn grounding and
-  RGB point-to-depth;
+  replaced by Molmo3's audited V2 sources plus synthetic GUI points (22.2%). Molmo3's COCO leg is
+  segmentation masks, which this model does not train, so it is not used;
+* **spatial and embodied** (18.8%): MVP 2-D legs, Spatial Corpus V3, RefSpatial, RoboPoint, the
+  ER spatial-QA image sets without VST (CC-BY-NC) and without FSD (VABench contamination), ER
+  traces, the RefSpatial fit yes/no and DoPoints MCQ legs and affordance. Molmo3's multi-turn
+  grounding (answers carry its segmentation and depth tokens) and point-to-depth (depth-value
+  answers; RefSpatial carried BLINK-Depth in Molmo3's ablations) are not used;
 * **short-answer VQA up** (AI2D, TextVQA, ST-VQA, VQA v2, A-OKVQA, TallyQA), CapQA cut;
 * **stage-1 academic sources restored** at small shares (DVQA, FigureQA, PlotQA, single-image
   CoSyn), in the chat format, although mid-training trained them 1.4-30 times;
@@ -134,25 +136,22 @@ _BASE_SHARES: Dict[str, float] = {
     "mantis_instruct_nlvr2_multi_only": 3.5,
     "mantis_instruct_spot-the-diff_multi_only": 1.5,
     # Pointing / counting (Molmo3 V2)
-    "pixmo_points_v2": 9.0,
-    "pixmo_count_v2": 2.5,
+    "pixmo_points_v2": 10.0,
+    "pixmo_count_v2": 3.5,
     "cosyn_point_v2": 2.5,
-    "coco_points": 2.0,
     "gui_syn_points": 1.0,
-    "pixmo_multi_points_v2": 5.0,
+    "pixmo_multi_points_v2": 5.2,
     # Spatial / multi-view / embodied
     "mvp_2d": 7.0,
     "spatial_corpus_v3": 1.5,
     "er_robopoint": 2.5,
-    "er_refspatial": 4.0,
+    "er_refspatial": 5.0,
     "er_spatial_qa": 1.2,
     "er_traces": 0.4,
     "affordance_hova": 0.68,
     "affordance_reasonaff": 0.12,
-    "mt_ground": 0.2,
     "er_fit_yesno": 0.3,
     "er_dopoints_mcq": 0.1,
-    "point_to_depth_rgb": 1.0,
     # Video as frames
     "robovqa_star_frames": 1.2,
     "egoplan_frames": 0.5,
@@ -181,7 +180,6 @@ V1_SOURCES: Tuple[str, ...] = tuple(
 """v4 sources built exactly as in v1 (only their share changes)."""
 
 PENDING_PORT: Tuple[str, ...] = (
-    "coco_points",
     "pixmo_multi_points_v2",
     "mvp_2d",
     "spatial_corpus_v3",
@@ -191,10 +189,8 @@ PENDING_PORT: Tuple[str, ...] = (
     "er_traces",
     "affordance_hova",
     "affordance_reasonaff",
-    "mt_ground",
     "er_fit_yesno",
     "er_dopoints_mcq",
-    "point_to_depth_rgb",
     "robovqa_star_frames",
     "egoplan_frames",
     "evud_frames",
@@ -245,7 +241,6 @@ _GROUP_OF: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
             "pixmo_points_v2",
             "pixmo_count_v2",
             "cosyn_point_v2",
-            "coco_points",
             "gui_syn_points",
             "pixmo_multi_points_v2",
         ),
@@ -261,10 +256,8 @@ _GROUP_OF: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
             "er_traces",
             "affordance_hova",
             "affordance_reasonaff",
-            "mt_ground",
             "er_fit_yesno",
             "er_dopoints_mcq",
-            "point_to_depth_rgb",
         ),
     ),
     ("ocr_replay", OCR_REPLAY),
