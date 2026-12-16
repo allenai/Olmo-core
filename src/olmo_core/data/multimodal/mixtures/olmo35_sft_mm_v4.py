@@ -10,7 +10,11 @@ small model's C18 evaluation (H269, Dec 2026) against Molmo2-4B and the Molmo3 s
   Mantis NLVR2 and spot-the-diff raised (MuirBench retrieval and difference spotting);
 * **pointing V1 -> V2**: the Molmo2 PixMo-Points / Count / CoSyn-Point / multi-point sources are
   replaced by Molmo3's audited V2 sources plus synthetic GUI points (22.2%). Molmo3's COCO leg is
-  segmentation masks, which this model does not train, so it is not used;
+  segmentation masks, which this model does not train, so it is not used. Its ``stage1_pointing``
+  high-res sampling is kept (:data:`POINTING_HIGH_RES`): PixMo-Points / Count / CoSyn-Point V2
+  cut 30% of their examples into up to 24 crops (as C18's v1 pointing did), GUI points every
+  example; multi-image points stay at 8 crops, as in ``release_stage2``. Audit failures are
+  dropped from CoSyn-Point as from PixMo-Points / Count;
 * **spatial and embodied** (18.8%): MVP 2-D legs, Spatial Corpus V3, RefSpatial, RoboPoint, the
   ER spatial-QA image sets without VST (CC-BY-NC) and without FSD (VABench contamination), ER
   traces, the RefSpatial fit yes/no and DoPoints MCQ legs and affordance. Molmo3's multi-turn
@@ -50,6 +54,8 @@ __all__ = [
     "MEAN_TOKENS",
     "OCR_REPLAY",
     "PENDING_PORT",
+    "POINTING_HIGH_RES",
+    "HIGH_RES_MAX_CROPS",
     "ER_SOURCES",
     "AFFORDANCE_SOURCES",
     "FRAME_SOURCES",
@@ -572,6 +578,21 @@ def _ocr_replay_config(name: str, *, max_sequence_length: int, **common) -> Conf
     raise KeyError(name)
 
 
+HIGH_RES_MAX_CROPS = 24
+"""Crop budget of a high-res draw (mm_olmo ``max_high_res_crops=24``, ``chrisc_v4`` onward)."""
+
+POINTING_HIGH_RES: Dict[str, float] = {
+    "pixmo_points_v2": 0.30,
+    "pixmo_count_v2": 0.30,
+    "cosyn_point_v2": 0.30,
+    "gui_syn_points": 1.0,
+}
+"""``p_high_res`` per pointing source, from mm_olmo ``release_stage2`` (main ``56751718``):
+``_pointing`` gives the ``stage1_pointing`` legs ``override_p_high_res=pointing_p_high_res`` (0.30)
+and the synthetic GUI points ``override_p_high_res=1.0``; ``pixmo_multipoint`` has
+``multipoint_p_high_res=None`` (no high-res), so ``pixmo_multi_points_v2`` is not listed."""
+
+
 def _pointing_v2_config(name: str, *, max_sequence_length: int, **common) -> Config:
     from olmo_core.data.multimodal.gui_syn import GuiSynDatasetConfig
     from olmo_core.data.multimodal.pixmo_points import (
@@ -584,9 +605,12 @@ def _pointing_v2_config(name: str, *, max_sequence_length: int, **common) -> Con
     )
 
     # Molmo3 stage-2 ``stage1_pointing``: audit-filtered, a quarter of the paired negatives,
-    # grounding message weight 0.2 (mm_olmo ``train_molmo3_stage2.py``, ``release_stage2``).
+    # grounding message weight 0.2, high-res crops (:data:`POINTING_HIGH_RES`) (mm_olmo
+    # ``train_molmo3_stage2.py``, ``release_stage2``).
     pointing: Dict[str, Any] = dict(
         max_crops=8,
+        p_high_res=POINTING_HIGH_RES[name],
+        high_res_max_crops=HIGH_RES_MAX_CROPS,
         max_sequence_length=max_sequence_length,
         loss_token_weighting="none",
         message_weight=0.2,
@@ -599,7 +623,9 @@ def _pointing_v2_config(name: str, *, max_sequence_length: int, **common) -> Con
     if name == "pixmo_count_v2":
         return PixMoCountV2DatasetConfig(filter_audit=True, **pointing)
     if name == "cosyn_point_v2":
-        return CoSynPointDatasetConfig(dataset_path=COSYN_POINT_V2_PATH, **pointing)
+        return CoSynPointDatasetConfig(
+            dataset_path=COSYN_POINT_V2_PATH, filter_audit=True, **pointing
+        )
     if name == "gui_syn_points":
         return GuiSynDatasetConfig(**pointing)
     raise KeyError(name)

@@ -127,3 +127,82 @@ def test_data_root_points_copied_sources_under_the_root(name):
     for value in overrides.values():
         if isinstance(value, str):
             assert value.startswith(root + "/")
+
+
+def test_pointing_high_res_follows_molmo3_release():
+    # release_stage2: stage1_pointing legs at 0.30, synthetic GUI points at 1.0, multi-point off.
+    assert v4.POINTING_HIGH_RES == {
+        "pixmo_points_v2": 0.30,
+        "pixmo_count_v2": 0.30,
+        "cosyn_point_v2": 0.30,
+        "gui_syn_points": 1.0,
+    }
+    for name in v4.SOURCES:
+        cfg = v4.build_source_config(name)
+        p = getattr(cfg, "p_high_res", 0.0)
+        assert p == v4.POINTING_HIGH_RES.get(name, 0.0), name
+        if name in v4.POINTING_HIGH_RES:
+            assert cfg.max_crops == 8 and cfg.high_res_max_crops == v4.HIGH_RES_MAX_CROPS == 24
+
+
+def test_audit_filter_on_every_audited_pointing_source():
+    for name in ("pixmo_points_v2", "pixmo_count_v2", "cosyn_point_v2"):
+        cfg = v4.build_source_config(name)
+        assert getattr(cfg, "filter_audit") is True, name
+        assert getattr(cfg, "audit_style") is None, name
+
+
+def _olmo35_tokenizer():
+    import os
+
+    path = "/weka/oe-training-default/jasonr/mmsft-eval/tokenizers/dolma2-tokenizer-olmo35-8b97170"
+    if not os.path.isdir(path):
+        pytest.skip("olmo35 tokenizer not on this machine")
+    from olmo_core.data.multimodal.olmo35_layout import load_olmo35_sft_tokenizer
+
+    return load_olmo35_sft_tokenizer(path)[0]
+
+
+def test_cosyn_point_v2_audit_filter_shrinks_the_real_build():
+    import dataclasses
+    import os
+
+    from olmo_core.data.multimodal.pixmo_points import COSYN_POINT_V2_PATH
+
+    if not os.path.isdir(COSYN_POINT_V2_PATH):
+        pytest.skip("audited CoSyn build not on this machine")
+    cfg = v4.build_source_config("cosyn_point_v2")
+    filtered = cfg.build(None)
+    unfiltered = dataclasses.replace(cfg, filter_audit=False).build(None)
+    assert 0 < len(filtered) < len(unfiltered)
+
+
+@pytest.mark.parametrize("name", sorted(v4.POINTING_HIGH_RES))
+def test_pointing_high_res_on_the_real_builds(name):
+    """Per (seed, index, epoch) the crop budget is fixed; across epochs a 30% source draws both
+    budgets, and a high-res draw cuts more crops than the 8-crop one."""
+    import dataclasses
+    import os
+
+    cfg = v4.build_source_config(name)
+    path = getattr(cfg, "dataset_path", None)
+    if path is not None and not os.path.exists(path):
+        pytest.skip(f"{name} data not on this machine")
+    tokenizer = _olmo35_tokenizer()
+    ds = cfg.build(tokenizer)
+    low = dataclasses.replace(cfg, p_high_res=0.0).build(tokenizer)
+    high = dataclasses.replace(cfg, p_high_res=1.0).build(tokenizer)
+
+    def crops(d, i, epoch):
+        return d.get(i, epoch)["images"].shape[0]
+
+    # The first row whose image is big enough to tile past 8 crops.
+    index = next(i for i in range(32) if crops(high, i, 0) > crops(low, i, 0))
+    assert crops(low, index, 0) <= 9
+    drawn = [crops(ds, index, e) for e in range(16)]
+    assert drawn == [crops(ds, index, e) for e in range(16)]
+    assert drawn == [crops(cfg.build(tokenizer), index, e) for e in range(16)]
+    if v4.POINTING_HIGH_RES[name] < 1.0:
+        assert len(set(drawn)) == 2
+    else:
+        assert set(drawn) == {crops(high, index, 0)}

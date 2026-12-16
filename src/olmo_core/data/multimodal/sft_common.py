@@ -44,6 +44,7 @@ from typing import (
 
 import numpy as np
 
+from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_tokens import IM_PATCH_ID
 
 from .message_weight import ATTEND_ALL_SUBSEGMENT_ID
@@ -70,6 +71,7 @@ __all__ = [
     "truncate_for_format",
     "get_example_with_skip",
     "sft_example_rng",
+    "validate_crop_config",
     "validate_sft_message_format",
 ]
 
@@ -407,6 +409,24 @@ def truncate_example(
                 original_branch_count / len(surviving_branch_ids)
             )
     return out
+
+
+def validate_crop_config(
+    max_crops: int,
+    p_high_res: float = 0.0,
+    high_res_max_crops: Optional[int] = None,
+) -> None:
+    """Validate crop budget and optional high-res crop sampling parameters."""
+    if isinstance(max_crops, bool) or max_crops < 1:
+        raise OLMoConfigurationError(f"max_crops must be at least 1, got {max_crops!r}")
+    if not 0.0 <= p_high_res <= 1.0:
+        raise OLMoConfigurationError(f"p_high_res must be in [0, 1], got {p_high_res!r}")
+    if high_res_max_crops is not None and (
+        isinstance(high_res_max_crops, bool) or high_res_max_crops < 1
+    ):
+        raise OLMoConfigurationError(
+            f"high_res_max_crops must be at least 1, got {high_res_max_crops!r}"
+        )
 
 
 def get_example_with_skip(
