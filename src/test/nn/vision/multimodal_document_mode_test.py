@@ -253,6 +253,7 @@ def test_boundaries_off_for_a_recurrent_lm_sends_nothing_to_mask():
 
 
 def test_config_decides_document_mode():
+    pytest.importorskip("fla.ops.kda")  # building a KDA layer needs flash-linear-attention
     kda = KimiDeltaAttentionConfig(n_heads=2, head_dim=8, dtype=DType.float32)
     config = _multimodal_config(kda)
     config.document_mode = False

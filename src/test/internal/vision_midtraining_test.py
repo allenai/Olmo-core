@@ -1262,8 +1262,8 @@ def test_document_mode_off_uses_the_text_teams_kda_kernels(
 
 @pytest.mark.parametrize("compile_loss", [None, False])
 def test_the_chunked_loss_is_compiled_unless_the_recipe_says_otherwise(
-    text_config, tmp_path, compile_loss
-):
+    mixed_recipe, text_config, tmp_path, compile_loss
+):  # mixed_recipe stubs the tokenizer download
     lm = OLMoDDPModelConfig.from_dict(text_config.config["model"])
     checkpoint = _write_text_lm_checkpoint(tmp_path / "text-lm" / "step100", lm)
     overrides = [
