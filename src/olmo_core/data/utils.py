@@ -457,6 +457,7 @@ def memmap_to_write(
         yield mmap
     except BaseException:
         tmp_path.unlink(missing_ok=True)
+        raise
     mmap.flush()
     del mmap
     try:

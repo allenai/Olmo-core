@@ -15,8 +15,10 @@ from olmo_core.data.utils import (
     iter_batched,
     iter_document_indices,
     melt_batch,
+    memmap_to_write,
     pack_documents_into_instances,
     segment_documents_into_instances,
+    write_array_to_disk,
     write_document_indices,
 )
 
@@ -82,6 +84,41 @@ def test_iter_document_indices_with_bos_token_id(tmp_path, bos_token_id: int, eo
             use_array_if_local=True,
         )
     ) == [(0, 9), (9, len(data))]
+
+
+def test_memmap_to_write_writes_target_atomically(tmp_path):
+    path = tmp_path / "out.npy"
+    with memmap_to_write(path, shape=(4,), dtype=np.uint16) as mmap:
+        mmap[:] = [1, 2, 3, 4]
+        assert not path.exists()
+    assert np.memmap(path, mode="r", dtype=np.uint16).tolist() == [1, 2, 3, 4]
+    assert [p.name for p in tmp_path.iterdir()] == ["out.npy"]
+
+
+@pytest.mark.parametrize("error", [ValueError("boom"), KeyboardInterrupt()])
+@pytest.mark.parametrize("target_exists", [False, True])
+def test_memmap_to_write_propagates_errors(tmp_path, error, target_exists):
+    path = tmp_path / "out.npy"
+    if target_exists:
+        path.write_bytes(b"old")
+
+    with pytest.raises(type(error)):
+        with memmap_to_write(path, shape=(4,), dtype=np.uint16):
+            raise error
+
+    # No temporary file is left behind and an existing target is left untouched.
+    assert [p.name for p in tmp_path.iterdir()] == (["out.npy"] if target_exists else [])
+    if target_exists:
+        assert path.read_bytes() == b"old"
+
+
+def test_write_array_to_disk_does_not_swallow_write_errors(tmp_path):
+    # A 0-d array can't be assigned through ``mmap[:]``, so the write fails inside the context.
+    path = tmp_path / "out.npy"
+    path.write_bytes(b"old")
+    with pytest.raises(IndexError):
+        write_array_to_disk(np.array(5, dtype=np.uint16), path)
+    assert path.read_bytes() == b"old"
 
 
 def test_melt_batch():
