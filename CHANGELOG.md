@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Fixed
+
+- Reject fixed-length data loader checkpoints whose consumed-token count is not aligned with the resumed global batch size, instead of silently replaying previously consumed data.
+
 ### Added
 
 - Added the stage-1 v7 visual data for mixed mid-training (Nemotron-Image-Training caption and reasoning sources, MolmoPoint-GUISyn, PixMo-Points halved, per-source passes over the 256K hero) and an opt-in skip of optimizer steps with a non-finite gradient norm in the multimodal optimizer.
