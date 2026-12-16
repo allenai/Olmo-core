@@ -41,8 +41,8 @@ from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 
 from .message_sequence import encode_sft_example
+from .ocr_instructions import ocr_prompt
 from .paths import NVIDIA_SYNTH_OCR, SYNTH_RECEIPTS_OCR
-from .pixmo_cap import style_tag_prompt
 from .sft_common import (
     EpochSeededExamples,
     SftMessageFormat,
@@ -154,6 +154,10 @@ class NvidiaSynthOcrDatasetConfig(Config):
     message_format: SftMessageFormat = "qwen3"
     """``"qwen3"`` (the released Molmo2 chat layout) or ``"document"`` (plain pretraining
     documents, for a language model trained without a chat template)."""
+    prompt_style: str = "tag"
+    """``"tag"`` (the bare stage-1 style tag, the default) or ``"instruction"`` (a natural-language
+    request drawn per example from :data:`~.ocr_instructions.OCR_INSTRUCTIONS`, for chat-format SFT
+    replay; :func:`~.ocr_instructions.ocr_prompt`)."""
     seed: int = 0
 
     def validate(self):
@@ -252,7 +256,14 @@ class NvidiaSynthOcrDataset(EpochSeededExamples):
         if not text:
             raise ValueError("image has no text")
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        prompt = style_tag_prompt(SYNTH_OCR_STYLE)
+        cfg = self.config
+        prompt = ocr_prompt(
+            SYNTH_OCR_STYLE,
+            cfg.prompt_style,
+            seed=cfg.seed,
+            index=i,
+            epoch=self.resolve_epoch(epoch),
+        )
         return _run_example(self, self.tokenizer, image, prompt, text, self.config, i, epoch)
 
 
@@ -345,6 +356,10 @@ class SyntheticReceiptsDatasetConfig(Config):
     message_format: SftMessageFormat = "qwen3"
     """``"qwen3"`` (the released Molmo2 chat layout) or ``"document"`` (plain pretraining
     documents, for a language model trained without a chat template)."""
+    prompt_style: str = "tag"
+    """``"tag"`` (the bare stage-1 style tag, the default) or ``"instruction"`` (a natural-language
+    request drawn per example from :data:`~.ocr_instructions.OCR_INSTRUCTIONS`, for chat-format SFT
+    replay; :func:`~.ocr_instructions.ocr_prompt`)."""
     seed: int = 0
 
     def validate(self):
@@ -398,5 +413,12 @@ class SyntheticReceiptsDataset(EpochSeededExamples):
         if not text:
             raise ValueError("receipt has no text")
         image = Image.open(io.BytesIO(row["image_photo"])).convert("RGB")
-        prompt = style_tag_prompt(RECEIPT_OCR_STYLE)
+        cfg = self.config
+        prompt = ocr_prompt(
+            RECEIPT_OCR_STYLE,
+            cfg.prompt_style,
+            seed=cfg.seed,
+            index=i,
+            epoch=self.resolve_epoch(epoch),
+        )
         return _run_example(self, self.tokenizer, image, prompt, text, self.config, i, epoch)

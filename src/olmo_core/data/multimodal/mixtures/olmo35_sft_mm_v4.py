@@ -1,0 +1,448 @@
+"""Stage-2 image data for Olmo 3.5 multimodal SFT, version 4.
+
+Version 1 (:mod:`.olmo35_sft_mm_v1`) is Molmo2's ``image_only_v9`` at Molmo2's example rates. v4
+sets each source's share of the image-data *tokens* directly (:data:`TOKEN_SHARES`), from the
+small model's C18 evaluation (H269, Dec 2026) against Molmo2-4B and the Molmo3 stage-2 recipe
+(mm_olmo ``release_stage2``, main ``56751718``):
+
+* **multi-image cut** from 40.8% to 22.6% of the tokens: CoSyn multi-doc x0.38 (it was 37% of the
+  image loss, on documents, where C18 already matches Molmo2), correction QA and Mantis LLaVA cut,
+  Mantis NLVR2 and spot-the-diff raised (MuirBench retrieval and difference spotting);
+* **pointing V1 -> V2**: the Molmo2 PixMo-Points / Count / CoSyn-Point / multi-point sources are
+  replaced by Molmo3's audited V2 sources plus COCO and synthetic GUI points (22%);
+* **spatial and embodied** (19%): MVP 2-D legs, Spatial Corpus V3, RefSpatial, RoboPoint, the ER
+  spatial-QA image sets without VST (CC-BY-NC) and without FSD (VABench contamination), ER
+  traces, the RefSpatial fit yes/no and DoPoints MCQ legs, affordance, multi-turn grounding and
+  RGB point-to-depth;
+* **short-answer VQA up** (AI2D, TextVQA, ST-VQA, VQA v2, A-OKVQA, TallyQA), CapQA cut;
+* **stage-1 academic sources restored** at small shares (DVQA, FigureQA, PlotQA, single-image
+  CoSyn), in the chat format, although mid-training trained them 1.4-30 times;
+* **OCR replay** (4%): the 12 stage-1 OCR sources in proportion to their mid-training loss
+  shares, rendered with natural-language instructions (:mod:`~..ocr_instructions`) so the chat
+  model transcribes when asked in words (C18 scored 34.2 on olmOCR-Bench against the base's 58.8);
+* **video as frames** (3.5%): RoboVQA-STAR, EgoPlan, EVUD and STAR as at most 8 images, one crop
+  each; no native video path.
+
+The anchors of v1 (PixMo-Cap, PixMo-Clocks) keep v1's token doses at the C18 dose.
+
+Every source renders in the Olmo 3.5 chat template (``message_format="olmo35"``), image rows
+thinking off. Sources in :data:`PENDING_PORT` have no OLMo-core loader yet;
+:func:`build_source_config` raises for them, and :func:`expected_examples` needs a measured
+:data:`MEAN_TOKENS` entry for every source (``src/scripts/olmo35_sft_mm_probe.py``).
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, Mapping, Optional, Tuple
+
+from olmo_core.config import Config
+from olmo_core.data.multimodal.olmo35_layout import OLMO35_TOKEN_IDS
+from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
+
+from . import olmo35_sft_mm_v1 as v1
+
+__all__ = [
+    "C18_DOSE_TOKENS",
+    "GROUPS",
+    "MEAN_TOKENS",
+    "OCR_REPLAY",
+    "PENDING_PORT",
+    "RESTORED_ACADEMIC",
+    "SOURCES",
+    "TOKEN_SHARES",
+    "V1_SOURCES",
+    "build_source_config",
+    "expected_examples",
+    "expected_tokens",
+    "missing_mean_tokens",
+    "visual_loss_mass",
+]
+
+C18_DOSE_TOKENS = 12_400_000_000
+"""The small model's image-data dose in C18 (H269), which v4 keeps."""
+
+_MULTIDOC_V1_TOKENS = {
+    "cosyn_multidoc_chart_exp": 4.855874904839346,
+    "cosyn_multidoc_chemical_exp": 0.9165940063453228,
+    "cosyn_multidoc_diagram_exp": 3.267282530766682,
+    "cosyn_multidoc_doc_exp": 4.4555785451109875,
+    "cosyn_multidoc_music_exp": 1.34880517932613,
+    "cosyn_multidoc_table_exp": 3.524731357499939,
+}
+"""CoSyn multi-doc token shares (%) in C18's v1 mixture; v4 scales them to 7% together."""
+
+_OCR_V6_LOSS = {
+    "olmocr_documents": 0.05966574922157764,
+    "olmocr_books": 0.012759101298233131,
+    "olmocr_loc_transcripts": 0.005997456729084796,
+    "olmocr_national_archives": 0.006797825866820085,
+    "text_rich_chart": 0.11486514715240281,
+    "text_rich_diagram": 0.0380182187458612,
+    "text_rich_doc": 0.1684955245061594,
+    "text_rich_graphic": 0.022751318945827253,
+    "text_rich_table": 0.13622745918986678,
+    "textocr": 0.0019007510168207087,
+    "nvidia_synth_en": 0.03762859250617401,
+    "synth_receipts_en": 0.006359550974269873,
+}
+"""Loss shares of the OCR sources in the stage-1 v6 mixture the mid-training runs used
+(``vision_alignment_data.STAGE1_V6_LOSS_TARGETS``)."""
+
+OCR_REPLAY_SHARE = 4.0
+"""Percent of the image tokens given to the OCR replay."""
+
+OCR_REPLAY: Tuple[str, ...] = tuple(_OCR_V6_LOSS)
+
+RESTORED_ACADEMIC: Tuple[str, ...] = v1.DROPPED
+"""The stage-1 academic sources v1 dropped and v4 restores at small shares."""
+
+_BASE_SHARES: Dict[str, float] = {
+    # Captions / long QA
+    "pixmo_cap_qa_as_user_qa": 5.0,
+    "pixmo_ask_model_anything": 5.5,
+    "pixmo_cap": 0.69,
+    # General VQA
+    "coco_2014_vqa_multi": 2.3,
+    "tally_qa": 2.68,
+    "a_okvqa_mc": 0.8,
+    "a_okvqa_da": 0.7,
+    "okvqa": 0.4,
+    "pixmo_clocks": 0.32,
+    # Doc / chart QA
+    "doc_qa": 1.28,
+    "text_vqa": 1.8,
+    "chart_qa_weighted": 1.05,
+    "st_qa": 0.9,
+    "info_qa": 1.11,
+    "ai2_diagram_v2_mix_transparent": 1.5,
+    "dv_qa": 0.1,
+    "figure_qa": 0.1,
+    "plot_qa": 0.2,
+    "cosyn_chart_exp": 0.25,
+    "cosyn_document": 0.25,
+    "cosyn_table_exp": 0.25,
+    "cosyn_diagram_exp": 0.5,
+    "cosyn_music_exp": 0.1,
+    "cosyn_chemical_exp": 0.1,
+    # Math / science
+    "tabwmp_da": 0.46,
+    "science_qa_img": 0.36,
+    "cosyn_math_exp": 0.2,
+    # Multi-image
+    "correction_qa_multi_only_max5": 5.6,
+    "mantis_instruct_llava_665k_multi_multi_only": 5.0,
+    "mantis_instruct_nlvr2_multi_only": 3.5,
+    "mantis_instruct_spot-the-diff_multi_only": 1.5,
+    # Pointing / counting (Molmo3 V2)
+    "pixmo_points_v2": 9.0,
+    "pixmo_count_v2": 2.5,
+    "cosyn_point_v2": 2.5,
+    "coco_points": 2.0,
+    "gui_syn_points": 1.0,
+    "pixmo_multi_points_v2": 5.0,
+    # Spatial / multi-view / embodied
+    "mvp_2d": 7.0,
+    "spatial_corpus_v3": 1.5,
+    "er_robopoint": 2.5,
+    "er_refspatial": 4.0,
+    "er_spatial_qa": 1.2,
+    "er_traces": 0.4,
+    "affordance_hova": 0.68,
+    "affordance_reasonaff": 0.12,
+    "mt_ground": 0.2,
+    "er_fit_yesno": 0.3,
+    "er_dopoints_mcq": 0.1,
+    "point_to_depth_rgb": 1.0,
+    # Video as frames
+    "robovqa_star_frames": 1.2,
+    "egoplan_frames": 0.5,
+    "evud_frames": 0.8,
+    "star_frames": 1.0,
+}
+
+TOKEN_SHARES: Dict[str, float] = {
+    **_BASE_SHARES,
+    **{
+        name: 7.0 * share / sum(_MULTIDOC_V1_TOKENS.values())
+        for name, share in _MULTIDOC_V1_TOKENS.items()
+    },
+    **{
+        name: OCR_REPLAY_SHARE * loss / sum(_OCR_V6_LOSS.values())
+        for name, loss in _OCR_V6_LOSS.items()
+    },
+}
+"""Percent of the image-data tokens each v4 source takes; they sum to 100."""
+
+SOURCES: Tuple[str, ...] = tuple(TOKEN_SHARES)
+
+V1_SOURCES: Tuple[str, ...] = tuple(
+    name for name in SOURCES if name in v1.KEPT and name not in v1.DROPPED
+)
+"""v4 sources built exactly as in v1 (only their share changes)."""
+
+PENDING_PORT: Tuple[str, ...] = (
+    "coco_points",
+    "pixmo_multi_points_v2",
+    "mvp_2d",
+    "spatial_corpus_v3",
+    "er_robopoint",
+    "er_refspatial",
+    "er_spatial_qa",
+    "er_traces",
+    "affordance_hova",
+    "affordance_reasonaff",
+    "mt_ground",
+    "er_fit_yesno",
+    "er_dopoints_mcq",
+    "point_to_depth_rgb",
+    "robovqa_star_frames",
+    "egoplan_frames",
+    "evud_frames",
+    "star_frames",
+)
+"""Molmo3 sources with no OLMo-core loader yet."""
+
+_GROUP_OF: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("captions", ("pixmo_cap_qa_as_user_qa", "pixmo_ask_model_anything", "pixmo_cap")),
+    (
+        "general_vqa",
+        ("coco_2014_vqa_multi", "tally_qa", "a_okvqa_mc", "a_okvqa_da", "okvqa", "pixmo_clocks"),
+    ),
+    (
+        "doc_qa",
+        (
+            "doc_qa",
+            "text_vqa",
+            "chart_qa_weighted",
+            "st_qa",
+            "info_qa",
+            "ai2_diagram_v2_mix_transparent",
+            "dv_qa",
+            "figure_qa",
+            "plot_qa",
+            "cosyn_chart_exp",
+            "cosyn_document",
+            "cosyn_table_exp",
+            "cosyn_diagram_exp",
+            "cosyn_music_exp",
+            "cosyn_chemical_exp",
+        ),
+    ),
+    ("math", ("tabwmp_da", "science_qa_img", "cosyn_math_exp")),
+    (
+        "multi_image",
+        (
+            "correction_qa_multi_only_max5",
+            "mantis_instruct_llava_665k_multi_multi_only",
+            "mantis_instruct_nlvr2_multi_only",
+            "mantis_instruct_spot-the-diff_multi_only",
+            *_MULTIDOC_V1_TOKENS,
+        ),
+    ),
+    (
+        "pointing",
+        (
+            "pixmo_points_v2",
+            "pixmo_count_v2",
+            "cosyn_point_v2",
+            "coco_points",
+            "gui_syn_points",
+            "pixmo_multi_points_v2",
+        ),
+    ),
+    (
+        "spatial",
+        (
+            "mvp_2d",
+            "spatial_corpus_v3",
+            "er_robopoint",
+            "er_refspatial",
+            "er_spatial_qa",
+            "er_traces",
+            "affordance_hova",
+            "affordance_reasonaff",
+            "mt_ground",
+            "er_fit_yesno",
+            "er_dopoints_mcq",
+            "point_to_depth_rgb",
+        ),
+    ),
+    ("ocr_replay", OCR_REPLAY),
+    ("video_frames", ("robovqa_star_frames", "egoplan_frames", "evud_frames", "star_frames")),
+)
+
+GROUPS: Dict[str, str] = {name: group for group, names in _GROUP_OF for name in names}
+"""Each source's group, for reporting."""
+
+MEAN_TOKENS: Dict[str, float] = {name: v1.MEAN_TOKENS[name] for name in V1_SOURCES}
+"""Mean tokens per example in the olmo35 layout (128 rows per source, seed 0). The v1 sources
+carry v1's measurement; every other source must be measured with
+``src/scripts/olmo35_sft_mm_probe.py`` before :func:`expected_examples` can run."""
+
+MEAN_LOSS_WEIGHTS: Dict[str, float] = {name: v1.MEAN_LOSS_WEIGHTS[name] for name in V1_SOURCES}
+"""Mean summed loss weight per example, same probe and coverage as :data:`MEAN_TOKENS`."""
+
+
+def missing_mean_tokens(mean_tokens: Optional[Mapping[str, float]] = None) -> Tuple[str, ...]:
+    """The v4 sources with no mean-token measurement in ``mean_tokens`` (default
+    :data:`MEAN_TOKENS`)."""
+    means = MEAN_TOKENS if mean_tokens is None else mean_tokens
+    return tuple(name for name in SOURCES if name not in means)
+
+
+def expected_tokens(dose_tokens: float = C18_DOSE_TOKENS) -> Dict[str, float]:
+    """Image-data tokens each v4 source contributes at ``dose_tokens``."""
+    return {name: dose_tokens * share / 100.0 for name, share in TOKEN_SHARES.items()}
+
+
+def expected_examples(
+    dose_tokens: float = C18_DOSE_TOKENS,
+    *,
+    mean_tokens: Optional[Mapping[str, float]] = None,
+) -> Dict[str, float]:
+    """Expected examples each v4 source contributes at ``dose_tokens`` image-data tokens: its
+    token share of the dose over its mean tokens per example. Pass the result as the mixture's
+    ``visual_example_weights``.
+
+    :raises ValueError: If a source has no mean-token measurement.
+    """
+    means = MEAN_TOKENS if mean_tokens is None else mean_tokens
+    missing = missing_mean_tokens(means)
+    if missing:
+        raise ValueError(
+            f"no mean-token measurement for {len(missing)} v4 sources {list(missing)}; "
+            "run src/scripts/olmo35_sft_mm_probe.py on them first"
+        )
+    return {name: tokens / means[name] for name, tokens in expected_tokens(dose_tokens).items()}
+
+
+def visual_loss_mass(
+    dose_tokens: float = C18_DOSE_TOKENS,
+    *,
+    mean_tokens: Optional[Mapping[str, float]] = None,
+    mean_loss_weights: Optional[Mapping[str, float]] = None,
+) -> float:
+    """Expected summed loss weight of the image data at ``dose_tokens`` (see
+    :func:`.olmo35_sft_mm_v1.visual_loss_mass`)."""
+    weights = MEAN_LOSS_WEIGHTS if mean_loss_weights is None else mean_loss_weights
+    examples = expected_examples(dose_tokens, mean_tokens=mean_tokens)
+    return sum(n * weights[name] for name, n in examples.items())
+
+
+def build_source_config(
+    name: str,
+    *,
+    seed: int = 0,
+    token_ids: Molmo2TokenIds = OLMO35_TOKEN_IDS,
+    max_sequence_length: int = v1.SEQUENCE_LENGTH,
+) -> Config:
+    """The config of one v4 source in the ``olmo35`` layout.
+
+    :param name: A key of :data:`TOKEN_SHARES`.
+    :param seed: Dataset seed.
+    :param token_ids: Image token IDs (the mixture overwrites them with the model's).
+    :param max_sequence_length: The mixture's sequence length.
+
+    :raises KeyError: If ``name`` is not a v4 source.
+    :raises NotImplementedError: If the source's loader is not ported yet (:data:`PENDING_PORT`).
+    """
+    if name not in TOKEN_SHARES:
+        raise KeyError(f"{name} is not a v4 source")
+    if name in PENDING_PORT:
+        raise NotImplementedError(f"v4 source {name} has no OLMo-core loader yet")
+    common: Dict[str, Any] = dict(seed=seed, token_ids=token_ids, message_format="olmo35")
+    if name in V1_SOURCES:
+        return v1.build_source_config(
+            name, seed=seed, token_ids=token_ids, max_sequence_length=max_sequence_length
+        )
+    if name in RESTORED_ACADEMIC:
+        from olmo_core.data.multimodal.academic_dataset import AcademicDatasetConfig
+
+        from .image_only_v9 import get_image_only_v9_source
+
+        src = get_image_only_v9_source(name)
+        if src is None:
+            raise KeyError(f"{name} is not an image_only_v9 source")
+        return AcademicDatasetConfig(name=name, message_weight=src.message_weight, **common)
+    if name in OCR_REPLAY:
+        return _ocr_replay_config(name, max_sequence_length=max_sequence_length, **common)
+    return _pointing_v2_config(name, max_sequence_length=max_sequence_length, **common)
+
+
+def _ocr_replay_config(name: str, *, max_sequence_length: int, **common) -> Config:
+    from pathlib import Path
+
+    from olmo_core.data.multimodal.mixtures.ocr import (
+        OCR_TAR_SOURCES,
+        OLMOCR_MIX_SOURCES,
+        TEXT_RICH_SOURCES,
+    )
+    from olmo_core.data.multimodal.ocr_caption_tars import OcrCaptionTarsDatasetConfig
+    from olmo_core.data.multimodal.olmocr import OlmOcrMixDatasetConfig
+    from olmo_core.data.multimodal.paths import OE_ENCODER_DATA
+    from olmo_core.data.multimodal.synthetic_ocr import (
+        NvidiaSynthOcrDatasetConfig,
+        SyntheticReceiptsDatasetConfig,
+    )
+    from olmo_core.data.multimodal.text_rich_caption import TextRichCaptionDatasetConfig
+
+    ocr: Dict[str, Any] = dict(
+        max_crops=8,
+        max_sequence_length=max_sequence_length,
+        loss_token_weighting="none",
+        prompt_style="instruction",
+        **common,
+    )
+    if name in OLMOCR_MIX_SOURCES:
+        return OlmOcrMixDatasetConfig(subset=OLMOCR_MIX_SOURCES[name], **ocr)
+    if name in TEXT_RICH_SOURCES:
+        # One caption level per example: a replay reminder, not stage 1's three-branch rows.
+        return TextRichCaptionDatasetConfig(
+            category=TEXT_RICH_SOURCES[name], annotation_sampling="one", **ocr
+        )
+    if name == "textocr":
+        tar = OCR_TAR_SOURCES["textocr"]
+        return OcrCaptionTarsDatasetConfig(
+            dataset_path=str(Path(OE_ENCODER_DATA) / tar.relpath),
+            style=tar.style,
+            strip_text_tags=tar.strip_text_tags,
+            **ocr,
+        )
+    if name == "nvidia_synth_en":
+        return NvidiaSynthOcrDatasetConfig(**ocr)
+    if name == "synth_receipts_en":
+        return SyntheticReceiptsDatasetConfig(**ocr)
+    raise KeyError(name)
+
+
+def _pointing_v2_config(name: str, *, max_sequence_length: int, **common) -> Config:
+    from olmo_core.data.multimodal.gui_syn import GuiSynDatasetConfig
+    from olmo_core.data.multimodal.pixmo_points import (
+        COSYN_POINT_V2_PATH,
+        CoSynPointDatasetConfig,
+    )
+    from olmo_core.data.multimodal.pixmo_points_v2 import (
+        PixMoCountV2DatasetConfig,
+        PixMoPointsV2DatasetConfig,
+    )
+
+    # Molmo3 stage-2 ``stage1_pointing``: audit-filtered, a quarter of the paired negatives,
+    # grounding message weight 0.2 (mm_olmo ``train_molmo3_stage2.py``, ``release_stage2``).
+    pointing: Dict[str, Any] = dict(
+        max_crops=8,
+        max_sequence_length=max_sequence_length,
+        loss_token_weighting="none",
+        message_weight=0.2,
+        **common,
+    )
+    if name == "pixmo_points_v2":
+        return PixMoPointsV2DatasetConfig(
+            p_paired_negatives=0.25, n_easy_samples=2, filter_audit=True, **pointing
+        )
+    if name == "pixmo_count_v2":
+        return PixMoCountV2DatasetConfig(filter_audit=True, **pointing)
+    if name == "cosyn_point_v2":
+        return CoSynPointDatasetConfig(dataset_path=COSYN_POINT_V2_PATH, **pointing)
+    if name == "gui_syn_points":
+        return GuiSynDatasetConfig(**pointing)
+    raise KeyError(name)

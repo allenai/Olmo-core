@@ -36,7 +36,7 @@ from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 
 from .message_sequence import encode_sft_example
-from .pixmo_cap import style_tag_prompt
+from .ocr_instructions import ocr_prompt
 from .sft_common import (
     EpochSeededExamples,
     SftMessageFormat,
@@ -284,6 +284,10 @@ class OcrCaptionTarsDatasetConfig(Config):
     message_format: SftMessageFormat = "qwen3"
     """``"qwen3"`` (the released Molmo2 chat layout) or ``"document"`` (plain pretraining
     documents, for a language model trained without a chat template)."""
+    prompt_style: str = "tag"
+    """``"tag"`` (the bare stage-1 style tag, the default) or ``"instruction"`` (a natural-language
+    request drawn per example from :data:`~.ocr_instructions.OCR_INSTRUCTIONS`, for chat-format SFT
+    replay; :func:`~.ocr_instructions.ocr_prompt`)."""
     seed: int = 0
 
     def validate(self):
@@ -362,7 +366,9 @@ class OcrCaptionTarsDataset(EpochSeededExamples):
         text = self.text(json.loads(json_bytes))
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         rng = self.epoch_rng(i, epoch)
-        prompt = style_tag_prompt(cfg.style)
+        prompt = ocr_prompt(
+            cfg.style, cfg.prompt_style, seed=cfg.seed, index=i, epoch=self.resolve_epoch(epoch)
+        )
         seq = encode_sft_example(
             self.tokenizer,
             image,
