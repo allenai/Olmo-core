@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `memmap_to_write` now re-raises errors (including `KeyboardInterrupt`) raised inside its context after removing the temporary file. Previously the error was swallowed: the caller got a misleading `FileNotFoundError` when the target didn't exist yet, and no error at all, with the target left stale, when it did.
 - Let OLMoDDP release its process groups when its wrapper goes out of scope, preventing CPU Gloo shutdown aborts caused by retained gradient hooks (https://github.com/allenai/Olmo-core/pull/973).
 - Keep Kimi Delta Attention decay parameters in FP32 through OLMoDDP initialization, training, and eval-only scoring, and synchronize mixed-dtype model weights without rounding FP32 parameters to BF16.
 - Preserve FP32 Kimi Delta Attention decay parameters when exporting Olmo 3.5 checkpoints to Hugging Face with a requested dtype such as BF16.
