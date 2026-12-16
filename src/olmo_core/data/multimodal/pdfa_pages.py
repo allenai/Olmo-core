@@ -47,11 +47,15 @@ from .message_sequence import encode_sft_example
 from .olmocr import render_pdf_pages, sample_target_image_dim
 from .paths import PDFA_PAGES
 from .sft_common import (
+    AnnotationSampling,
     EpochSeededExamples,
     SftMessageFormat,
     get_example_with_skip,
     pread_exact,
+    select_annotation,
     truncate_for_format,
+    validate_annotation_sampling,
+    validate_max_turns_per_doc,
     validate_sft_message_format,
 )
 
@@ -78,6 +82,10 @@ PDFA_TASKS: Tuple[str, ...] = (
 _TOKENS_PER_CROP = 140
 #: Tokens reserved for the prompt and answer when sizing a run of pages.
 _ANSWER_RESERVE = 3500
+#: Additional tokens reserved per extra ``transcribe_page`` branch when branching.
+_EXTRA_TRANSCRIBE_RESERVE = 2000
+#: Tokens reserved per extra ``find_page`` branch when branching.
+_FIND_PAGE_RESERVE = 80
 
 _PROMPTS: Dict[str, Tuple[str, ...]] = {
     "page_ocr": (
@@ -171,8 +179,16 @@ class _PagePlan:
     pages: List[int]
     labels: Optional[List[str]]
     crops: Optional[List[int]]
-    target: Optional[int]
-    turn: Tuple[str, str]
+    targets: List[int]
+    turns: List[Tuple[str, str]]
+
+    @property
+    def target(self) -> Optional[int]:
+        return self.targets[0] if self.targets else None
+
+    @property
+    def turn(self) -> Tuple[str, str]:
+        return self.turns[0]
 
 
 @dataclass
@@ -212,6 +228,27 @@ class PdfaPagesDatasetConfig(Config):
 
     max_sequence_length: Optional[int] = None
     """Longest example in tokens. A run of pages is sized to fit; a transcript is tail-truncated."""
+
+    num_branches: Tuple[int, int] = (1, 1)
+    """Inclusive ``(lo, hi)`` range of sibling branches per example for branchable multi-page tasks
+    (``transcribe_page`` and ``find_page``). Drawn uniformly per ``(doc, epoch)`` and capped by
+    the eligible pages or unique quotable lines in the window. ``(1, 1)`` keeps the unbranched
+    single-turn example."""
+
+    extra_find_page_branches: Tuple[int, int] = (0, 0)
+    """Optional inclusive ``(lo, hi)`` range of additional ``find_page`` sibling branches attached
+    to the same shared multi-page prefix for ``transcribe_page`` or ``missing_page`` (querying the
+    shown pages only). ``(0, 0)`` disables multi-task branching."""
+
+    annotation_sampling: AnnotationSampling = "all"
+    """How multi-branch examples are serialized: ``"all"`` trains every branch as sibling branches
+    sharing one multi-page image prefix; ``"one"`` keeps a single branch per ``(seed, index, epoch)``;
+    ``"documents"`` emits each branch as its own document sharing the rendered crops; ``"sequence"``
+    packs branches sequentially after one image prefix."""
+
+    max_turns_per_doc: Optional[int] = None
+    """With ``annotation_sampling="sequence"``, cap how many branches appear in each document
+    before resetting ``document_ids`` and repeating the image prefix."""
 
     loss_token_weighting: str = "none"
     message_weight: Optional[float] = None
@@ -254,7 +291,29 @@ class PdfaPagesDatasetConfig(Config):
             raise OLMoConfigurationError(
                 f"max_sequence_length must be positive, got {self.max_sequence_length}"
             )
+        b_lo, b_hi = self.num_branches
+        if b_lo < 1 or b_hi < b_lo:
+            raise OLMoConfigurationError(
+                f"num_branches must be (lo >= 1, hi >= lo), got {(b_lo, b_hi)}"
+            )
+        if (b_lo, b_hi) != (1, 1) and self.task not in ("transcribe_page", "find_page"):
+            raise OLMoConfigurationError(
+                f"num_branches != (1, 1) is only supported for transcribe_page and find_page, "
+                f"got task={self.task!r} with num_branches={(b_lo, b_hi)}"
+            )
+        fp_lo, fp_hi = self.extra_find_page_branches
+        if fp_lo < 0 or fp_hi < fp_lo:
+            raise OLMoConfigurationError(
+                f"extra_find_page_branches must be (lo >= 0, hi >= lo), got {(fp_lo, fp_hi)}"
+            )
+        if (fp_lo, fp_hi) != (0, 0) and self.task not in ("transcribe_page", "missing_page"):
+            raise OLMoConfigurationError(
+                f"extra_find_page_branches is only supported for transcribe_page and missing_page, "
+                f"got task={self.task!r} with extra_find_page_branches={(fp_lo, fp_hi)}"
+            )
         validate_sft_message_format(self.message_format)
+        validate_annotation_sampling(self.annotation_sampling, self.loss_token_weighting)
+        validate_max_turns_per_doc(self.max_turns_per_doc, self.annotation_sampling)
 
     def build(self, tokenizer) -> "PdfaPagesDataset":
         self.validate()
@@ -398,12 +457,82 @@ class PdfaPagesDataset(EpochSeededExamples):
             else (cfg.context_max_crops or cfg.max_crops)
         )
         per_page = _TOKENS_PER_CROP * (crops + 1) + 8
-        return max(3, min(hi, (cfg.max_sequence_length - _ANSWER_RESERVE) // per_page))
+        reserve = _ANSWER_RESERVE
+        if cfg.num_branches != (1, 1) or cfg.extra_find_page_branches != (0, 0):
+            if cfg.task == "transcribe_page":
+                reserve += (cfg.num_branches[1] - 1) * _EXTRA_TRANSCRIBE_RESERVE
+                reserve += cfg.extra_find_page_branches[1] * _FIND_PAGE_RESERVE
+                if cfg.context_max_crops is not None and cfg.max_crops > cfg.context_max_crops:
+                    max_targets = min(hi, cfg.num_branches[1] + cfg.extra_find_page_branches[1])
+                    reserve += max_targets * (cfg.max_crops - cfg.context_max_crops) * _TOKENS_PER_CROP
+            elif cfg.task == "find_page":
+                reserve += (cfg.num_branches[1] - 1) * _FIND_PAGE_RESERVE
+            elif cfg.task == "missing_page":
+                reserve += cfg.extra_find_page_branches[1] * _FIND_PAGE_RESERVE
+        return max(3, min(hi, (cfg.max_sequence_length - reserve) // per_page))
 
     def __getitem__(self, index: int) -> Dict[str, np.ndarray]:
         """Build example ``index``, deterministically skipping unusable rows
         (:func:`~olmo_core.data.multimodal.sft_common.get_example_with_skip`)."""
         return get_example_with_skip(self, index, len(self))
+
+    def _sample_find_page_turns(
+        self,
+        doc: int,
+        shown_pages: Sequence[int],
+        texts: Dict[int, str],
+        max_turns: int,
+        rng: np.random.RandomState,
+    ) -> Tuple[List[int], List[Tuple[str, str]]]:
+        """Sample up to ``max_turns`` distinct ``find_page`` queries across ``shown_pages``.
+
+        Prefers distinct pages first (one unique line per page), then fills any remaining budget
+        round-robin with additional unused unique lines so queries span the whole window.
+        """
+        if max_turns <= 0:
+            return [], []
+        shown_set = set(shown_pages)
+        candidates = sorted(p for p in shown_pages if p in texts)
+        rng.shuffle(candidates)
+        layer = self.text_layer(doc)
+        prompts = _PROMPTS["find_page"]
+
+        targets: List[int] = []
+        turns: List[Tuple[str, str]] = []
+        remaining_by_page: List[Tuple[int, List[str]]] = []
+
+        for target in candidates:
+            others = [t for p, t in texts.items() if p != target and p in shown_set]
+            others += [layer[p] for p in shown_pages if p != target and p < len(layer)]
+            lines = quotable_lines(texts[target], others)
+            if not lines:
+                continue
+            order = list(range(len(lines)))
+            rng.shuffle(order)
+            shuffled = [lines[idx] for idx in order]
+            line = shuffled.pop()
+            prompt = prompts[rng.randint(len(prompts))].format(line=line)
+            targets.append(target)
+            turns.append((prompt, f"Page {target + 1}"))
+            if len(turns) >= max_turns:
+                return targets, turns
+            if shuffled:
+                remaining_by_page.append((target, shuffled))
+
+        while len(turns) < max_turns and remaining_by_page:
+            next_round: List[Tuple[int, List[str]]] = []
+            for target, shuffled in remaining_by_page:
+                if len(turns) >= max_turns:
+                    break
+                line = shuffled.pop()
+                prompt = prompts[rng.randint(len(prompts))].format(line=line)
+                targets.append(target)
+                turns.append((prompt, f"Page {target + 1}"))
+                if shuffled:
+                    next_round.append((target, shuffled))
+            remaining_by_page = next_round
+
+        return targets, turns
 
     def _plan_single_page(self, i: int, rng: np.random.RandomState) -> _PagePlan:
         prompts = _PROMPTS[self.config.task]
@@ -419,8 +548,8 @@ class PdfaPagesDataset(EpochSeededExamples):
             pages=[page],
             labels=None,
             crops=None,
-            target=page,
-            turn=(prompts[rng.randint(len(prompts))], answer),
+            targets=[page],
+            turns=[(prompts[rng.randint(len(prompts))], answer)],
         )
 
     def _plan_multi_page(self, doc: int, rng: np.random.RandomState) -> _PagePlan:
@@ -441,7 +570,7 @@ class PdfaPagesDataset(EpochSeededExamples):
             shown = [window[j] for j in order]
             answer = ", ".join(str(int(k) + 1) for k in np.argsort(order))
             return _PagePlan(
-                doc=doc, pages=shown, labels=None, crops=None, target=None, turn=(prompt, answer)
+                doc=doc, pages=shown, labels=None, crops=None, targets=[], turns=[(prompt, answer)]
             )
 
         raw = self.transcripts(doc)
@@ -452,38 +581,99 @@ class PdfaPagesDataset(EpochSeededExamples):
         labels = [f"Page {p + 1}:" for p in window]
 
         if cfg.task == "find_page":
-            rng.shuffle(candidates)
-            layer = self.text_layer(doc)
-            for target in candidates:
-                others = [t for p, t in texts.items() if p != target]
-                others += [layer[p] for p in window if p != target and p < len(layer)]
-                lines = quotable_lines(texts[target], others)
-                if lines:
-                    line = lines[rng.randint(len(lines))]
-                    return _PagePlan(
-                        doc=doc,
-                        pages=window,
-                        labels=labels,
-                        crops=None,
-                        target=target,
-                        turn=(prompt.format(line=line), f"Page {target + 1}"),
-                    )
-            raise ValueError("no page of the run has a line found on no other page")
+            if cfg.num_branches == (1, 1):
+                rng.shuffle(candidates)
+                layer = self.text_layer(doc)
+                for target in candidates:
+                    others = [t for p, t in texts.items() if p != target]
+                    others += [layer[p] for p in window if p != target and p < len(layer)]
+                    lines = quotable_lines(texts[target], others)
+                    if lines:
+                        line = lines[rng.randint(len(lines))]
+                        return _PagePlan(
+                            doc=doc,
+                            pages=window,
+                            labels=labels,
+                            crops=None,
+                            targets=[target],
+                            turns=[(prompt.format(line=line), f"Page {target + 1}")],
+                        )
+                raise ValueError("no page of the run has a line found on no other page")
+            n_find = int(rng.randint(cfg.num_branches[0], cfg.num_branches[1] + 1))
+            find_targets, find_turns = self._sample_find_page_turns(doc, window, texts, n_find, rng)
+            if not find_turns:
+                raise ValueError("no page of the run has a line found on no other page")
+            return _PagePlan(
+                doc=doc,
+                pages=window,
+                labels=labels,
+                crops=None,
+                targets=find_targets,
+                turns=find_turns,
+            )
 
-        target = candidates[rng.randint(len(candidates))]
-        prompt = prompt.format(page=target + 1)
         if cfg.task == "missing_page":
+            target = candidates[rng.randint(len(candidates))]
             shown = [p for p in window if p != target]
+            targets = [target]
+            turns: List[Tuple[str, str]] = [(prompt.format(page=target + 1), texts[target])]
+            if cfg.extra_find_page_branches != (0, 0):
+                n_find = int(
+                    rng.randint(
+                        cfg.extra_find_page_branches[0], cfg.extra_find_page_branches[1] + 1
+                    )
+                )
+                extra_targets, extra_turns = self._sample_find_page_turns(
+                    doc, shown, texts, n_find, rng
+                )
+                targets.extend(extra_targets)
+                turns.extend(extra_turns)
             return _PagePlan(
                 doc=doc,
                 pages=shown,
                 labels=[f"Page {p + 1}:" for p in shown],
                 crops=None,
-                target=target,
-                turn=(prompt, texts[target]),
+                targets=targets,
+                turns=turns,
             )
+
+        if cfg.num_branches == (1, 1) and cfg.extra_find_page_branches == (0, 0):
+            target = candidates[rng.randint(len(candidates))]
+            crops = (
+                [cfg.max_crops if p == target else cfg.context_max_crops for p in window]
+                if cfg.context_max_crops is not None
+                else None
+            )
+            return _PagePlan(
+                doc=doc,
+                pages=window,
+                labels=labels,
+                crops=crops,
+                targets=[target],
+                turns=[(prompt.format(page=target + 1), texts[target])],
+            )
+
+        n_transcribe = min(
+            len(candidates), int(rng.randint(cfg.num_branches[0], cfg.num_branches[1] + 1))
+        )
+        chosen = [int(p) for p in rng.choice(candidates, size=n_transcribe, replace=False)]
+        targets = list(chosen)
+        turns = [
+            (prompts[rng.randint(len(prompts))].format(page=target + 1), texts[target])
+            for target in chosen
+        ]
+        if cfg.extra_find_page_branches != (0, 0):
+            n_find = int(
+                rng.randint(cfg.extra_find_page_branches[0], cfg.extra_find_page_branches[1] + 1)
+            )
+            extra_targets, extra_turns = self._sample_find_page_turns(
+                doc, window, texts, n_find, rng
+            )
+            targets.extend(extra_targets)
+            turns.extend(extra_turns)
+        target_set = set(targets)
         crops = (
-            [cfg.max_crops if p == target else cfg.context_max_crops for p in window]
+            [cfg.max_crops if p in target_set else cfg.context_max_crops for p in window]
             if cfg.context_max_crops is not None
             else None
         )
@@ -492,12 +682,12 @@ class PdfaPagesDataset(EpochSeededExamples):
             pages=window,
             labels=labels,
             crops=crops,
-            target=target,
-            turn=(prompt, texts[target]),
+            targets=targets,
+            turns=turns,
         )
 
     def _plan(self, i: int, rng: np.random.RandomState) -> _PagePlan:
-        """Choose the document, shown pages, labels, and (prompt, answer) turn."""
+        """Choose the document, shown pages, labels, and ``(prompt, answer)`` turns."""
         if not self.multi_page:
             return self._plan_single_page(i, rng)
         return self._plan_multi_page(i, rng)
@@ -507,11 +697,15 @@ class PdfaPagesDataset(EpochSeededExamples):
         rng = self.epoch_rng(i, epoch)
         target_dim = self.target_dim_for(rng)
         plan = self._plan(i, rng)
+        turns = plan.turns
+        if cfg.annotation_sampling == "one" and len(turns) > 1:
+            k = select_annotation(cfg.seed, i, self.resolve_epoch(epoch), len(turns))
+            turns = [turns[k]]
         images = render_pdf_pages(self.pdf_bytes(plan.doc), plan.pages, target_dim)
         seq = encode_sft_example(
             self.tokenizer,
             images,
-            [plan.turn],
+            turns,
             max_crops=cfg.max_crops,
             max_images=len(images),
             image_labels=plan.labels,
@@ -521,5 +715,9 @@ class PdfaPagesDataset(EpochSeededExamples):
             token_ids=cfg.token_ids,
             message_format=cfg.message_format,
             shuffle_rng=rng,
+            branches_as_documents=cfg.annotation_sampling == "documents",
+            branches_as_sequence=cfg.annotation_sampling == "sequence",
+            max_branches_per_doc=cfg.max_turns_per_doc,
+            document_token_budget=cfg.max_sequence_length,
         )
         return truncate_for_format(seq, cfg.max_sequence_length, cfg.token_ids, cfg.message_format)

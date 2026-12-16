@@ -99,6 +99,7 @@ from .vision_alignment_data import (
     STAGE1_V7_NEMOTRON_MEAN_LOSS_WEIGHTS,
     apply_high_res_share,
     apply_nemotron_caption_overrides,
+    apply_v9_phase1_cleanups,
     build_stage1_extra_sources,
     build_stage1_gui_syn_source,
     build_stage1_nemotron_sources,
@@ -366,6 +367,25 @@ class MixedMidtrainingRecipeConfig(Config):
     """Weight decay on connector projection and pooling weights (biases and pre-norm gains stay
     at ``0.0``). ``None`` defaults to :data:`CONNECTOR_WEIGHT_DECAY` (``0.01``) for ``stage1_v7``
     and ``0.0`` for ``midtraining`` and ``stage1_v3``–``stage1_v6``."""
+    pdfa_branched: bool = False
+    """v9 Phase 1: enable multi-branch sibling turns on PDFA multi-page sources
+    (:data:`~olmo_core.internal.vision_alignment_data.STAGE1_PDFA_BRANCHED_SOURCES`)."""
+    text_rich_unlock_code_data: bool = False
+    """v9 Phase 1: attach ``code`` (all categories) and non-placeholder ``data`` (chart/diagram/doc/table)
+    sibling branches on ``text_rich_*`` sources off the same shared image crops."""
+    textocr_filter_spam: bool = False
+    """v9 Phase 1: drop ``textocr`` rows containing ``>= 3`` consecutive repeated 1-4 word phrases."""
+    sa1b_clean_v9: bool = False
+    """v9 Phase 1: cap ``sa1b_points`` to :attr:`sa1b_max_points` and drop broad stuff classes."""
+    sa1b_max_points: int = 30
+    """Point cap applied to ``sa1b_points`` when :attr:`sa1b_clean_v9` is ``True``."""
+    pointing_p_annotated_negatives: float | None = None
+    """Optional override for ``pixmo_points_v2.p_annotated_negatives`` (e.g. ``0.4``)."""
+    pointing_n_easy_samples: int | None = None
+    """Optional override for ``pixmo_points_v2.n_easy_samples`` (e.g. ``0``)."""
+    pointing_coord_format: str = "html-v2"
+    """Coordinate encoding for all pointing sources (``"html-v2"``, ``"spaced_digits"``, or
+    ``"coord_tokens"``)."""
 
 
 @dataclass
@@ -517,6 +537,9 @@ def _build_recipe(
         "recipe.annotation_max_turns_per_doc",
         "recipe.connector_lr_scale",
         "recipe.connector_weight_decay",
+        "recipe.sa1b_max_points",
+        "recipe.pointing_p_annotated_negatives",
+        "recipe.pointing_n_easy_samples",
     }
     numeric_maps = {
         "recipe.high_res_share",
@@ -1372,6 +1395,29 @@ def _check_stage1_only_options(recipe: MixedMidtrainingRecipeConfig) -> None:
             "recipe.annotation_layout",
             "stage1_v5 to stage1_v7 or recipe.annotation_documents",
         ),
+        (recipe.pdfa_branched, "recipe.pdfa_branched", "stage1_v3 to stage1_v7"),
+        (
+            recipe.text_rich_unlock_code_data,
+            "recipe.text_rich_unlock_code_data",
+            "stage1_v3 to stage1_v7",
+        ),
+        (recipe.textocr_filter_spam, "recipe.textocr_filter_spam", "stage1_v3 to stage1_v7"),
+        (recipe.sa1b_clean_v9, "recipe.sa1b_clean_v9", "stage1_v3 to stage1_v7"),
+        (
+            recipe.pointing_p_annotated_negatives is not None,
+            "recipe.pointing_p_annotated_negatives",
+            "stage1_v3 to stage1_v7",
+        ),
+        (
+            recipe.pointing_n_easy_samples is not None,
+            "recipe.pointing_n_easy_samples",
+            "stage1_v3 to stage1_v7",
+        ),
+        (
+            recipe.pointing_coord_format != "html-v2",
+            "recipe.pointing_coord_format",
+            "stage1_v3 to stage1_v7",
+        ),
     ):
         if active:
             raise OLMoConfigurationError(
@@ -1528,11 +1574,13 @@ def _build_stage1_visual_sources_and_means(
             if name in recipe.visual_loss_shares
         }
     if recipe.pdfa_loss_shares:
-        pdfa = build_stage1_pdfa_sources(recipe.sequence_length)
+        pdfa = build_stage1_pdfa_sources(recipe.sequence_length, branched=recipe.pdfa_branched)
         visual_sources.update({name: pdfa[name] for name in recipe.pdfa_loss_shares})
     if recipe.sa1b_points_loss_share:
         visual_sources[SA1B_POINTS_SOURCE_NAME] = build_stage1_sa1b_points_source(
-            recipe.sequence_length
+            recipe.sequence_length,
+            clean_v9=recipe.sa1b_clean_v9,
+            max_points=recipe.sa1b_max_points if recipe.sa1b_clean_v9 else None,
         )
     for name, path in recipe.shard_sources.items():
         visual_sources[name] = build_stage1_shard_source(
@@ -1561,6 +1609,25 @@ def _build_stage1_visual_sources_and_means(
         error_cls=OLMoConfigurationError,
         prefix="recipe.high_res_share",
     )
+    if (
+        recipe.text_rich_unlock_code_data
+        or recipe.textocr_filter_spam
+        or recipe.sa1b_clean_v9
+        or recipe.pointing_p_annotated_negatives is not None
+        or recipe.pointing_n_easy_samples is not None
+        or recipe.pointing_coord_format != "html-v2"
+    ):
+        apply_v9_phase1_cleanups(
+            visual_sources,
+            unlock_text_rich_code=recipe.text_rich_unlock_code_data,
+            unlock_text_rich_data=recipe.text_rich_unlock_code_data,
+            filter_textocr_spam=recipe.textocr_filter_spam,
+            clean_sa1b=recipe.sa1b_clean_v9,
+            sa1b_max_points=recipe.sa1b_max_points,
+            pointing_p_annotated_negatives=recipe.pointing_p_annotated_negatives,
+            pointing_n_easy_samples=recipe.pointing_n_easy_samples,
+            coord_format=recipe.pointing_coord_format,
+        )
     return visual_sources, means
 
 

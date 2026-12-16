@@ -15,13 +15,21 @@ with X/Y scaled to 0-1000 (3-digit, zero-padded) and points sorted by (x, y).
 
 from __future__ import annotations
 
-from typing import Optional, Sequence, Tuple
+import re
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from olmo_core.exceptions import OLMoConfigurationError
+
 __all__ = [
+    "COORD_FORMATS",
+    "COORD_TOKENS",
+    "validate_coord_format",
+    "format_coord",
     "format_points_tag",
     "format_multi_image_points_tag",
+    "parse_points_tag",
     "pointing_answer",
     "multi_image_pointing_answer",
     "POINTING_PROMPTS",
@@ -30,28 +38,77 @@ __all__ = [
     "MULTI_IMAGE_POINT_COUNT_PROMPTS",
 ]
 
+#: Supported coordinate encodings inside ``<points coords="...">`` tags.
+#:
+#: * ``"html-v2"``: default Molmo2/v8 3-digit zero-padded integers (``042 789``).
+#: * ``"spaced_digits"``: space-separated single digits in ``000..999`` (``0 4 2 7 8 9``), avoiding
+#:   1,000-token multi-digit BPE merges on ``dolma2`` without resizing the vocabulary.
+#: * ``"coord_tokens"``: dedicated single-digit tokens ``<|coord_0|>..<|coord_9|>``
+#:   (``<|coord_0|><|coord_4|><|coord_2|> <|coord_7|><|coord_8|><|coord_9|>``), matching Qwen3's
+#:   3-tokens-per-coordinate length with 10 shared digit embeddings.
+COORD_FORMATS: Tuple[str, ...] = ("html-v2", "spaced_digits", "coord_tokens")
 
-def _scale_point(x: float, y: float) -> Tuple[int, int]:
-    """Clamp to [0,1] then scale to 0-1000 integers (matches ``_scale_point``)."""
+#: Dedicated single-digit coordinate tokens used when ``coord_format="coord_tokens"``.
+COORD_TOKENS: Tuple[str, ...] = tuple(f"<|coord_{d}|>" for d in range(10))
+
+_COORD_TOKEN_TO_DIGIT = {tok: str(d) for d, tok in enumerate(COORD_TOKENS)}
+_COORD_TOKEN_RE = re.compile(r"<\|coord_([0-9])\|>")
+_POINTS_TAG_RE = re.compile(r'<points\s+coords="([^"]*)">.*?</points>', re.S)
+
+
+def validate_coord_format(coord_format: str) -> str:
+    """Validate that ``coord_format`` is one of :data:`COORD_FORMATS`."""
+    if coord_format not in COORD_FORMATS:
+        raise OLMoConfigurationError(
+            f"coord_format must be one of {COORD_FORMATS}, got {coord_format!r}"
+        )
+    return coord_format
+
+
+def _scale_point(x: float, y: float, *, max_val: int = 1000) -> Tuple[int, int]:
+    """Clamp to [0,1] then scale to integer coordinates in ``[0, max_val]``."""
     x = min(max(float(x), 0.0), 1.0)
     y = min(max(float(y), 0.0), 1.0)
-    return round(1000 * x), round(1000 * y)
+    return min(round(1000 * x), max_val), min(round(1000 * y), max_val)
 
 
-def format_points_tag(points_norm: Sequence[Sequence[float]], label: str) -> str:
-    """Render normalized (0-1) points for a single image as an html-v2 ``<points>`` tag.
+def format_coord(val: int, coord_format: str = "html-v2") -> str:
+    """Format one integer coordinate (0-1000, or 0-999 for ``spaced_digits``)."""
+    validate_coord_format(coord_format)
+    if coord_format == "html-v2":
+        return f"{val:03d}"
+    if coord_format == "spaced_digits":
+        clamped = min(max(int(val), 0), 999)
+        return " ".join(f"{clamped:03d}")
+    # coord_tokens
+    return "".join(COORD_TOKENS[int(ch)] for ch in f"{val:03d}")
+
+
+def format_points_tag(
+    points_norm: Sequence[Sequence[float]],
+    label: str,
+    *,
+    coord_format: str = "html-v2",
+) -> str:
+    """Render normalized (0-1) points for a single image as a ``<points>`` tag.
 
     :param points_norm: ``(N, 2)`` array-like of already-normalized ``(x, y)`` in [0, 1].
     :param label: The object label / text inside the tag.
+    :param coord_format: One of :data:`COORD_FORMATS` (default ``"html-v2"``).
 
     :returns: ``<points coords="1 1 XXX YYY ...">label</points>``; empty string if no points.
     """
-    pts = [_scale_point(x, y) for x, y in points_norm]
+    validate_coord_format(coord_format)
+    max_val = 999 if coord_format == "spaced_digits" else 1000
+    pts = [_scale_point(x, y, max_val=max_val) for x, y in points_norm]
     if not pts:
         return ""
     # Sort by (x, y) after rounding (matches build_single_image_coordinates).
     pts.sort()
-    body = " ".join(f"{i} {x:03d} {y:03d}" for i, (x, y) in enumerate(pts, start=1))
+    body = " ".join(
+        f"{i} {format_coord(x, coord_format)} {format_coord(y, coord_format)}"
+        for i, (x, y) in enumerate(pts, start=1)
+    )
     coord_str = f"1 {body}"  # leading "1" is the single image index
     return f'<points coords="{coord_str}">{label}</points>'
 
@@ -61,6 +118,8 @@ def pointing_answer(
     label: str,
     style: str,
     count: Optional[int] = None,
+    *,
+    coord_format: str = "html-v2",
 ) -> str:
     """Assemble the assistant answer text (matches ``get_point_string``).
 
@@ -69,11 +128,13 @@ def pointing_answer(
     :param style: ``"pointing"``/``"point"``/``"cosyn_point"``/``"gui_point"`` (just the
         points tag) or ``"point_count"`` (``Counting the <points…> shows a total of N.``).
     :param count: number of points; defaults to ``len(points_norm)``.
+    :param coord_format: One of :data:`COORD_FORMATS` (default ``"html-v2"``).
     """
+    validate_coord_format(coord_format)
     n = len(points_norm) if count is None else count
     if n == 0:
         return "There are none."
-    tag = format_points_tag(points_norm, label)
+    tag = format_points_tag(points_norm, label, coord_format=coord_format)
     if style in ("point_count", "point_then_count"):
         return f"Counting the {tag} shows a total of {n}."
     if style in ("count_then_point", "count_point"):
@@ -231,6 +292,8 @@ MULTI_IMAGE_COORD_SEP = ";"
 def format_multi_image_points_tag(
     points_by_image: Sequence[Tuple[int, Sequence[Sequence[float]]]],
     label: str,
+    *,
+    coord_format: str = "html-v2",
 ) -> str:
     """Render normalized points spanning several images as one ``<points>`` tag.
 
@@ -242,33 +305,102 @@ def format_multi_image_points_tag(
     :param points_by_image: ``[(image_index_1based, points_norm), ...]`` in display
         order; ``points_norm`` are already-normalized ``(x, y)`` in [0, 1].
     :param label: text inside the tag.
+    :param coord_format: One of :data:`COORD_FORMATS` (default ``"html-v2"``).
     """
+    validate_coord_format(coord_format)
+    max_val = 999 if coord_format == "spaced_digits" else 1000
     on = 1
     groups = []
     for image_index, pts_norm in points_by_image:
-        pts = [_scale_point(x, y) for x, y in pts_norm]
+        pts = [_scale_point(x, y, max_val=max_val) for x, y in pts_norm]
         pts.sort()
-        body = " ".join(f"{i} {x:03d} {y:03d}" for i, (x, y) in enumerate(pts, start=on))
+        body = " ".join(
+            f"{i} {format_coord(x, coord_format)} {format_coord(y, coord_format)}"
+            for i, (x, y) in enumerate(pts, start=on)
+        )
         on += len(pts)
         groups.append(f"{image_index} {body}")
     coord_str = MULTI_IMAGE_COORD_SEP.join(groups)
     return f'<points coords="{coord_str}">{label}</points>'
 
 
+def parse_points_tag(
+    tag: str,
+    *,
+    coord_format: Optional[str] = None,
+) -> List[Tuple[int, List[Tuple[float, float]]]]:
+    """Parse a single- or multi-image ``<points coords="...">`` tag back to normalized ``[0, 1]``
+    coordinates grouped by 1-based image index.
+
+    Supports all :data:`COORD_FORMATS`. When ``coord_format`` is ``None``, automatically detects
+    ``"coord_tokens"`` if ``<|coord_`` markers are present, otherwise assumes ``"html-v2"`` unless
+    a group's token stream matches the 7-token-per-point ``"spaced_digits"`` layout.
+    """
+    m = _POINTS_TAG_RE.search(tag)
+    if not m:
+        return []
+    raw_coords = m.group(1).strip()
+    if not raw_coords:
+        return []
+    resolved = coord_format
+    if resolved is not None:
+        validate_coord_format(resolved)
+    elif "<|coord_" in raw_coords:
+        resolved = "coord_tokens"
+
+    out: List[Tuple[int, List[Tuple[float, float]]]] = []
+    for group in raw_coords.split(MULTI_IMAGE_COORD_SEP):
+        group = group.strip()
+        if not group:
+            continue
+        if resolved == "coord_tokens":
+            group = _COORD_TOKEN_RE.sub(r"\1", group)
+        toks = group.split()
+        if len(toks) < 4:
+            continue
+        image_idx = int(toks[0])
+        rest = toks[1:]
+        use_spaced = resolved == "spaced_digits"
+        if resolved is None and len(rest) % 7 == 0:
+            # html-v2 coordinates are always 3-4 digits (000..1000), whereas spaced_digits
+            # emits six single-digit tokens per point.
+            use_spaced = all(
+                len(rest[k + d]) == 1 and rest[k + d].isdigit()
+                for k in range(0, len(rest), 7)
+                for d in range(1, 7)
+            )
+        pts: List[Tuple[float, float]] = []
+        if use_spaced:
+            for k in range(0, len(rest) - 6, 7):
+                x = int("".join(rest[k + 1 : k + 4])) / 1000.0
+                y = int("".join(rest[k + 4 : k + 7])) / 1000.0
+                pts.append((x, y))
+        else:
+            for k in range(0, len(rest) - 2, 3):
+                x = int(rest[k + 1]) / 1000.0
+                y = int(rest[k + 2]) / 1000.0
+                pts.append((x, y))
+        out.append((image_idx, pts))
+    return out
+
+
 def multi_image_pointing_answer(
     points_by_image: Sequence[Tuple[int, Sequence[Sequence[float]]]],
     label: str,
     style: str,
+    *,
+    coord_format: str = "html-v2",
 ) -> str:
     """Assemble the assistant answer for multi-image pointing styles.
 
     Same phrasing as the single-image :func:`pointing_answer`
     (mm_olmo ``build_point_output``), with the count summed over all images.
     """
+    validate_coord_format(coord_format)
     n = sum(len(p) for _, p in points_by_image)
     if n == 0:
         return "There are none."
-    tag = format_multi_image_points_tag(points_by_image, label)
+    tag = format_multi_image_points_tag(points_by_image, label, coord_format=coord_format)
     if style in ("multi_image_point_then_count", "point_then_count", "point_count"):
         return f"Counting the {tag} shows a total of {n}."
     if style in ("multi_image_count_then_point", "count_then_point"):

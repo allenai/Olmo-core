@@ -173,6 +173,9 @@ class SftFormatter:
     p_multi_point_all_image: float = 0.5
     """Probability that a multi-image pointing question targets "all images" instead of
     a random image subset (mm_olmo stage-2 sets 0.5)."""
+    coord_format: str = "html-v2"
+    """Coordinate encoding passed to :func:`~.grounding.pointing_answer` /
+    :func:`~.grounding.multi_image_pointing_answer` (see :data:`~.grounding.COORD_FORMATS`)."""
 
     #: System-prompt families that prefix the style name.
     STYLE_AND_LENGTH_FAMILIES = frozenset({"style_and_length", "style_and_length_v2"})
@@ -283,8 +286,8 @@ class SftFormatter:
         # mm_olmo's count is always len(points) (data_formatter.py:1141) — never a
         # dataset-provided "count" field, which its formatter cannot even see.
         if style in ("point_count", "point_then_count"):
-            return pointing_answer(norm, label, "point_count")
-        return pointing_answer(norm, label, "pointing")
+            return pointing_answer(norm, label, "point_count", coord_format=self.coord_format)
+        return pointing_answer(norm, label, "pointing", coord_format=self.coord_format)
 
     def _format_multi_image_points(
         self, example: Dict[str, Any], rng: np.random.RandomState, is_training: bool
@@ -381,7 +384,9 @@ class SftFormatter:
             # clip_points clamping is equivalent to the [0, 1] clamp inside
             # _scale_point after normalization.
             by_image.append((i + 1, [(x / scale, y / scale) for x, y in xy]))
-        return question, multi_image_pointing_answer(by_image, selected_label, style)
+        return question, multi_image_pointing_answer(
+            by_image, selected_label, style, coord_format=self.coord_format
+        )
 
     def _needs_formatted_message(self, msg: Dict[str, Any]) -> bool:
         style_str = str(msg.get("style", ""))

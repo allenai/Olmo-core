@@ -55,6 +55,7 @@ from olmo_core.config import Config
 from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 
+from .grounding import validate_coord_format
 from .paths import PIXMO_DATASETS, PIXMO_POINTS_V2
 from .pixmo_points import FAILED_AUDIT_RESULTS, _build_example, _load_split, _open_image
 from .sft_common import (
@@ -75,11 +76,64 @@ __all__ = [
     "POINTS_V2_HELDOUT_PATHS",
     "COUNT_V2_HELDOUT_PATHS",
     "FAILED_AUDIT_RESULTS",
+    "SA1B_STUFF_EXCLUDE_LABELS",
     "PixMoPointsV2DatasetConfig",
     "PixMoPointsV2Dataset",
     "PixMoCountV2DatasetConfig",
     "PixMoCountV2Dataset",
 ]
+
+#: Curated broad stuff / amorphous background classes to exclude on ``sa1b_points`` (v9 hygiene).
+#: Keeps sharp countable objects (``person``, ``tree``, ``window``, ``car``, ``sign``, etc.) while
+#: removing uncountable background regions that receive sprayed point clouds in SA-1B.
+SA1B_STUFF_EXCLUDE_LABELS: Tuple[str, ...] = (
+    "street",
+    "building",
+    "building facade",
+    "facade",
+    "crowd",
+    "crowd of people",
+    "road",
+    "highway",
+    "sidewalk",
+    "pavement",
+    "asphalt",
+    "floor",
+    "ceiling",
+    "roof",
+    "wall",
+    "stone wall",
+    "brick wall",
+    "sky",
+    "clouds",
+    "ground",
+    "grass",
+    "lawn",
+    "dirt",
+    "sand",
+    "snow",
+    "water",
+    "river",
+    "lake",
+    "pond",
+    "canal",
+    "sea",
+    "ocean",
+    "beach",
+    "mountain",
+    "mountains",
+    "hill",
+    "hills",
+    "field",
+    "forest",
+    "foliage",
+    "vegetation",
+    "greenery",
+    "background",
+    "landscape",
+    "cityscape",
+    "skyline",
+)
 
 log = logging.getLogger(__name__)
 
@@ -197,6 +251,19 @@ class PixMoPointsV2DatasetConfig(Config):
     """Annotations with fewer points are skipped; ``0`` keeps the annotated empty sets, which
     render as ``"There are none."``."""
 
+    exclude_labels: Tuple[str, ...] = ()
+    """Optional case-insensitive label denylist (e.g. :data:`SA1B_STUFF_EXCLUDE_LABELS` to drop
+    broad stuff classes on ``sa1b_points``). Enforced consistently in ``_build_index``, ``keep``,
+    and negative sampling."""
+
+    p_annotated_negatives: float = 1.0
+    """Expected fraction of each image's annotated empty point sets (``len(points) == 0``) kept per
+    epoch via stochastic rounding. ``1.0`` keeps all annotated absences (v8 default); ``0.0`` drops
+    them at index time; ``0.35``–``0.5`` curbs the pointing over-refusal prior."""
+
+    coord_format: str = "html-v2"
+    """Coordinate encoding for ``<points>`` tags (see :data:`~.grounding.COORD_FORMATS`)."""
+
     filter_audit: bool = False
     """Drop annotations whose ``audit_result`` is ``error`` / ``clear_error``."""
 
@@ -261,10 +328,15 @@ class PixMoPointsV2DatasetConfig(Config):
             raise OLMoConfigurationError("audit_style must be None or name at least one style")
         if not 0.0 <= self.p_paired_negatives <= 1.0:
             raise OLMoConfigurationError("p_paired_negatives must be in [0, 1]")
+        if not 0.0 <= self.p_annotated_negatives <= 1.0:
+            raise OLMoConfigurationError("p_annotated_negatives must be in [0, 1]")
         if self.min_points < 0 or self.max_points < self.min_points:
             raise OLMoConfigurationError("need 0 <= min_points <= max_points")
         if self.n_easy_samples < 0 or self.n_hard_negatives < 0:
             raise OLMoConfigurationError("n_easy_samples / n_hard_negatives must be >= 0")
+        if any(not isinstance(lbl, str) or not lbl.strip() for lbl in self.exclude_labels):
+            raise OLMoConfigurationError("exclude_labels entries must be non-empty strings")
+        validate_coord_format(self.coord_format)
         validate_annotation_sampling(self.annotation_sampling, self.loss_token_weighting)
         validate_max_turns_per_doc(self.max_turns_per_doc, self.annotation_sampling)
         validate_crop_config(self.max_crops, self.p_high_res, self.high_res_max_crops)
@@ -342,6 +414,7 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
     def __init__(self, config: PixMoPointsV2DatasetConfig, tokenizer):
         self.config = config
         self.tokenizer = tokenizer
+        self._excluded_labels: Set[str] = {lbl.strip().lower() for lbl in config.exclude_labels}
         self._data = _load_split(config.dataset_path, "train")
         self._index = self._build_index()
         log.info(
@@ -354,6 +427,10 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
         )
 
     # -- selection -------------------------------------------------------------------------
+
+    def _effective_min_points(self) -> int:
+        cfg = self.config
+        return max(cfg.min_points, 1) if cfg.p_annotated_negatives == 0.0 else cfg.min_points
 
     def keep(self, anno: Dict[str, Any]) -> bool:
         """Whether to train on this annotation (mm_olmo ``PixMoPointV2._keep``, pointing leg).
@@ -368,12 +445,14 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
         label = anno.get("label")
         if not label or not label.strip():
             return False
+        if self._excluded_labels and label.strip().lower() in self._excluded_labels:
+            return False
         if cfg.filter_audit and _failed_audit(anno.get("audit_result")):
             return False
         points = anno.get("points")
         if points is None:
             return False
-        return cfg.min_points <= len(points) <= cfg.max_points
+        return self._effective_min_points() <= len(points) <= cfg.max_points
 
     def _build_index(self) -> np.ndarray:
         """Row indices with ``kind``'s source and at least one annotation passing :meth:`keep`
@@ -384,14 +463,22 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
 
         cfg = self.config
         table = self._data.data
+        eff_min_points = self._effective_min_points()
+        excluded_arr = (
+            pa.array(sorted(self._excluded_labels)) if self._excluded_labels else None
+        )
 
         def _keep_flat(flat) -> np.ndarray:
             n_points = pc.list_value_length(flat.field("points")).to_numpy(zero_copy_only=False)
             n_points = np.nan_to_num(n_points.astype(np.float64), nan=-1)
-            has_label = _bool_np(
-                pc.invert(pc.equal(pc.utf8_trim_whitespace(flat.field("label")), ""))
-            )
-            keep = has_label & (n_points >= cfg.min_points) & (n_points <= cfg.max_points)
+            trimmed = pc.utf8_trim_whitespace(flat.field("label"))
+            has_label = _bool_np(pc.invert(pc.equal(trimmed, "")))
+            keep = has_label & (n_points >= eff_min_points) & (n_points <= cfg.max_points)
+            if excluded_arr is not None:
+                is_excluded = _bool_np(
+                    pc.is_in(pc.utf8_lower(trimmed), value_set=excluded_arr)
+                )
+                keep &= ~is_excluded
             if cfg.filter_audit:
                 failed = _bool_np(
                     pc.is_in(
@@ -428,6 +515,7 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
         cfg = self.config
         messages: List[Dict[str, Any]] = []
         weights: List[Optional[float]] = []
+        annotated_negatives: List[str] = []
         negatives: List[str] = []
 
         for anno in row["annotations"]:
@@ -436,7 +524,7 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
             label = anno["label"].strip()
             raw = anno["points"]
             if len(raw) == 0:
-                negatives.append(label)  # an annotated absence
+                annotated_negatives.append(label)  # an annotated absence
                 continue
             # Rows carry (x, y, depth) per point; only x, y are rendered.
             points = np.asarray(raw, dtype=np.float64).reshape(len(raw), -1)[:, :2]
@@ -449,9 +537,26 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
             )
             weights.append(None)
 
-        easy = [str(x) for x in row.get("easy_negatives") or []]
+        if annotated_negatives:
+            if cfg.p_annotated_negatives >= 1.0:
+                negatives += annotated_negatives
+            elif cfg.p_annotated_negatives > 0.0:
+                expected = len(annotated_negatives) * cfg.p_annotated_negatives
+                n_keep = int(expected) + int((expected - int(expected)) > rng.random())
+                if n_keep >= len(annotated_negatives):
+                    negatives += annotated_negatives
+                elif n_keep > 0:
+                    chosen_idx = rng.choice(len(annotated_negatives), size=n_keep, replace=False)
+                    negatives += [annotated_negatives[int(j)] for j in chosen_idx]
+
+        def _filter_neg(items: List[str]) -> List[str]:
+            if not self._excluded_labels:
+                return items
+            return [x for x in items if x.strip().lower() not in self._excluded_labels]
+
+        easy = _filter_neg([str(x) for x in row.get("easy_negatives") or []])
         if cfg.n_hard_negatives > 0:
-            pool = easy + [str(x) for x in row.get("paired_negatives") or []]
+            pool = easy + _filter_neg([str(x) for x in row.get("paired_negatives") or []])
             if len(pool) > cfg.n_hard_negatives:
                 pool = [str(x) for x in rng.choice(pool, size=cfg.n_hard_negatives, replace=False)]
             negatives += pool
@@ -464,12 +569,16 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
             negatives += sample
         if cfg.p_paired_negatives > 0:
             key = "paired_negatives_v2" if cfg.v2_paired_negatives else "paired_negatives"
-            paired = [str(x) for x in row.get(key) or []]
+            paired = _filter_neg([str(x) for x in row.get(key) or []])
             expected = len(paired) * cfg.p_paired_negatives
             n_paired = int(expected) + int((expected - int(expected)) > rng.random())
             if len(paired) > n_paired:
                 paired = [str(x) for x in rng.choice(paired, size=n_paired, replace=False)]
             negatives += paired
+
+        # Guarantee at least one branch when subsampling annotated negatives on an absence-only row.
+        if not messages and not negatives and annotated_negatives and cfg.p_annotated_negatives > 0.0:
+            negatives.append(annotated_negatives[int(rng.randint(len(annotated_negatives)))])
 
         for label in negatives:
             messages.append(
@@ -496,7 +605,7 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
         # Per (row, epoch): the negative sub-sampling in `format_row` has to rotate across epochs.
         rng = self.epoch_rng(i, epoch)
         messages, weights = self.format_row(row, rng)
-        fmt = SftFormatter(seed=cfg.seed, **STAGE1_PROMPT_FAMILY)
+        fmt = SftFormatter(seed=cfg.seed, coord_format=cfg.coord_format, **STAGE1_PROMPT_FAMILY)
         if _released_layout(cfg):
             branches = [fmt.format_turns(msg, index=i, rng=rng)[0] for msg in messages]
             return _build_example(
@@ -549,6 +658,12 @@ class PixMoCountV2DatasetConfig(Config):
     """Styles drawn for audit-failed point sets that are kept, e.g.
     ``("aux_point_count", "aux_pointing")``."""
 
+    exclude_labels: Tuple[str, ...] = ()
+    """Optional case-insensitive label denylist applied consistently in ``_build_index`` and ``keep``."""
+
+    coord_format: str = "html-v2"
+    """Coordinate encoding for ``<points>`` tags (see :data:`~.grounding.COORD_FORMATS`)."""
+
     max_crops: int = 8
     p_high_res: float = 0.0
     """Probability that a training example is cropped with :attr:`high_res_max_crops` instead of
@@ -581,6 +696,9 @@ class PixMoCountV2DatasetConfig(Config):
             raise OLMoConfigurationError("style must name at least one style")
         if self.audit_style is not None and not self.audit_style:
             raise OLMoConfigurationError("audit_style must be None or name at least one style")
+        if any(not isinstance(lbl, str) or not lbl.strip() for lbl in self.exclude_labels):
+            raise OLMoConfigurationError("exclude_labels entries must be non-empty strings")
+        validate_coord_format(self.coord_format)
         validate_annotation_sampling(self.annotation_sampling, self.loss_token_weighting)
         validate_max_turns_per_doc(self.max_turns_per_doc, self.annotation_sampling)
         validate_crop_config(self.max_crops, self.p_high_res, self.high_res_max_crops)
@@ -597,6 +715,7 @@ class PixMoCountV2Dataset(EpochSeededExamples):
     def __init__(self, config: PixMoCountV2DatasetConfig, tokenizer):
         self.config = config
         self.tokenizer = tokenizer
+        self._excluded_labels: Set[str] = {lbl.strip().lower() for lbl in config.exclude_labels}
         self._data = _load_split(config.dataset_path, "train")
         self._index = self._build_index()
         log.info(
@@ -622,6 +741,8 @@ class PixMoCountV2Dataset(EpochSeededExamples):
         label = anno.get("label")
         if not label or not label.strip():
             return False
+        if self._excluded_labels and label.strip().lower() in self._excluded_labels:
+            return False
         return anno.get("points") is not None
 
     def _build_index(self) -> np.ndarray:
@@ -630,11 +751,18 @@ class PixMoCountV2Dataset(EpochSeededExamples):
         import pyarrow as pa
         import pyarrow.compute as pc
 
+        excluded_arr = (
+            pa.array(sorted(self._excluded_labels)) if self._excluded_labels else None
+        )
+
         def _keep_flat(flat) -> np.ndarray:
-            # Mirrors `keep`: a usable label and non-null points, then the audit filter.
-            keep = _bool_np(
-                pc.invert(pc.equal(pc.utf8_trim_whitespace(flat.field("label")), ""))
-            ) & ~_bool_np(pc.is_null(flat.field("points")))
+            # Mirrors `keep`: a usable label and non-null points, then exclusions and audit filter.
+            trimmed = pc.utf8_trim_whitespace(flat.field("label"))
+            keep = _bool_np(pc.invert(pc.equal(trimmed, ""))) & ~_bool_np(
+                pc.is_null(flat.field("points"))
+            )
+            if excluded_arr is not None:
+                keep &= ~_bool_np(pc.is_in(pc.utf8_lower(trimmed), value_set=excluded_arr))
             if self.config.filter_audit:
                 keep &= ~_bool_np(
                     pc.is_in(
@@ -693,7 +821,7 @@ class PixMoCountV2Dataset(EpochSeededExamples):
         rng = self.epoch_rng(i, epoch)
         pil = _open_image(row["image"])
         messages = self.format_row(row, rng, pil.size)
-        fmt = SftFormatter(seed=cfg.seed, **STAGE1_PROMPT_FAMILY)
+        fmt = SftFormatter(seed=cfg.seed, coord_format=cfg.coord_format, **STAGE1_PROMPT_FAMILY)
         if _released_layout(cfg):
             branches = [fmt.format_turns(msg, index=i, rng=rng)[0] for msg in messages]
             return _build_example(

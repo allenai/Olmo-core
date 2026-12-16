@@ -51,6 +51,8 @@ __all__ = [
     "OcrCaptionTarsDatasetConfig",
     "OcrCaptionTarsDataset",
     "strip_text_tags",
+    "has_consecutive_repeats",
+    "collapse_consecutive_repeats",
     "default_index_cache_dir",
 ]
 
@@ -62,6 +64,7 @@ INDEX_FORMAT_VERSION = 2
 """Bumped when the cached ``.npz`` layout changes, so an old cache is ignored rather than
 mis-read (v2 stores ``keys`` as unicode; v1 stored ASCII-only bytes)."""
 _TEXT_TAG_RE = re.compile(r"^\s*<text>\s*(.*?)\s*</text>\s*$", re.S)
+_EDGE_PUNCT_RE = re.compile(r"^[^\w]+|[^\w]+$")
 
 
 def strip_text_tags(text: str) -> str:
@@ -69,6 +72,57 @@ def strip_text_tags(text: str) -> str:
     (only the outer pair; anything inside is kept verbatim)."""
     m = _TEXT_TAG_RE.match(text)
     return m.group(1) if m else text
+
+
+def _normalize_repeat_token(tok: str) -> str:
+    stripped = _EDGE_PUNCT_RE.sub("", tok).lower()
+    return stripped if stripped else tok.lower()
+
+
+def has_consecutive_repeats(text: str, max_repeats: int, *, ngram_max: int = 1) -> bool:
+    """Return ``True`` if ``text`` contains any 1..``ngram_max``-word phrase repeated more than
+    ``max_repeats`` times consecutively (case- and edge-punctuation-insensitive)."""
+    if max_repeats < 1 or ngram_max < 1:
+        raise ValueError("max_repeats and ngram_max must be >= 1")
+    norm = [_normalize_repeat_token(t) for t in text.split()]
+    n = len(norm)
+    needed = max_repeats + 1
+    for g in range(1, min(ngram_max, n // needed) + 1):
+        limit = n - needed * g + 1
+        for i in range(limit):
+            unit = norm[i : i + g]
+            if all(norm[i + k * g : i + (k + 1) * g] == unit for k in range(1, needed)):
+                return True
+    return False
+
+
+def collapse_consecutive_repeats(text: str, max_repeats: int, *, ngram_max: int = 1) -> str:
+    """Collapse any consecutive repetition of a 1..``ngram_max``-word phrase exceeding
+    ``max_repeats`` occurrences down to ``max_repeats`` copies."""
+    if max_repeats < 1 or ngram_max < 1:
+        raise ValueError("max_repeats and ngram_max must be >= 1")
+    tokens = text.split()
+    if len(tokens) <= max_repeats:
+        return text
+    for g in range(1, ngram_max + 1):
+        norm = [_normalize_repeat_token(t) for t in tokens]
+        out: List[str] = []
+        i = 0
+        n = len(tokens)
+        while i < n:
+            if i + g <= n:
+                unit = norm[i : i + g]
+                run = 1
+                while i + (run + 1) * g <= n and norm[i + run * g : i + (run + 1) * g] == unit:
+                    run += 1
+                if run > max_repeats:
+                    out.extend(tokens[i : i + max_repeats * g])
+                    i += run * g
+                    continue
+            out.append(tokens[i])
+            i += 1
+        tokens = out
+    return " ".join(tokens)
 
 
 def default_index_cache_dir() -> str:
@@ -270,6 +324,19 @@ class OcrCaptionTarsDatasetConfig(Config):
     """Drop the ``<text>...</text>`` wrapper of OCR-type sources so the target is the bare text,
     like olmOCR-mix's ``natural_text``."""
 
+    max_consecutive_repeats: Optional[int] = None
+    """Optional spam filter targeting consecutive repeated words/phrases (e.g. ``2`` flags any
+    run of ``>= 3`` identical consecutive words in ``textocr_v6_tars``). ``None`` disables filtering."""
+
+    repeat_ngram_max: int = 1
+    """Maximum n-gram length checked by :attr:`max_consecutive_repeats` (``1`` checks single
+    words; e.g. ``4`` also catches repeated 2-4 word OCR loops)."""
+
+    repeat_filter_mode: str = "drop"
+    """Action when :attr:`max_consecutive_repeats` triggers: ``"drop"`` skips the sample via
+    :func:`~.sft_common.get_example_with_skip`, ``"collapse"`` trims repeated runs to
+    :attr:`max_consecutive_repeats` occurrences."""
+
     shard_glob: str = "*.tar"
     exclude_keys_path: Optional[str] = None
     """Optional JSON file listing tar member stems to drop (e.g. eval-deduplicated keys)."""
@@ -303,6 +370,18 @@ class OcrCaptionTarsDatasetConfig(Config):
             raise OLMoConfigurationError("text_field must be a JSON field name")
         if self.index_threads < 1:
             raise OLMoConfigurationError("index_threads must be >= 1")
+        if self.max_consecutive_repeats is not None and self.max_consecutive_repeats < 1:
+            raise OLMoConfigurationError(
+                f"max_consecutive_repeats must be None or >= 1, got {self.max_consecutive_repeats}"
+            )
+        if self.repeat_ngram_max < 1:
+            raise OLMoConfigurationError(
+                f"repeat_ngram_max must be >= 1, got {self.repeat_ngram_max}"
+            )
+        if self.repeat_filter_mode not in ("drop", "collapse"):
+            raise OLMoConfigurationError(
+                f"repeat_filter_mode must be 'drop' or 'collapse', got {self.repeat_filter_mode!r}"
+            )
         validate_sft_message_format(self.message_format)
         validate_crop_config(self.max_crops, self.p_high_res, self.high_res_max_crops)
 
@@ -376,6 +455,16 @@ class OcrCaptionTarsDataset(EpochSeededExamples):
         text = strip_text_tags(raw) if cfg.strip_text_tags else raw
         if not text.strip():
             raise ValueError("empty target text")
+        if cfg.max_consecutive_repeats is not None:
+            if cfg.repeat_filter_mode == "drop":
+                if has_consecutive_repeats(
+                    text, cfg.max_consecutive_repeats, ngram_max=cfg.repeat_ngram_max
+                ):
+                    raise ValueError("repeated token spam")
+            else:
+                text = collapse_consecutive_repeats(
+                    text, cfg.max_consecutive_repeats, ngram_max=cfg.repeat_ngram_max
+                )
         return text
 
     def __getitem__(self, index: int) -> Dict[str, np.ndarray]:

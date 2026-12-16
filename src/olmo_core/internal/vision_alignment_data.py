@@ -1194,23 +1194,60 @@ STAGE1_PDFA_SOURCES: dict[str, dict[str, Any]] = {
 """PDFA page sources (:mod:`olmo_core.data.multimodal.pdfa_pages`): single-page transcription
 and multi-page tasks over short (4-19) and long (20-64) page windows."""
 
+STAGE1_PDFA_BRANCHED_SOURCES: dict[str, dict[str, Any]] = {
+    "pdfa_page_ocr": {"task": "page_ocr"},
+    "pdfa_transcribe_page": {
+        "task": "transcribe_page",
+        "window_pages": (4, 19),
+        "num_branches": (4, 5),
+        "extra_find_page_branches": (8, 12),
+    },
+    "pdfa_transcribe_page_long": {
+        "task": "transcribe_page",
+        "window_pages": (20, 64),
+        "min_doc_pages": 20,
+        "num_branches": (4, 5),
+        "extra_find_page_branches": (8, 12),
+    },
+    "pdfa_find_page": {
+        "task": "find_page",
+        "window_pages": (4, 19),
+        "num_branches": (8, 12),
+    },
+    "pdfa_find_page_long": {
+        "task": "find_page",
+        "window_pages": (20, 64),
+        "min_doc_pages": 20,
+        "num_branches": (8, 12),
+    },
+    "pdfa_page_order": {"task": "page_order", "window_pages": (4, 20)},
+}
+"""v9 branched PDFA multi-page settings: amortizes one 4-64p ViT+LM encode across 4-5
+``transcribe_page`` and 8-12 ``find_page`` sibling branches."""
+
 
 def build_stage1_pdfa_sources(
-    sequence_length: int, dataset_path: str | None = None
+    sequence_length: int,
+    dataset_path: str | None = None,
+    *,
+    branched: bool = False,
 ) -> dict[str, Config]:
     """Configure the PDFA page sources, in :data:`STAGE1_PDFA_SOURCES` order.
 
     :param sequence_length: Maximum serialized example length.
     :param dataset_path: Root of the PDFA pages build; the module default when ``None``.
+    :param branched: When ``True``, use :data:`STAGE1_PDFA_BRANCHED_SOURCES` to emit multiple
+        sibling branches off each shared multi-page prefix.
     """
     from olmo_core.data.multimodal.paths import PDFA_PAGES
     from olmo_core.data.multimodal.pdfa_pages import PdfaPagesDatasetConfig
 
     common = _stage1_document_common(sequence_length)
     root = PDFA_PAGES if dataset_path is None else dataset_path
+    spec = STAGE1_PDFA_BRANCHED_SOURCES if branched else STAGE1_PDFA_SOURCES
     return {
         name: PdfaPagesDatasetConfig(dataset_path=root, **common, **settings)
-        for name, settings in STAGE1_PDFA_SOURCES.items()
+        for name, settings in spec.items()
     }
 
 
@@ -1267,20 +1304,40 @@ SA1B_POINTS_SOURCE_NAME = "sa1b_points"
 
 
 def build_stage1_sa1b_points_source(
-    sequence_length: int, dataset_path: str | None = None
+    sequence_length: int,
+    dataset_path: str | None = None,
+    *,
+    clean_v9: bool = False,
+    max_points: int | None = None,
+    exclude_labels: tuple[str, ...] | None = None,
 ) -> Config:
     """Configure SA-1B concept points using :class:`PixMoPointsV2DatasetConfig`.
 
     :param sequence_length: Maximum serialized example length.
     :param dataset_path: Prepared ``save_to_disk`` directory; the module default when ``None``.
+    :param clean_v9: When ``True``, apply v9 Wave-1 hygiene defaults (``max_points=30`` and
+        ``exclude_labels=SA1B_STUFF_EXCLUDE_LABELS``) unless explicitly overridden.
     """
     from olmo_core.data.multimodal.paths import SA1B_POINTS
-    from olmo_core.data.multimodal.pixmo_points_v2 import PixMoPointsV2DatasetConfig
+    from olmo_core.data.multimodal.pixmo_points_v2 import (
+        SA1B_STUFF_EXCLUDE_LABELS,
+        PixMoPointsV2DatasetConfig,
+    )
 
     common = _stage1_document_common(sequence_length)
+    resolved_max_points = (
+        max_points if max_points is not None else (30 if clean_v9 else 60)
+    )
+    resolved_exclude = (
+        exclude_labels
+        if exclude_labels is not None
+        else (SA1B_STUFF_EXCLUDE_LABELS if clean_v9 else ())
+    )
     return PixMoPointsV2DatasetConfig(
         dataset_path=SA1B_POINTS if dataset_path is None else dataset_path,
         heldout_paths=(),
+        max_points=resolved_max_points,
+        exclude_labels=resolved_exclude,
         n_easy_samples=0,
         p_paired_negatives=0.0,
         annotation_sampling="documents",
@@ -1665,6 +1722,101 @@ def apply_high_res_share(
             raise error_cls(f"{prefix}.{name} must be in [0, 1], got {share}")
         setattr(config, "p_high_res", share_f)
         setattr(config, "high_res_max_crops", high_res_max_crops)
+
+
+STAGE1_V9_PHASE1_DROPPED_V8_SOURCES: tuple[str, ...] = (
+    "nemotron_sparsetables",
+    "nemotron_fintabnet",
+    "nemotron_babyvision",
+    "nemotron_deepvision",
+    "nemotron_hopchain",
+)
+"""Wave-1 junk v8 sources to drop in v9 Phase 1 (empty gibberish tables and leaked SFT CoT)."""
+
+
+def apply_v9_phase1_cleanups(
+    sources: dict[str, Any],
+    *,
+    unlock_text_rich_code: bool = False,
+    unlock_text_rich_data: bool = False,
+    filter_textocr_spam: bool = False,
+    clean_sa1b: bool = False,
+    sa1b_max_points: int = 30,
+    pointing_p_annotated_negatives: float | None = None,
+    pointing_n_easy_samples: int | None = None,
+    coord_format: str = "html-v2",
+) -> None:
+    """Apply opt-in v9 Phase-1 source hygiene and branching upgrades in place.
+
+    Every option defaults to inert v8-identical behavior.
+    """
+    from olmo_core.data.multimodal.grounding import validate_coord_format
+    from olmo_core.data.multimodal.multi_image_datasets import PixMoMultiPointsDatasetConfig
+    from olmo_core.data.multimodal.ocr_caption_tars import OcrCaptionTarsDatasetConfig
+    from olmo_core.data.multimodal.pixmo_points import (
+        CoSynPointDatasetConfig,
+        PixMoCountDatasetConfig,
+        PixMoPointsDatasetConfig,
+    )
+    from olmo_core.data.multimodal.pixmo_points_v2 import (
+        SA1B_STUFF_EXCLUDE_LABELS,
+        PixMoCountV2DatasetConfig,
+        PixMoPointsV2DatasetConfig,
+    )
+    from olmo_core.data.multimodal.text_rich_caption import TextRichCaptionDatasetConfig
+
+    validate_coord_format(coord_format)
+    if sa1b_max_points < 1:
+        raise OLMoConfigurationError(f"sa1b_max_points must be >= 1, got {sa1b_max_points}")
+    if pointing_p_annotated_negatives is not None and not (
+        0.0 <= pointing_p_annotated_negatives <= 1.0
+    ):
+        raise OLMoConfigurationError(
+            f"pointing_p_annotated_negatives must be in [0, 1], got {pointing_p_annotated_negatives}"
+        )
+    if pointing_n_easy_samples is not None and pointing_n_easy_samples < 0:
+        raise OLMoConfigurationError(
+            f"pointing_n_easy_samples must be >= 0, got {pointing_n_easy_samples}"
+        )
+    pointing_types = (
+        PixMoPointsV2DatasetConfig,
+        PixMoCountV2DatasetConfig,
+        PixMoPointsDatasetConfig,
+        PixMoCountDatasetConfig,
+        CoSynPointDatasetConfig,
+        PixMoMultiPointsDatasetConfig,
+    )
+    for name, source in sources.items():
+        config = getattr(source, "dataset", source)
+        if isinstance(config, TextRichCaptionDatasetConfig) and (
+            unlock_text_rich_code or unlock_text_rich_data
+        ):
+            levels = list(config.levels)
+            if unlock_text_rich_code and "code" not in levels:
+                levels.append("code")
+            if unlock_text_rich_data and config.category != "graphic" and "data" not in levels:
+                levels.append("data")
+            config.levels = tuple(levels)
+        if (
+            filter_textocr_spam
+            and isinstance(config, OcrCaptionTarsDatasetConfig)
+            and config.style == "textocr"
+        ):
+            config.max_consecutive_repeats = 2
+            config.repeat_ngram_max = 4
+            config.repeat_filter_mode = "drop"
+        if clean_sa1b and name == SA1B_POINTS_SOURCE_NAME and isinstance(
+            config, PixMoPointsV2DatasetConfig
+        ):
+            config.max_points = sa1b_max_points
+            config.exclude_labels = SA1B_STUFF_EXCLUDE_LABELS
+        if name == "pixmo_points_v2" and isinstance(config, PixMoPointsV2DatasetConfig):
+            if pointing_p_annotated_negatives is not None:
+                config.p_annotated_negatives = pointing_p_annotated_negatives
+            if pointing_n_easy_samples is not None:
+                config.n_easy_samples = pointing_n_easy_samples
+        if coord_format != "html-v2" and isinstance(config, pointing_types):
+            config.coord_format = coord_format
 
 
 # ---------------------------------------------------------------------------------------------

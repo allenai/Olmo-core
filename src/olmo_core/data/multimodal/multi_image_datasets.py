@@ -35,6 +35,7 @@ from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 
 from .dataset_compat import load_from_disk_compat
 from .detect_counting_question import is_pixmo_point_and_count_question
+from .grounding import validate_coord_format
 from .message_sequence import encode_sft_example
 from .paths import ACADEMIC_DATASETS, PIXMO_DATASETS, TORCH_DATASETS
 from .pixmo_ama import NO_POINT_PREFIX
@@ -443,6 +444,7 @@ class PixMoMultiPointsDatasetConfig(Config):
     message_format: SftMessageFormat = "qwen3"
     prompt_templates: str = "uber_model_v2"
     system_prompt: str = "demo_or_style_v2"
+    coord_format: str = "html-v2"
     seed: int = 0
 
     def validate(self) -> None:
@@ -452,6 +454,7 @@ class PixMoMultiPointsDatasetConfig(Config):
             raise OLMoConfigurationError(f"max_images must be >= 1, got {self.max_images!r}")
         validate_sft_message_format(self.message_format)
         validate_crop_config(self.max_crops, self.p_high_res, self.high_res_max_crops)
+        validate_coord_format(self.coord_format)
 
     def build(self, tokenizer) -> "PixMoMultiPointsDataset":
         self.validate()
@@ -467,6 +470,7 @@ class PixMoMultiPointsDataset(EpochSeededExamples):
             seed=config.seed,
             prompt_templates=config.prompt_templates,
             system_prompt=config.system_prompt,
+            coord_format=config.coord_format,
         )
         path = config.dataset_path or join(PIXMO_DATASETS, "pixmo-multi-points")
         ds = load_from_disk_compat(path)

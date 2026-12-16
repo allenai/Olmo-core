@@ -34,7 +34,7 @@ from olmo_core.nn.vision.molmo2_tokens import (
     Molmo2TokenIds,
 )
 
-from .grounding import normalize_points, pointing_answer
+from .grounding import normalize_points, pointing_answer, validate_coord_format
 from .message_sequence import encode_sft_example
 from .paths import PIXMO_DATASETS
 from .qwen3_layout import branch_context_ids, image_prefix_ids
@@ -137,6 +137,7 @@ def _adapter_fingerprint(
         ("annotation_sampling", "all"),
         ("max_turns_per_doc", None),
         ("filter_audit", False),
+        ("coord_format", "html-v2"),
     ):
         if key in fingerprint_config and fingerprint_config[key] == default:
             fingerprint_config.pop(key)
@@ -628,6 +629,8 @@ class PixMoPointsDatasetConfig(Config):
     max_turns_per_doc: Optional[int] = None
     """With ``annotation_sampling="sequence"``, cap how many annotations appear in each document
     before resetting ``document_ids`` and repeating the image prefix (sharing the image crops)."""
+    coord_format: str = "html-v2"
+    """Coordinate encoding for ``<points>`` tags (see :data:`~.grounding.COORD_FORMATS`)."""
     explicit_grounding_prompts: bool = False
     """Explicitly request point coordinates, including in count-style prompts."""
     max_points: int = 60
@@ -675,6 +678,7 @@ class PixMoPointsDataset:
         if config.max_sequence_length is not None and config.max_sequence_length <= 0:
             raise ValueError("max_sequence_length must be positive when set")
         validate_sft_message_format(config.message_format)
+        validate_coord_format(config.coord_format)
         self.config = config
         self.tokenizer = tokenizer
         sub = {
@@ -850,6 +854,7 @@ class PixMoPointsDataset:
             seed=self.config.seed,
             prompt_templates=self.config.prompt_templates,
             system_prompt=self.config.system_prompt,
+            coord_format=self.config.coord_format,
         )
         specs: list[tuple[str, str, Any]] = []
         for li in label_idxs:
@@ -941,6 +946,8 @@ class PixMoCountDatasetConfig(Config):
     """Question template family; ``none`` uses the bare label."""
     system_prompt: str = "demo_or_style_v2"
     """Style-prefix family; ``style_and_length_v2`` prefixes pointing styles."""
+    coord_format: str = "html-v2"
+    """Coordinate encoding for ``<points>`` tags (see :data:`~.grounding.COORD_FORMATS`)."""
 
     def build(self, tokenizer) -> PixMoCountDataset:
         return PixMoCountDataset(self, tokenizer)
@@ -975,6 +982,7 @@ class PixMoCountDataset:
         if config.max_sequence_length is not None and config.max_sequence_length <= 0:
             raise ValueError("max_sequence_length must be positive when set")
         validate_sft_message_format(config.message_format)
+        validate_coord_format(config.coord_format)
         self.config = config
         self.tokenizer = tokenizer
         self._data = _load_split(
@@ -1059,6 +1067,7 @@ class PixMoCountDataset:
             seed=self.config.seed,
             prompt_templates=self.config.prompt_templates,
             system_prompt=self.config.system_prompt,
+            coord_format=self.config.coord_format,
         )
         if self.config.require_split:
             xy = _require_xy_mapping(
@@ -1181,6 +1190,8 @@ class CoSynPointDatasetConfig(Config):
     max_turns_per_doc: Optional[int] = None
     """With ``annotation_sampling="sequence"``, cap how many annotations appear in each document
     before resetting ``document_ids`` and repeating the image prefix (sharing the image crops)."""
+    coord_format: str = "html-v2"
+    """Coordinate encoding for ``<points>`` tags (see :data:`~.grounding.COORD_FORMATS`)."""
 
     def build(self, tokenizer) -> CoSynPointDataset:
         return CoSynPointDataset(self, tokenizer)
@@ -1204,6 +1215,7 @@ class CoSynPointDataset:
         if config.max_sequence_length is not None and config.max_sequence_length <= 0:
             raise ValueError("max_sequence_length must be positive when set")
         validate_sft_message_format(config.message_format)
+        validate_coord_format(config.coord_format)
         self.config = config
         self.tokenizer = tokenizer
         if config.filter_audit and config.audit_style is not None:
@@ -1388,7 +1400,9 @@ class CoSynPointDataset:
                 xy = np.array([points["x"], points["y"]], dtype=np.float64).T.reshape(-1, 2)
             norm = normalize_points(xy, point_scale=100, image_size=None)
             # cosyn_point uses the "pointing" answer (just the points tag), label = name.
-            answer = pointing_answer(norm, name.lower(), "pointing", count=len(norm))
+            answer = pointing_answer(
+                norm, name.lower(), "pointing", count=len(norm), coord_format=cfg.coord_format
+            )
             if cfg.explicit_grounding_prompts:
                 question = _explicit_grounding_prompt(question)
             tag = failed_prefix if audit in FAILED_AUDIT_RESULTS else prefix
