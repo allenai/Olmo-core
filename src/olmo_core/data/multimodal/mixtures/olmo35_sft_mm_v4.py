@@ -49,6 +49,8 @@ __all__ = [
     "MEAN_TOKENS",
     "OCR_REPLAY",
     "PENDING_PORT",
+    "ER_SOURCES",
+    "AFFORDANCE_SOURCES",
     "RESTORED_ACADEMIC",
     "SOURCES",
     "TOKEN_SHARES",
@@ -180,17 +182,8 @@ V1_SOURCES: Tuple[str, ...] = tuple(
 """v4 sources built exactly as in v1 (only their share changes)."""
 
 PENDING_PORT: Tuple[str, ...] = (
-    "pixmo_multi_points_v2",
     "mvp_2d",
     "spatial_corpus_v3",
-    "er_robopoint",
-    "er_refspatial",
-    "er_spatial_qa",
-    "er_traces",
-    "affordance_hova",
-    "affordance_reasonaff",
-    "er_fit_yesno",
-    "er_dopoints_mcq",
     "robovqa_star_frames",
     "egoplan_frames",
     "evud_frames",
@@ -359,7 +352,79 @@ def build_source_config(
         return AcademicDatasetConfig(name=name, message_weight=src.message_weight, **common)
     if name in OCR_REPLAY:
         return _ocr_replay_config(name, max_sequence_length=max_sequence_length, **common)
+    if name in ER_SOURCES:
+        return _er_config(name, max_sequence_length=max_sequence_length, **common)
+    if name in AFFORDANCE_SOURCES:
+        return _affordance_config(name, max_sequence_length=max_sequence_length, **common)
     return _pointing_v2_config(name, max_sequence_length=max_sequence_length, **common)
+
+
+ER_SOURCES: Tuple[str, ...] = (
+    "er_robopoint",
+    "er_refspatial",
+    "er_spatial_qa",
+    "er_traces",
+    "er_fit_yesno",
+    "er_dopoints_mcq",
+)
+"""Molmo3 er_v8 image legs (:mod:`olmo_core.data.multimodal.er_datasets`)."""
+
+ER_POINT_MESSAGE_WEIGHT = 0.2 * 0.73
+"""Release weight of the ER point legs (grounding 0.2 times the er group's 0.73)."""
+
+AFFORDANCE_SOURCES: Tuple[str, ...] = (
+    "affordance_hova",
+    "affordance_reasonaff",
+    "pixmo_multi_points_v2",
+)
+"""Affordance points and PixMo multi-image points V2."""
+
+AFFORDANCE_MESSAGE_WEIGHT = 0.2 * 1.78
+"""Release weight of the affordance group (grounding 0.2 times its replay_v9 scale 1.78)."""
+
+
+def _er_config(name: str, *, max_sequence_length: int, **common) -> Config:
+    from olmo_core.data.multimodal import er_datasets as er
+
+    kw: Dict[str, Any] = dict(max_sequence_length=max_sequence_length, **common)
+    if name == "er_robopoint":
+        return er.ErRoboPointDatasetConfig(message_weight=ER_POINT_MESSAGE_WEIGHT, **kw)
+    if name == "er_refspatial":
+        return er.ErRefSpatialDatasetConfig(message_weight=ER_POINT_MESSAGE_WEIGHT, **kw)
+    if name == "er_traces":
+        return er.ErTracesDatasetConfig(message_weight=ER_POINT_MESSAGE_WEIGHT, **kw)
+    if name == "er_spatial_qa":
+        return er.ErSpatialQaDatasetConfig(**kw)
+    if name == "er_fit_yesno":
+        return er.ErFitYesNoDatasetConfig(**kw)
+    if name == "er_dopoints_mcq":
+        return er.DoPointsMcqDatasetConfig(**kw)
+    raise KeyError(name)
+
+
+def _affordance_config(name: str, *, max_sequence_length: int, **common) -> Config:
+    from olmo_core.data.multimodal.affordance import AffordancePointsDatasetConfig
+    from olmo_core.data.multimodal.multi_image_datasets import (
+        PixMoMultiPointsDatasetConfig,
+    )
+
+    kw: Dict[str, Any] = dict(
+        max_crops=8,
+        max_sequence_length=max_sequence_length,
+        loss_token_weighting="none",
+        **common,
+    )
+    if name == "affordance_hova":
+        return AffordancePointsDatasetConfig(
+            subset="hova", bare_prompt_rate=0.5, message_weight=AFFORDANCE_MESSAGE_WEIGHT, **kw
+        )
+    if name == "affordance_reasonaff":
+        return AffordancePointsDatasetConfig(
+            subset="reasonaff", message_weight=AFFORDANCE_MESSAGE_WEIGHT, **kw
+        )
+    if name == "pixmo_multi_points_v2":
+        return PixMoMultiPointsDatasetConfig(version="v2", message_weight=0.2, **kw)
+    raise KeyError(name)
 
 
 def _ocr_replay_config(name: str, *, max_sequence_length: int, **common) -> Config:
