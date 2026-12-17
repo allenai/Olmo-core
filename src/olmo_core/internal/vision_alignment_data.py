@@ -9,6 +9,7 @@ from typing import Any, Callable, Collection, Sequence
 
 from olmo_core.config import Config
 from olmo_core.data.multimodal.pixmo_cap import PixMoCapDatasetConfig
+from olmo_core.exceptions import OLMoConfigurationError
 
 DEFAULT_ALIGNMENT_ARTIFACT_ROOT = (
     "/weka/oe-training-default/rustin/experiments/vision-moe/vision-alignment/artifacts"
@@ -1307,7 +1308,6 @@ def build_stage1_sa1b_points_source(
     sequence_length: int,
     dataset_path: str | None = None,
     *,
-    clean_v9: bool = False,
     max_points: int | None = None,
     exclude_labels: tuple[str, ...] | None = None,
 ) -> Config:
@@ -1315,15 +1315,13 @@ def build_stage1_sa1b_points_source(
 
     :param sequence_length: Maximum serialized example length.
     :param dataset_path: Prepared ``save_to_disk`` directory; the module default when ``None``.
-    :param clean_v9: Retained for API compatibility. Keeps ``max_points=60`` and all labels by
-        default (the v9 source audit verified that stuff labels are 98.4% single valid points and
-        ``>30``-point rows are valid countable objects driving SA-Co gains) unless ``max_points``
-        or ``exclude_labels`` are explicitly overridden.
+    :param max_points: Maximum points per target (defaults to ``60``).
+    :param exclude_labels: Optional labels to exclude (defaults to ``()``; the v9 audit verified
+        that stuff labels are 98.4% valid single-point targets).
     """
     from olmo_core.data.multimodal.paths import SA1B_POINTS
     from olmo_core.data.multimodal.pixmo_points_v2 import PixMoPointsV2DatasetConfig
 
-    del clean_v9  # kept for compatibility; v9 audit reverted stuff-label stripping and max_points=30
     common = _stage1_document_common(sequence_length)
     resolved_max_points = 60 if max_points is None else max_points
     resolved_exclude = () if exclude_labels is None else exclude_labels
@@ -1718,14 +1716,9 @@ def apply_high_res_share(
         setattr(config, "high_res_max_crops", high_res_max_crops)
 
 
-STAGE1_V9_PHASE1_DROPPED_V8_SOURCES: tuple[str, ...] = (
-    "nemotron_fintabnet",
-    "nemotron_deepvision",
-    "nemotron_hopchain",
+DEFAULT_PDFA_SEO_SPAM_KEYS_PATH: str = (
+    "/weka/oe-training-default/rustin/v7-recipe/v9-data/prepared/pdfa_seo_spam_keys.json"
 )
-"""Wave-1 v8 reasoning sources to drop in v9 (leaked SFT CoT). ``nemotron_sparsetables`` (fixed
-via 2-D merged-cell HTML repair), ``nemotron_babyvision`` (short grounded half without ``"The user"``
-meta-CoT), and ``cosyn_music_exp`` (zero overlap with ``cosyn_derender``) are retained."""
 
 #: Calibrated ``mean_loss_weight`` (active non--100 loss tokens/example) for v9 Phase-1 upgraded
 #: sources under Dolma2 rev ``5292e5d6``, ``sequence_length=262144``, ``annotation_layout="branched"``,
@@ -1800,6 +1793,7 @@ def apply_v9_phase1_cleanups(
     coord_format: str = "html-v2",
     drop_empty_olmocr: bool = False,
     filter_pdfa_seo_spam: bool = False,
+    pdfa_seo_spam_keys_path: str | None = None,
     fix_sparsetables_html: bool = False,
     filter_chartnet_derived_branches: bool = False,
     filter_babyvision_meta_cot: bool = False,
@@ -1811,6 +1805,7 @@ def apply_v9_phase1_cleanups(
     from olmo_core.data.multimodal.branched_image_text import BranchedImageTextDatasetConfig
     from olmo_core.data.multimodal.grounding import validate_coord_format
     from olmo_core.data.multimodal.multi_image_datasets import PixMoMultiPointsDatasetConfig
+    from olmo_core.data.multimodal.multi_region_grounding import MultiRegionGroundingDatasetConfig
     from olmo_core.data.multimodal.nemotron_image import NemotronImageDatasetConfig
     from olmo_core.data.multimodal.ocr_caption_tars import OcrCaptionTarsDatasetConfig
     from olmo_core.data.multimodal.olmocr import OlmOcrMixDatasetConfig
@@ -1826,6 +1821,7 @@ def apply_v9_phase1_cleanups(
         PixMoPointsV2DatasetConfig,
     )
     from olmo_core.data.multimodal.text_rich_caption import TextRichCaptionDatasetConfig
+    from olmo_core.data.multimodal.video_midtraining import VideoMidtrainingDatasetConfig
 
     validate_coord_format(coord_format)
     if sa1b_max_points < 1:
@@ -1847,6 +1843,9 @@ def apply_v9_phase1_cleanups(
         PixMoCountDatasetConfig,
         CoSynPointDatasetConfig,
         PixMoMultiPointsDatasetConfig,
+        MultiRegionGroundingDatasetConfig,
+        BranchedImageTextDatasetConfig,
+        VideoMidtrainingDatasetConfig,
     )
     for name, source in sources.items():
         config = getattr(source, "dataset", source)
@@ -1867,8 +1866,8 @@ def apply_v9_phase1_cleanups(
             config.max_consecutive_repeats = 2
             config.repeat_ngram_max = 4
             config.repeat_filter_mode = "drop"
-        if clean_sa1b and name == SA1B_POINTS_SOURCE_NAME and isinstance(
-            config, PixMoPointsV2DatasetConfig
+        if (clean_sa1b or sa1b_max_points != 60 or exclude_sa1b_stuff) and (
+            name == SA1B_POINTS_SOURCE_NAME and isinstance(config, PixMoPointsV2DatasetConfig)
         ):
             config.max_points = sa1b_max_points
             config.exclude_labels = SA1B_STUFF_EXCLUDE_LABELS if exclude_sa1b_stuff else ()
@@ -1883,6 +1882,12 @@ def apply_v9_phase1_cleanups(
             config.drop_empty_transcripts = True
         if filter_pdfa_seo_spam and isinstance(config, PdfaPagesDatasetConfig):
             config.filter_seo_spam = True
+            if pdfa_seo_spam_keys_path is not None:
+                config.seo_spam_keys_path = pdfa_seo_spam_keys_path
+            elif config.seo_spam_keys_path is None and Path(
+                DEFAULT_PDFA_SEO_SPAM_KEYS_PATH
+            ).is_file():
+                config.seo_spam_keys_path = DEFAULT_PDFA_SEO_SPAM_KEYS_PATH
         if (
             fix_sparsetables_html
             and name == "nemotron_sparsetables"
@@ -1891,7 +1896,7 @@ def apply_v9_phase1_cleanups(
             config.fix_sparsetables_merged_cells = True
         if (
             filter_chartnet_derived_branches
-            and name in ("chartnet_core", "chartnet_multichart")
+            and name == "chartnet_core"
             and isinstance(config, BranchedImageTextDatasetConfig)
         ):
             config.drop_derived_chart_csv_summary = True

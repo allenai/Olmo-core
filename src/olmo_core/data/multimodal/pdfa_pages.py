@@ -119,22 +119,43 @@ _STYLE_ATTR = re.compile(r'\s+(?:style|class|border|cellpadding|cellspacing)="[^
 _WRAPPER_TAG = re.compile(r"</?(?:div|span)\b[^>]*>")
 _IMAGE_MARK = re.compile(r"!\[[^\]]*\]\([^)]*\)|<!--.*?-->|<img\b[^>]*>", re.S)
 _TEACHER_NOTE = re.compile(
-    r"(?im)^[ \t>*_(\[]*note:.*(?:"
-    r"the image contains|not transcribed|not included in the (?:markdown|transcription)|"
-    r"graphical element|placeholder|markdown|latex|\bocr\b|"
+    r"(?im)^[ \t>*_(\[]*(?:please\s+)?notes?[*_]*:(?!\s*data\s+are\s+represented).*(?:"
+    r"the image contains|not transcribed|not included in the (?:markdown|transcription|ocr)|"
+    r"graphical element|as a placeholder|represented as (?:a )?placeholder|"
     r"cannot be (?:embedded|rendered|extracted|displayed)|"
-    r"alt[- ]text|represented as|as per instructions|"
+    r"(?:actual )?image(?:s| file| path| url| data| link| collage)? (?:is|are) (?:not (?:available|provided|included)|represented as)|"
+    r"alt[- ]text\s+(?:is\s+)?(?:used|provided|included)|as per instructions|"
     r"preserved (?:as[- ]is|as a note|as closely|in the markdown)|"
-    r"(?:actual )?image (?:file|path|url|data|link|collage)|"
-    r"image(?:s| url| file| data)? (?:is|are) not (?:available|provided|included)|"
     r"in a real (?:implementation|scenario)|in actual implementation|"
-    r"in practice, you would replace"
+    r"in practice,\s*you would replace"
     r").*$"
 )
+_SEO_LEAD_FMT = re.compile(r"^(?:\s*(?:<[^>]+>|[#*_`|>\-]+)\s*)+")
 _SEO_SPAM_FIRST_LINE = re.compile(
-    r"^(?:#+\s*)?(?:Read PDF|Where To Download|Download Free|Read Free|Bookmark File PDF|"
-    r"Access Free|Get Free|Download File PDF|Read Online|Online Library|Acces PDF|"
-    r"File Type PDF|Read Book|Download Ebook|Site To Download)\b",
+    r"^(?:Read\s+PDF|Where\s+To\s+Download|Download\s+Free|Read\s+Free|Bookmark\s+File\s+PDF|"
+    r"Access\s+Free|Get\s+Free|Download\s+File\s+PDF|Read\s+Online|Online\s+Library|Acces\s+PDF|"
+    r"File\s+Type\s+PDF|Read\s+Book|Download\s+Ebook|Site\s+To\s+Download|Kindle\s+File\s+Format|"
+    r"\[PDF\]\s+\S+)\b",
+    re.IGNORECASE,
+)
+_SEO_SPAM_BODY = re.compile(
+    r"(?:"
+    r"Thank\s+you\s+(?:very\s+much\s+)?for\s+(?:reading|downloading)\b.{0,120}\b(?:people\s+have\s+search|as\s+you\s+may\s+know|maybe\s+you\s+have\s+knowledge|numerous\s+times)"
+    r"|Recognizing\s+the\s+(?:pretension|artifice|mannerism|exaggeration)\s+ways\s+to\s+get\s+this\s+books?"
+    r"|As\s+recognized,\s+adventure\s+as\s+(?:without\s+difficulty|capably|competently|skillfully)\s+as\s+experience"
+    r"|Eventually,\s+you\s+will\s+(?:agreed|unquestionably|utterly|definitely|completely)\s+discover"
+    r"|Right\s+here,\s+we\s+have\s+countless\s+(?:book|ebook)\b.{0,100}\bcollections\s+to\s+check\s+out"
+    r"|When\s+somebody\s+should\s+go\s+to\s+the\s+(?:book|ebook)\s+stores?,\s+search\s+(?:foundation|instigation|establishment|launch|creation)"
+    r"|You\s+might\s+not\s+require\s+more\s+(?:become\s+old|epoch|era|mature|period)\s+to\s+spend\s+to\s+go\s+to\s+the\s+(?:book|ebook)"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+_SEO_LEGIT_GUARD = re.compile(
+    r"^(?:Online\s+Library\s+(?:Services?|Catalog|Guide|Policy|System|Resources?|Access)|"
+    r"Read\s+Book\s+Club|Get\s+Free\s+(?:Wi-?Fi|Shipping|Quote|Advice|Help|Consultation)|"
+    r"Access\s+Free\s+(?:School|Healthcare|Clinic|Legal|Public|Meal)|"
+    r"Download\s+Free\s+(?:Adobe|Acrobat|Reader|Software|App|Trial)|"
+    r"Read\s+Online\s+(?:Safety|Privacy|Terms|Help|Manual|Policy))\b",
     re.IGNORECASE,
 )
 _BLANK_RUN = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)+")
@@ -161,10 +182,26 @@ def normalize_lighton_text(text: str) -> str:
 
 
 def is_seo_spam_page(text: str) -> bool:
-    """Return whether a normalized PDFA transcript begins with a known SEO-spam PDF header
-    (e.g. ``"Read PDF ..."``, ``"Access Free ..."``, ``"Where To Download ..."``)."""
-    first_line = text.lstrip().split("\n", 1)[0].strip()
-    return bool(first_line and _SEO_SPAM_FIRST_LINE.search(first_line))
+    """Return whether a PDFA page transcript matches a known SEO-spam PDF header or boilerplate
+    template (e.g. ``"Read PDF ..."``, ``"Access Free ..."``, ``"Where To Download ..."``)."""
+    if not text:
+        return False
+    head = text[:1000]
+    if _SEO_SPAM_BODY.search(head):
+        return True
+    lines = [ln.strip() for ln in head.splitlines() if ln.strip()][:2]
+    if not lines:
+        return False
+    first = _SEO_LEAD_FMT.sub("", lines[0]).strip()
+    cands = [first]
+    if len(lines) > 1 and (not first or len(first.split()) <= 2):
+        cands.append(_SEO_LEAD_FMT.sub("", lines[1]).strip())
+    for clean in cands:
+        if not clean or _SEO_LEGIT_GUARD.search(clean):
+            continue
+        if _SEO_SPAM_FIRST_LINE.search(clean):
+            return True
+    return False
 
 
 def _plain(text: str) -> str:
@@ -274,8 +311,11 @@ class PdfaPagesDatasetConfig(Config):
     before resetting ``document_ids`` and repeating the image prefix."""
 
     filter_seo_spam: bool = False
-    """Skip pages / document windows whose normalized LightOn transcript starts with an SEO-spam
-    PDF header (:func:`is_seo_spam_page`; ~11.6% of PDFA pages)."""
+    """Drop whole SEO-spam PDFs at index-build time (for all tasks including ``page_ocr`` and
+    ``page_order``). When ``seo_spam_keys_path`` is set, drops those precomputed document keys;
+    on small datasets (<= 5,000 docs) without a precomputed file, scans transcripts at init."""
+    seo_spam_keys_path: Optional[str] = None
+    """Optional JSON file ``{"keys": [...]}`` listing document keys flagged as SEO spam."""
 
     loss_token_weighting: str = "none"
     message_weight: Optional[float] = None
@@ -385,7 +425,45 @@ class PdfaPagesDataset(EpochSeededExamples):
             keep &= pages >= config.window_pages[0]
             if self._needs_transcripts:
                 keep &= lo_pages >= config.min_coverage * pages
+        if config.filter_seo_spam and config.seo_spam_keys_path is not None:
+            if not os.path.isfile(config.seo_spam_keys_path):
+                raise FileNotFoundError(
+                    f"PDFA SEO-spam key list not found: {config.seo_spam_keys_path}"
+                )
+            with open(config.seo_spam_keys_path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            spam_keys = set(str(k) for k in (payload["keys"] if isinstance(payload, dict) else payload))
+            all_keys = table["key"]
+            spam_mask = np.fromiter(
+                (str(k) not in spam_keys for k in all_keys), dtype=bool, count=len(all_keys)
+            )
+            keep &= spam_mask
         rows = np.flatnonzero(keep)
+        if config.filter_seo_spam and config.seo_spam_keys_path is None:
+            if len(rows) > 5000:
+                raise OLMoConfigurationError(
+                    "PdfaPagesDatasetConfig(filter_seo_spam=True) on >5,000 documents requires "
+                    "seo_spam_keys_path so SEO-spam PDFs are filtered at index time without "
+                    "per-row skips."
+                )
+            # Inline document-level scan for small / test datasets
+            kept_rows = []
+            lo_buckets = table["lo_bucket"]
+            lo_offs = table["lo_off"]
+            lo_sizes = table["lo_size"]
+            for r in rows:
+                b, o, sz = lo_buckets[r], lo_offs[r], lo_sizes[r]
+                is_spam = False
+                if b is not None and o is not None and sz is not None and int(b) >= 0 and int(o) >= 0 and int(sz) > 0:
+                    path = os.path.join(config.dataset_path, "lighton", f"lighton-{int(b):03d}.jsonl")
+                    rec = json.loads(pread_exact(path, int(o), int(sz)))
+                    for p in rec.get("pages") or ():
+                        if is_seo_spam_page(normalize_lighton_text(p[1])):
+                            is_spam = True
+                            break
+                if not is_spam:
+                    kept_rows.append(r)
+            rows = np.asarray(kept_rows, dtype=np.int64)
         self._docs = {
             name: np.asarray(table[name])[rows]
             for name in (
@@ -570,8 +648,6 @@ class PdfaPagesDataset(EpochSeededExamples):
         answer = normalize_lighton_text(texts[page])
         if not answer:
             raise ValueError("empty transcript")
-        if self.config.filter_seo_spam and is_seo_spam_page(answer):
-            raise ValueError("SEO spam page")
         return _PagePlan(
             doc=doc,
             pages=[page],
@@ -604,9 +680,6 @@ class PdfaPagesDataset(EpochSeededExamples):
 
         raw = self.transcripts(doc)
         texts = {p: t for p in window if p in raw and (t := normalize_lighton_text(raw[p]))}
-        if cfg.filter_seo_spam:
-            if any(is_seo_spam_page(t) for t in texts.values()):
-                raise ValueError("SEO spam document")
         if not texts:
             raise ValueError("no transcribed page in the run")
         candidates = sorted(texts)

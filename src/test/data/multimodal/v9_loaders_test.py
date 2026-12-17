@@ -1,28 +1,39 @@
-"""Unit tests for v9 reusable multimodal loaders and 2D box grounding helpers."""
+"""Semantic unit and integration tests for v9 reusable multimodal loaders, 2D grounding,
+Decision 5 GUI 70/30 click-vs-box prompting, video overview-only + structured cues, and
+v8 audit regressions (PDFA index-time SEO filter, ChartNet histogram/pure-KDE filter,
+NvidiaSynthOcr layout order).
+"""
 
 from __future__ import annotations
 
 import io
 import json
+import sys
 from pathlib import Path
 from typing import List, Tuple
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from PIL import Image
 
+from olmo_core.data.multimodal import pdfa_pages as pdfa_mod
 from olmo_core.data.multimodal.branched_image_text import (
     BranchedImageTextDataset,
     BranchedImageTextDatasetConfig,
+    is_derived_mark_chart_code,
 )
-from olmo_core.data.multimodal.collator import MultimodalCollator, MultimodalCollatorConfig
+from olmo_core.data.multimodal.collator import MultimodalCollatorConfig
 from olmo_core.data.multimodal.dataset_compat import write_batch_index
 from olmo_core.data.multimodal.grounding import (
     COORD_FORMATS,
     boxes_answer,
+    format_box_inline,
     format_boxes_tag,
+    format_point_inline,
     parse_boxes_tag,
+    parse_points_tag,
 )
 from olmo_core.data.multimodal.interleaved_image_text import (
     InterleavedImageTextDataset,
@@ -32,15 +43,19 @@ from olmo_core.data.multimodal.multi_region_grounding import (
     MultiRegionGroundingDataset,
     MultiRegionGroundingDatasetConfig,
 )
+from olmo_core.data.multimodal.pdfa_pages import PdfaPagesDatasetConfig
+from olmo_core.data.multimodal.synthetic_ocr import layout_text
 from olmo_core.data.multimodal.video_midtraining import (
     VideoMidtrainingDataset,
     VideoMidtrainingDatasetConfig,
     format_timestamp_label,
 )
+from olmo_core.exceptions import OLMoConfigurationError
+from olmo_core.nn.vision.molmo2_tokens import DEFAULT_MOLMO2_TOKEN_IDS
 
 
-class _DummyTokenizer:
-    """Minimal byte-level tokenizer supporting special Molmo2 / coord tokens for CPU unit tests."""
+class _ReversibleTokenizer:
+    """Exact reversible character + special-token tokenizer so unit tests decode real text."""
 
     def __init__(self) -> None:
         self.eos_token_id = 100257
@@ -50,6 +65,13 @@ class _DummyTokenizer:
             "<|im_end|>": 100265,
             **{f"<|coord_{d}|>": 100284 + d for d in range(10)},
         }
+        self._id_to_special = {v: k for k, v in self._special.items()}
+        self._id_to_special[self.eos_token_id] = "<|endoftext|>"
+        self._id_to_special[DEFAULT_MOLMO2_TOKEN_IDS.im_start_id] = "<im_start>"
+        self._id_to_special[DEFAULT_MOLMO2_TOKEN_IDS.low_res_im_start_id] = "<low_res_im_start>"
+        self._id_to_special[DEFAULT_MOLMO2_TOKEN_IDS.im_end_id] = "<im_end>"
+        self._id_to_special[DEFAULT_MOLMO2_TOKEN_IDS.im_patch_id] = ""
+        self._id_to_special[DEFAULT_MOLMO2_TOKEN_IDS.im_col_id] = ""
 
     def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
         out: List[int] = []
@@ -63,9 +85,19 @@ class _DummyTokenizer:
                     matched = True
                     break
             if not matched:
-                out.append(32 + (ord(text[i]) % 900))
+                out.append(1000 + ord(text[i]))
                 i += 1
         return out
+
+    def decode(self, ids: np.ndarray | List[int]) -> str:
+        parts: List[str] = []
+        for tid in ids:
+            t = int(tid)
+            if t in self._id_to_special:
+                parts.append(self._id_to_special[t])
+            elif 1000 <= t < 100000:
+                parts.append(chr(t - 1000))
+        return "".join(parts)
 
 
 def _png_bytes(color: Tuple[int, int, int] = (80, 140, 200), size: Tuple[int, int] = (96, 64)) -> bytes:
@@ -86,33 +118,130 @@ def _write_indexed_arrow(out_dir: Path, rows: List[dict], schema: pa.Schema) -> 
 
 
 # ---------------------------------------------------------------------------
-# 1. 2D box grounding round-trip across all 3 coord formats
+# 1. 2D box & inline grounding round-trip across all 3 coord formats
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("coord_format", COORD_FORMATS)
-def test_boxes_tag_round_trip(coord_format: str) -> None:
+def test_boxes_and_inline_round_trip(coord_format: str) -> None:
     boxes = [(0.123, 0.456, 0.789, 0.901), (0.010, 0.020, 0.300, 0.400)]
-    tag = format_boxes_tag(boxes, "table", coord_format=coord_format)
-    assert tag.startswith('<boxes coords="1 ')
+    tag = format_boxes_tag(boxes, "table", coord_format=coord_format, img_idx=2)
+    assert tag.startswith('<boxes coords="2 ')
     assert tag.endswith('">table</boxes>')
     parsed = parse_boxes_tag(tag)
     assert len(parsed) == 1
     img_idx, rec = parsed[0]
-    assert img_idx == 1
+    assert img_idx == 2
     assert len(rec) == 2
-    expected_sorted = sorted(boxes)
-    for got, exp in zip(rec, expected_sorted):
+    for got, exp in zip(rec, sorted(boxes)):
         assert np.allclose(got, exp, atol=0.002)
     assert boxes_answer([], "table", coord_format=coord_format) == "There are none."
 
+    b_in = format_box_inline([0.123, 0.456, 0.789, 0.901], coord_format=coord_format)
+    p_in = format_point_inline([0.123, 0.456], coord_format=coord_format)
+    if coord_format == "html-v2":
+        assert b_in == "[123, 456, 789, 901]"
+        assert p_in == "[123, 456]"
+    elif coord_format == "spaced_digits":
+        assert b_in == "[1 2 3, 4 5 6, 7 8 9, 9 0 1]"
+        assert p_in == "[1 2 3, 4 5 6]"
+    else:
+        assert "<|coord_1|><|coord_2|><|coord_3|>" in b_in
+        assert "<|coord_1|><|coord_2|><|coord_3|>" in p_in
+
 
 # ---------------------------------------------------------------------------
-# 2. BranchedImageTextDataset optional per-branch prompt support
+# 2. BranchedImageTextDataset coord rendering, max_branches, ChartNet filter
 # ---------------------------------------------------------------------------
 
 
-def test_branched_image_text_optional_prompt(tmp_path: Path) -> None:
+@pytest.mark.parametrize("coord_format", COORD_FORMATS)
+def test_branched_image_text_renders_box_and_point_placeholders(
+    tmp_path: Path, coord_format: str
+) -> None:
+    schema = pa.schema(
+        [
+            ("id", pa.string()),
+            ("image", pa.binary()),
+            (
+                "branches",
+                pa.list_(
+                    pa.struct(
+                        [
+                            pa.field("style", pa.string()),
+                            pa.field("prompt", pa.string()),
+                            pa.field("text", pa.string()),
+                            pa.field("meta_json", pa.string()),
+                        ]
+                    )
+                ),
+            ),
+        ]
+    )
+    ds_dir = _write_indexed_arrow(
+        tmp_path / f"branched_{coord_format}",
+        [
+            {
+                "id": "r0",
+                "image": _png_bytes(),
+                "branches": [
+                    {
+                        "style": "spatial_3d_ordinal",
+                        "prompt": "Which is closer: the chair at {box0} or the sofa at {box1}?",
+                        "text": "The chair at {box0} is closer than the sofa at {box1}.",
+                        "meta_json": json.dumps(
+                            {"boxes": [[0.10, 0.20, 0.30, 0.40], [0.50, 0.60, 0.70, 0.80]]}
+                        ),
+                    },
+                    {
+                        "style": "spatial_3d_distance",
+                        "prompt": "How far is the floor at {pt0}?",
+                        "text": "The floor at {pt0} is approximately 3.2 meters from the camera.",
+                        "meta_json": json.dumps({"points": [[0.25, 0.75]]}),
+                    },
+                ],
+            }
+        ],
+        schema,
+    )
+    tok = _ReversibleTokenizer()
+    ds = BranchedImageTextDataset(
+        BranchedImageTextDatasetConfig(
+            dataset_path=str(ds_dir),
+            branches_column="branches",
+            coord_format=coord_format,
+            max_crops=1,
+            max_sequence_length=4096,
+            message_format="document",
+            annotation_sampling="documents",
+            loss_token_weighting="none",
+        ),
+        tok,
+    )
+    ex = ds[0]
+    decoded = tok.decode(ex["input_ids"])
+    assert "{box0}" not in decoded and "{box1}" not in decoded and "{pt0}" not in decoded
+    exp_b0 = format_box_inline([0.10, 0.20, 0.30, 0.40], coord_format=coord_format)
+    exp_pt0 = format_point_inline([0.25, 0.75], coord_format=coord_format)
+    assert exp_b0 in decoded
+    assert exp_pt0 in decoded
+
+
+def test_chartnet_derived_mark_filter_narrows_to_histograms_and_pure_kde(tmp_path: Path) -> None:
+    # Positive controls: histograms and pure KDEs (no overlaid points) drop chart_csv ONLY
+    assert is_derived_mark_chart_code("import matplotlib.pyplot as plt\nplt.hist(x, bins=20)")
+    assert is_derived_mark_chart_code("import seaborn as sns\nsns.histplot(data=df, x='v')")
+    assert is_derived_mark_chart_code("import seaborn as sns\nsns.kdeplot(data=df, x='v')")
+    # Negative controls: KDE with overlaid points + box/violin/swarm/strip/errorbar/heatmap KEEP chart_csv
+    assert not is_derived_mark_chart_code("sns.kdeplot(x)\nsns.rugplot(x)")
+    assert not is_derived_mark_chart_code("sns.kdeplot(x)\nplt.scatter(x, y)")
+    assert not is_derived_mark_chart_code("sns.boxplot(data=df, x='g', y='v')")
+    assert not is_derived_mark_chart_code("sns.violinplot(data=df, x='g', y='v')")
+    assert not is_derived_mark_chart_code("sns.swarmplot(data=df, x='g', y='v')")
+    assert not is_derived_mark_chart_code("plt.errorbar(x, y, yerr=e)")
+    assert not is_derived_mark_chart_code("sns.heatmap(mat)")
+
+    # Verify dataset keeps chart_summary + chart_code on histogram while dropping chart_csv ONLY!
     schema = pa.schema(
         [
             ("id", pa.string()),
@@ -132,52 +261,59 @@ def test_branched_image_text_optional_prompt(tmp_path: Path) -> None:
         ]
     )
     ds_dir = _write_indexed_arrow(
-        tmp_path / "prompted_branches",
+        tmp_path / "chartnet",
         [
             {
-                "id": "r0",
+                "id": "hist0",
                 "image": _png_bytes(),
                 "branches": [
-                    {
-                        "style": "doc_layout",
-                        "prompt": "Locate all Table regions on this document page.",
-                        "text": "[100, 200, 900, 600]",
-                    },
-                    {
-                        "style": "doc_region_ocr",
-                        "prompt": "",
-                        "text": "Quarterly revenue summary",
-                    },
+                    {"style": "chart_code", "prompt": "", "text": "plt.hist(vals, bins=15)"},
+                    {"style": "chart_csv", "prompt": "", "text": "bin,count\n1,5\n2,8"},
+                    {"style": "chart_summary", "prompt": "", "text": "A unimodal histogram peaking near 50."},
                 ],
-            }
+            },
+            {
+                "id": "box0",
+                "image": _png_bytes(),
+                "branches": [
+                    {"style": "chart_code", "prompt": "", "text": "sns.boxplot(data=df)"},
+                    {"style": "chart_csv", "prompt": "", "text": "group,val\nA,10\nB,20"},
+                    {"style": "chart_summary", "prompt": "", "text": "Boxplot comparing groups A and B."},
+                ],
+            },
         ],
         schema,
     )
-    tok = _DummyTokenizer()
-    cfg = BranchedImageTextDatasetConfig(
-        dataset_path=str(ds_dir),
-        branches_column="branches",
-        max_crops=2,
-        max_sequence_length=2048,
-        message_format="document",
-        annotation_sampling="sequence",
-        loss_token_weighting="none",
+    tok = _ReversibleTokenizer()
+    ds = BranchedImageTextDataset(
+        BranchedImageTextDatasetConfig(
+            dataset_path=str(ds_dir),
+            branches_column="branches",
+            drop_derived_chart_csv_summary=True,
+            max_crops=1,
+            max_sequence_length=4096,
+        ),
+        tok,
     )
-    ds = BranchedImageTextDataset(cfg, tok)
-    ex = ds[0]
-    assert ex["loss_masks"].sum() > 0
-    assert ex["images"].shape[0] >= 1
+    hist_txt = tok.decode(ds[0]["input_ids"])
+    assert "chart_csv:" not in hist_txt
+    assert "A unimodal histogram peaking near 50." in hist_txt
+    assert "plt.hist(vals, bins=15)" in hist_txt
+
+    box_txt = tok.decode(ds[1]["input_ids"])
+    assert "chart_csv:" in box_txt
+    assert "group,val" in box_txt
 
 
 # ---------------------------------------------------------------------------
-# 3. MultiRegionGroundingDataset (boxes, GUI, points, region captions, epoch cap)
+# 3. MultiRegionGroundingDataset Decision 5 (70/30 prompt-decides-format)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("coord_format", COORD_FORMATS)
-def test_multi_region_grounding_dataset(tmp_path: Path, coord_format: str) -> None:
-    img_file = tmp_path / "sample.png"
-    img_file.write_bytes(_png_bytes((120, 40, 180)))
+def test_multi_region_gui_70_30_prompt_strictly_decides_format(
+    tmp_path: Path, coord_format: str
+) -> None:
     region_type = pa.list_(
         pa.struct(
             [
@@ -190,83 +326,181 @@ def test_multi_region_grounding_dataset(tmp_path: Path, coord_format: str) -> No
             ]
         )
     )
-    schema = pa.schema([("id", pa.string()), ("image", pa.string()), ("regions", region_type)])
-    regions = [
-        {
-            "task": "box",
-            "label": f"object_{k}",
-            "boxes": [[0.1 * (k % 5), 0.1, 0.1 * (k % 5) + 0.2, 0.5]],
-            "points": [],
-            "prompt": "",
-            "text": "",
-        }
-        for k in range(12)
-    ] + [
-        {
-            "task": "gui_box",
-            "label": "Submit button",
-            "boxes": [[0.4, 0.8, 0.6, 0.9]],
-            "points": [],
-            "prompt": "",
-            "text": "",
-        },
-        {
-            "task": "region_caption",
-            "label": "a red mug on the wooden desk",
-            "boxes": [[0.2, 0.3, 0.4, 0.6]],
-            "points": [],
-            "prompt": "",
-            "text": "",
-        },
-        {
-            "task": "point",
-            "label": "empty space on table",
-            "boxes": [],
-            "points": [[0.55, 0.42]],
-            "prompt": "",
-            "text": "",
-        },
-    ]
+    schema = pa.schema([("id", pa.string()), ("image", pa.binary()), ("regions", region_type)])
     ds_dir = _write_indexed_arrow(
-        tmp_path / f"regions_{coord_format}",
-        [{"id": "img0", "image": str(img_file), "regions": regions}],
+        tmp_path / f"gui_{coord_format}",
+        [
+            {
+                "id": "scr0",
+                "image": _png_bytes((200, 200, 200)),
+                "regions": [
+                    {
+                        "task": "gui_interactive",
+                        "label": "Save changes",
+                        "boxes": [[0.40, 0.60, 0.60, 0.80]],
+                        "points": [],
+                        "prompt": "",
+                        "text": "",
+                    },
+                    {
+                        "task": "gui_text",
+                        "label": "Quarterly Report",
+                        "boxes": [[0.10, 0.10, 0.30, 0.20]],
+                        "points": [],
+                        "prompt": "",
+                        "text": "",
+                    },
+                    {
+                        "task": "gui_ocr",
+                        "label": "Total Revenue: 42M",
+                        "boxes": [[0.20, 0.40, 0.50, 0.50]],
+                        "points": [],
+                        "prompt": "",
+                        "text": "",
+                    },
+                ],
+            }
+        ],
         schema,
     )
-    tok = _DummyTokenizer()
-    cfg = MultiRegionGroundingDatasetConfig(
-        dataset_path=str(ds_dir),
-        max_crops=2,
-        max_sequence_length=4096,
-        max_regions_per_image=4,
-        coord_format=coord_format,
-        gui_emit_center_point=True,
-        reverse_region_caption_prob=0.3,
-        message_format="document",
-        annotation_sampling="sequence",
-        loss_token_weighting="none",
+    tok = _ReversibleTokenizer()
+    ds = MultiRegionGroundingDataset(
+        MultiRegionGroundingDatasetConfig(
+            dataset_path=str(ds_dir),
+            max_crops=1,
+            max_sequence_length=4096,
+            max_regions_per_image=10,
+            coord_format=coord_format,
+            gui_point_prob=0.7,
+            message_format="document",
+            annotation_sampling="documents",
+        ),
+        tok,
     )
-    ds = MultiRegionGroundingDataset(cfg, tok)
-    ds.set_epoch(0)
-    ex_ep0 = ds[0]
-    ds.set_epoch(1)
-    ex_ep1 = ds[0]
-    assert ex_ep0["loss_masks"].sum() > 0
-    assert ex_ep1["loss_masks"].sum() > 0
-    # Epoch-seeded subsampling of 4 out of 15 regions should produce different sequences across epochs
-    assert not np.array_equal(ex_ep0["input_ids"], ex_ep1["input_ids"])
 
-    # Verify MultimodalCollator batches cleanly
-    collator = MultimodalCollatorConfig(pad_token_id=tok.pad_token_id).build()
-    batch = collator([ex_ep0, ex_ep1])
-    assert batch["input_ids"].shape[0] == 2
+    n_pt_interactive = 0
+    n_box_interactive = 0
+    for ep in range(80):
+        rng = np.random.RandomState(ep)
+        turns = ds._extract_turns(ds._data[0], rng)
+        by_lbl = {}
+        for user_msg, target in turns:
+            if "Save changes" in user_msg:
+                by_lbl["interactive"] = (user_msg, target)
+            elif "Quarterly Report" in user_msg:
+                by_lbl["text"] = (user_msg, target)
+            elif "Total Revenue: 42M" in target:
+                by_lbl["ocr"] = (user_msg, target)
+
+        u_int, t_int = by_lbl["interactive"]
+        is_box_prompt = "box" in u_int.lower()
+        if is_box_prompt:
+            assert "<boxes " in t_int and "<points " not in t_int
+            n_box_interactive += 1
+        else:
+            assert any(k in u_int.lower() for k in ("click", "point"))
+            assert "<points " in t_int and "<boxes " not in t_int
+            parsed = parse_points_tag(t_int)
+            # Center of [0.40, 0.60, 0.60, 0.80] is (0.50, 0.70)
+            assert np.allclose(parsed[0][1][0], (0.50, 0.70), atol=0.002)
+            n_pt_interactive += 1
+
+        u_txt, t_txt = by_lbl["text"]
+        assert "interactive element" not in u_txt.lower()
+        assert "ui control" not in u_txt.lower()
+        assert "text" in u_txt.lower()
+        if "box" in u_txt.lower():
+            assert "<boxes " in t_txt and "<points " not in t_txt
+        else:
+            assert "<points " in t_txt and "<boxes " not in t_txt
+
+        u_ocr, t_ocr = by_lbl["ocr"]
+        assert "describe the region" not in u_ocr.lower()
+        assert format_box_inline([0.20, 0.40, 0.50, 0.50], coord_format=coord_format) in u_ocr
+        assert t_ocr == "Total Revenue: 42M"
+
+    assert 40 <= n_pt_interactive <= 70
+    assert 10 <= n_box_interactive <= 40
+
+
+@pytest.mark.parametrize("coord_format", COORD_FORMATS)
+def test_multi_region_explicit_prompt_and_text_formats_box_and_point_placeholders(
+    tmp_path: Path, coord_format: str
+) -> None:
+    """Regression test: region_ocr / custom regions supplying BOTH prompt and text must expand
+    ``{box}`` / ``{pt}`` through ``coord_format`` rather than emitting literal placeholders."""
+    region_type = pa.list_(
+        pa.struct(
+            [
+                pa.field("task", pa.string()),
+                pa.field("label", pa.string()),
+                pa.field("boxes", pa.list_(pa.list_(pa.float32()))),
+                pa.field("points", pa.list_(pa.list_(pa.float32()))),
+                pa.field("prompt", pa.string()),
+                pa.field("text", pa.string()),
+            ]
+        )
+    )
+    schema = pa.schema([("id", pa.string()), ("image", pa.binary()), ("regions", region_type)])
+    ds_dir = _write_indexed_arrow(
+        tmp_path / f"doc_ocr_{coord_format}",
+        [
+            {
+                "id": "page0",
+                "image": _png_bytes((240, 240, 240)),
+                "regions": [
+                    {
+                        "task": "region_ocr",
+                        "label": "Text",
+                        "boxes": [[0.10, 0.20, 0.80, 0.35]],
+                        "points": [],
+                        "prompt": "Transcribe the Text region at {box}.",
+                        "text": "Quarterly revenue rose 14%.",
+                    },
+                    {
+                        "task": "region_caption",
+                        "label": "Custom",
+                        "boxes": [[0.15, 0.45, 0.55, 0.75]],
+                        "points": [[0.35, 0.60]],
+                        "prompt": "Describe the item at {box} (center {pt}).",
+                        "text": "A bar chart comparing Q1-Q4.",
+                    },
+                ],
+            }
+        ],
+        schema,
+    )
+    tok = _ReversibleTokenizer()
+    ds = MultiRegionGroundingDataset(
+        MultiRegionGroundingDatasetConfig(
+            dataset_path=str(ds_dir),
+            max_crops=1,
+            max_sequence_length=4096,
+            max_regions_per_image=10,
+            coord_format=coord_format,
+            message_format="document",
+            annotation_sampling="documents",
+        ),
+        tok,
+    )
+    ex = ds[0]
+    decoded = tok.decode(ex["input_ids"])
+    assert "{box}" not in decoded and "{pt}" not in decoded
+    exp_b_ocr = format_box_inline([0.10, 0.20, 0.80, 0.35], coord_format=coord_format)
+    exp_b_cap = format_box_inline([0.15, 0.45, 0.55, 0.75], coord_format=coord_format)
+    exp_pt = format_point_inline([0.35, 0.60], coord_format=coord_format)
+    assert f"Transcribe the Text region at {exp_b_ocr}." in decoded
+    assert "Quarterly revenue rose 14%." in decoded
+    assert f"Describe the item at {exp_b_cap} (center {exp_pt})." in decoded
+    assert "A bar chart comparing Q1-Q4." in decoded
 
 
 # ---------------------------------------------------------------------------
-# 4. InterleavedImageTextDataset (interleaved docs + multi-image branched)
+# 4. InterleavedImageTextDataset dynamic crop scaling + truncated EOS masking
 # ---------------------------------------------------------------------------
 
 
-def test_interleaved_image_text_document_mode(tmp_path: Path) -> None:
+def test_interleaved_dynamic_crops_and_truncated_eos_masking(tmp_path: Path) -> None:
     schema = pa.schema(
         [
             ("id", pa.string()),
@@ -274,102 +508,64 @@ def test_interleaved_image_text_document_mode(tmp_path: Path) -> None:
             ("segments", pa.list_(pa.string())),
         ]
     )
+    imgs_8 = [_png_bytes((20 * i, 100, 150)) for i in range(8)]
+    segs_9 = [f"Segment {i} with distinct prose content." for i in range(9)]
+    long_segs = ["Start prose. ", " ".join(f"word{k}" for k in range(600))]
     ds_dir = _write_indexed_arrow(
-        tmp_path / "interleaved",
+        tmp_path / "interleaved_fixes",
         [
-            {
-                "id": "doc0",
-                "images": [_png_bytes((200, 50, 50)), _png_bytes((50, 200, 50))],
-                "segments": [
-                    "Introduction paragraph describing the experiment.",
-                    "Here we compare the two plots shown above.",
-                    "Concluding remarks summarizing all findings.",
-                ],
-            }
+            {"id": "doc8", "images": imgs_8, "segments": segs_9},
+            {"id": "doc_trunc", "images": [_png_bytes()], "segments": long_segs},
         ],
         schema,
     )
-    tok = _DummyTokenizer()
-    cfg = InterleavedImageTextDatasetConfig(
-        dataset_path=str(ds_dir),
-        max_images=4,
-        max_crops_per_image=2,
-        max_total_crops=8,
-        max_sequence_length=4096,
+    tok = _ReversibleTokenizer()
+    ds = InterleavedImageTextDataset(
+        InterleavedImageTextDatasetConfig(
+            dataset_path=str(ds_dir),
+            max_images=8,
+            max_crops_per_image=4,
+            max_total_crops=16,
+            max_sequence_length=4096,
+        ),
+        tok,
     )
-    ds = InterleavedImageTextDataset(cfg, tok)
-    ex = ds[0]
-    assert ex["images"].shape[0] >= 2
-    assert ex["loss_masks"].sum() > 0
-    # Verify image patch positions never receive text loss
-    img_positions = ex["token_type_ids"] == 1
-    assert img_positions.sum() > 0
-    # Shifted loss_masks[i] applies to predicting labels[i] = input_ids[i+1]; check targets that are image tokens have 0 loss
-    img_target_mask = np.isin(ex["labels"], np.unique(ex["input_ids"][img_positions]))
-    assert np.all(ex["loss_masks"][img_target_mask] == 0.0)
+    ex8 = ds[0]
+    # Dynamic crop scaling keeps ALL 8 images (no mid-document cutoff at crop cap!)
+    n_emitted_imgs = int((ex8["input_ids"] == DEFAULT_MOLMO2_TOKEN_IDS.low_res_im_start_id).sum())
+    assert n_emitted_imgs == 8
+    assert ex8["images"].shape[0] <= 16
+    assert "Segment 8 with distinct prose content." in tok.decode(ex8["input_ids"])
+    # Untruncated doc keeps trailing EOS loss > 0
+    assert ex8["loss_masks"][-1] > 0.0
 
-
-def test_interleaved_multi_image_branches_mode(tmp_path: Path) -> None:
-    schema = pa.schema(
-        [
-            ("id", pa.string()),
-            ("images", pa.list_(pa.binary())),
-            (
-                "branches",
-                pa.list_(
-                    pa.struct(
-                        [
-                            pa.field("style", pa.string()),
-                            pa.field("prompt", pa.string()),
-                            pa.field("text", pa.string()),
-                        ]
-                    )
-                ),
-            ),
-        ]
+    # Truncated doc MUST mask trailing EOS loss (L9 fix!)
+    ds_short = InterleavedImageTextDataset(
+        InterleavedImageTextDatasetConfig(
+            dataset_path=str(ds_dir),
+            max_images=4,
+            max_crops_per_image=1,
+            max_total_crops=8,
+            max_sequence_length=600,
+        ),
+        tok,
     )
-    ds_dir = _write_indexed_arrow(
-        tmp_path / "mi_branches",
-        [
-            {
-                "id": "vst0",
-                "images": [_png_bytes((10, 20, 30)), _png_bytes((30, 20, 10))],
-                "branches": [
-                    {
-                        "style": "spatial_correspondence",
-                        "prompt": "Which point in Image 2 corresponds to the chair corner in Image 1?",
-                        "text": "The highlighted corner on the left side of the desk.",
-                    }
-                ],
-            }
-        ],
-        schema,
-    )
-    tok = _DummyTokenizer()
-    cfg = InterleavedImageTextDatasetConfig(
-        dataset_path=str(ds_dir),
-        segments_column=None,
-        branches_column="branches",
-        max_images=4,
-        max_crops_per_image=2,
-        max_total_crops=8,
-        max_sequence_length=4096,
-    )
-    ds = InterleavedImageTextDataset(cfg, tok)
-    ex = ds[0]
-    assert ex["images"].shape[0] >= 2
-    assert ex["loss_masks"].sum() > 0
+    ex_t = ds_short[1]
+    assert len(ex_t["input_ids"]) == 599  # max_sequence_length - 1 after input/label shift
+    assert ex_t["loss_masks"][-1] == 0.0
 
 
 # ---------------------------------------------------------------------------
-# 5. VideoMidtrainingDataset (adaptive FPS, timestamps, shared video prefix)
+# 5. VideoMidtrainingDataset: overview-only 198 tok/frame, required_times,
+#    video_points, sav_rcap cue box + [t=...], fail-fast av check, real PyAV!
 # ---------------------------------------------------------------------------
 
 
-def test_video_midtraining_dataset(tmp_path: Path) -> None:
+@pytest.mark.parametrize("coord_format", COORD_FORMATS)
+def test_video_midtraining_overview_only_points_and_sav_rcap(
+    tmp_path: Path, coord_format: str
+) -> None:
     assert format_timestamp_label(2.25) == "[t=00:02.25s]"
-    assert format_timestamp_label(125.5) == "[t=02:05.50s]"
-
     schema = pa.schema(
         [
             ("id", pa.string()),
@@ -385,6 +581,7 @@ def test_video_midtraining_dataset(tmp_path: Path) -> None:
                             pa.field("style", pa.string()),
                             pa.field("prompt", pa.string()),
                             pa.field("text", pa.string()),
+                            pa.field("meta_json", pa.string()),
                         ]
                     )
                 ),
@@ -392,24 +589,43 @@ def test_video_midtraining_dataset(tmp_path: Path) -> None:
         ]
     )
     ds_dir = _write_indexed_arrow(
-        tmp_path / "video_manifest",
+        tmp_path / f"video_{coord_format}",
         [
             {
                 "id": "vid0",
-                "video_path": "/fake/video0.mp4",
-                "start_sec": 1.0,
-                "end_sec": 5.0,
-                "fps_mode": "high_motion",
+                "video_path": "/fake/clip.mp4",
+                "start_sec": 0.0,
+                "end_sec": 0.0,
+                "fps_mode": "narrative",
                 "branches": [
                     {
-                        "style": "video_caption",
-                        "prompt": "Describe the action in this video clip.",
-                        "text": "A person picks up a ceramic cup and places it on the shelf.",
+                        "style": "video_point",
+                        "prompt": "Point to the red mug.",
+                        "text": "",
+                        "meta_json": json.dumps(
+                            {
+                                "kind": "video_points",
+                                "label": "red mug",
+                                "events": [{"t": 2.5, "points": [[0.25, 0.75]]}],
+                            }
+                        ),
                     },
                     {
-                        "style": "video_point",
-                        "prompt": "When does the cup touch the shelf?",
-                        "text": "At [t=00:03.50s] on the upper shelf.",
+                        "style": "video_region_caption",
+                        "prompt": "",
+                        "text": "The person waves goodbye and exits left.",
+                        "meta_json": json.dumps(
+                            {
+                                "kind": "sav_rcap",
+                                "subject": "the person",
+                                "window_start": 1.0,
+                                "window_end": 4.0,
+                                "masklet_boxes": [
+                                    {"t": 1.5, "box": [0.10, 0.20, 0.40, 0.80]},
+                                    {"t": 3.0, "box": [0.20, 0.25, 0.50, 0.85]},
+                                ],
+                            }
+                        ),
                     },
                 ],
             }
@@ -417,29 +633,209 @@ def test_video_midtraining_dataset(tmp_path: Path) -> None:
         schema,
     )
 
-    seen_calls = []
+    seen_req: List[List[float]] = []
 
-    def _mock_decoder(vpath: str, s: float, e: float, fps: float, max_f: int, max_side: int):
-        seen_calls.append((vpath, s, e, fps, max_f))
-        frames = [Image.new("RGB", (64, 64), (i * 40, 100, 150)) for i in range(4)]
-        ts = [0.0, 1.0, 2.0, 3.0]
+    def _mock_decoder(vpath, s, e, fps, max_f, max_side, required_times=None):
+        seen_req.append(sorted(required_times or []))
+        ts = [0.0, 1.5, 2.5, 3.5]
+        frames = [Image.new("RGB", (64, 64), (i * 50, 80, 120)) for i in range(len(ts))]
         return frames, ts
 
-    tok = _DummyTokenizer()
-    cfg = VideoMidtrainingDatasetConfig(
-        dataset_path=str(ds_dir),
-        frame_max_crops=1,
-        max_sequence_length=4096,
-        message_format="document",
-        annotation_sampling="sequence",
-        loss_token_weighting="none",
+    tok = _ReversibleTokenizer()
+    ds = VideoMidtrainingDataset(
+        VideoMidtrainingDatasetConfig(
+            dataset_path=str(ds_dir),
+            frame_max_crops=0,  # overview-only single crop!
+            coord_format=coord_format,
+            max_sequence_length=8192,
+            message_format="document",
+            annotation_sampling="documents",
+        ),
+        tok,
+        frame_decoder=_mock_decoder,
     )
-    ds = VideoMidtrainingDataset(cfg, tok, frame_decoder=_mock_decoder)
     ex = ds[0]
-    assert seen_calls == [("/fake/video0.mp4", 1.0, 5.0, 2.0, 32)]
-    assert ex["images"].shape[0] >= 4  # 4 frames (global + tile crops)
-    assert ex["loss_masks"].sum() > 0
+    # Required times MUST include both video_point event (2.5) and first masklet frame (1.5)!
+    assert seen_req == [[1.5, 2.5]]
+    # Overview-only: 4 crops (1 per frame) encoded once, 196 patches/frame x 2 isolated documents!
+    assert ex["images"].shape[0] == 4
+    n_patches = int((ex["input_ids"] == DEFAULT_MOLMO2_TOKEN_IDS.im_patch_id).sum())
+    assert n_patches == 2 * 4 * 196
+
+    decoded = tok.decode(ex["input_ids"])
+    # video_point target aligns to shown frame 3 (1-based img_idx=3 for t=2.5s!)
+    assert "[t=00:02.50s] <points coords=\"3 " in decoded
+    # sav_rcap prompt names subject + box at first shown frame inside window (t=1.50s) in coord_format!
+    exp_box = format_box_inline([0.10, 0.20, 0.40, 0.80], coord_format=coord_format)
+    assert f"Describe what happens to the person at {exp_box} in frame [t=00:01.50s]" in decoded
+    assert "The person waves goodbye and exits left." in decoded
 
     collator = MultimodalCollatorConfig(pad_token_id=tok.pad_token_id).build()
     batch = collator([ex])
     assert batch["input_ids"].shape[0] == 1
+
+
+def test_video_midtraining_fails_fast_without_pyav(tmp_path: Path, monkeypatch) -> None:
+    schema = pa.schema(
+        [
+            ("id", pa.string()),
+            ("video_path", pa.string()),
+            ("start_sec", pa.float64()),
+            ("end_sec", pa.float64()),
+            ("fps_mode", pa.string()),
+            ("branches", pa.list_(pa.struct([pa.field("style", pa.string()), pa.field("prompt", pa.string()), pa.field("text", pa.string())]))),
+        ]
+    )
+    ds_dir = _write_indexed_arrow(
+        tmp_path / "vid_no_av",
+        [{"id": "v0", "video_path": "/fake.mp4", "start_sec": 0.0, "end_sec": 0.0, "fps_mode": "narrative", "branches": [{"style": "video_caption", "prompt": "p", "text": "t"}]}],
+        schema,
+    )
+    monkeypatch.setitem(sys.modules, "av", None)
+    with pytest.raises(OLMoConfigurationError, match="PyAV"):
+        VideoMidtrainingDataset(
+            VideoMidtrainingDatasetConfig(dataset_path=str(ds_dir)),
+            _ReversibleTokenizer(),
+        )
+
+
+def test_video_midtraining_real_pyav_decode(tmp_path: Path) -> None:
+    av = pytest.importorskip("av")
+    mp4_path = tmp_path / "synth.mp4"
+    with av.open(str(mp4_path), mode="w") as container:
+        stream = container.add_stream("mpeg4", rate=4)
+        stream.width = 96
+        stream.height = 64
+        stream.pix_fmt = "yuv420p"
+        for i in range(16):  # 4.0s at 4 fps
+            arr = np.full((64, 96, 3), (i * 15) % 255, dtype=np.uint8)
+            frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            for pkt in stream.encode(frame):
+                container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+
+    schema = pa.schema(
+        [
+            ("id", pa.string()),
+            ("video_path", pa.string()),
+            ("start_sec", pa.float64()),
+            ("end_sec", pa.float64()),
+            ("fps_mode", pa.string()),
+            ("branches", pa.list_(pa.struct([pa.field("style", pa.string()), pa.field("prompt", pa.string()), pa.field("text", pa.string())]))),
+        ]
+    )
+    ds_dir = _write_indexed_arrow(
+        tmp_path / "real_vid_ds",
+        [
+            {
+                "id": "real0",
+                "video_path": str(mp4_path),
+                "start_sec": 0.0,
+                "end_sec": 0.0,
+                "fps_mode": "narrative",
+                "branches": [{"style": "video_caption", "prompt": "Describe clip.", "text": "Color ramp clip."}],
+            }
+        ],
+        schema,
+    )
+    ds = VideoMidtrainingDataset(
+        VideoMidtrainingDatasetConfig(dataset_path=str(ds_dir), frame_max_crops=0, max_sequence_length=4096),
+        _ReversibleTokenizer(),
+    )
+    ex = ds[0]
+    assert ex["images"].shape[0] >= 2
+    assert ex["loss_masks"].sum() > 0
+
+
+# ---------------------------------------------------------------------------
+# 6. v8 Audit Regressions: PDFA index-time SEO spam + NvidiaSynthOcr layout
+# ---------------------------------------------------------------------------
+
+
+def test_pdfa_seo_spam_filtered_at_index_time_zero_skips(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "pdfa_seo"
+    (root / "pdfa").mkdir(parents=True)
+    (root / "lighton").mkdir()
+    with (
+        open(root / "pdfa" / "pdfa-0000.tar", "wb") as tar,
+        open(root / "lighton" / "lighton-000.jsonl", "wb") as lo,
+    ):
+        rows = []
+        for idx, (key, n_pages, body) in enumerate(
+            [
+                ("spam_doc", 40, "FREE DOWNLOAD ONLINE READ FULL EBOOK PDF NOW"),
+                ("clean_doc", 3, "Quarterly financial statements and balance sheet summary."),
+            ]
+        ):
+            pdf_bytes = b"%PDF-1.4 dummy"
+            pdf_off = tar.tell()
+            tar.write(pdf_bytes)
+            lines_bytes = json.dumps({"lines": [[body] for _ in range(n_pages)]}).encode()
+            lines_off = tar.tell()
+            tar.write(lines_bytes)
+            pages = [[p, body, 10, 0, 0, 0, "train"] for p in range(n_pages)]
+            rec = (json.dumps({"key": key, "pages": pages}) + "\n").encode()
+            lo_off = lo.tell()
+            lo.write(rec)
+            rows.append(
+                dict(
+                    key=key,
+                    shard=0,
+                    pages=n_pages,
+                    pdf_off=pdf_off,
+                    pdf_size=len(pdf_bytes),
+                    split="train",
+                    lo_bucket=0,
+                    lo_off=lo_off,
+                    lo_size=len(rec),
+                    lo_pages=n_pages,
+                    lines_off=lines_off,
+                    lines_size=len(lines_bytes),
+                )
+            )
+    pq.write_table(pa.Table.from_pylist(rows), root / "index.parquet")
+    spam_json = tmp_path / "seo_keys.json"
+    spam_json.write_text(json.dumps({"keys": ["spam_doc"]}))
+
+    monkeypatch.setattr(
+        pdfa_mod,
+        "render_pdf_pages",
+        lambda pdf_bytes, pages, dim: [Image.new("RGB", (64, 64)) for _ in pages],
+    )
+    ds = PdfaPagesDatasetConfig(
+        task="page_ocr",
+        dataset_path=str(root),
+        filter_seo_spam=True,
+        seo_spam_keys_path=str(spam_json),
+        max_crops=1,
+        message_format="document",
+    ).build(_ReversibleTokenizer())
+    # All 40 pages of spam_doc dropped at index time -> only 3 clean pages remain, 0 skips!
+    assert len(ds) == 3
+    ex = ds[0]
+    assert ex["loss_masks"].sum() > 0
+
+
+def test_synthetic_ocr_layout_preserves_valid_multi_column_and_fixes_scrambled() -> None:
+    # Two-column layout where para_idx order reads col 1 top->bottom then col 2 top->bottom
+    valid_cols = {
+        "line_bboxes": [
+            {"text": "Col1 line1", "bbox": [50, 100, 400, 100], "para_idx": 0, "line_idx": 0},
+            {"text": "Col1 line2", "bbox": [50, 250, 400, 100], "para_idx": 0, "line_idx": 1},
+            {"text": "Col2 line1", "bbox": [550, 100, 400, 100], "para_idx": 1, "line_idx": 0},
+            {"text": "Col2 line2", "bbox": [550, 250, 400, 100], "para_idx": 1, "line_idx": 1},
+        ],
+    }
+    assert layout_text(valid_cols) == "Col1 line1 Col1 line2 Col2 line1 Col2 line2"
+
+    # Scrambled para_idx jumping vertically backwards within same column -> rescued to top->bottom!
+    scrambled = {
+        "line_bboxes": [
+            {"text": "Bottom line", "bbox": [100, 700, 800, 100], "para_idx": 0, "line_idx": 0},
+            {"text": "Top line", "bbox": [100, 100, 800, 100], "para_idx": 1, "line_idx": 0},
+            {"text": "Middle line", "bbox": [100, 400, 800, 100], "para_idx": 2, "line_idx": 0},
+        ],
+    }
+    out = layout_text(scrambled)
+    assert out.index("Top line") < out.index("Middle line") < out.index("Bottom line")

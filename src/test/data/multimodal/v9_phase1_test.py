@@ -713,11 +713,9 @@ def test_phase1_recipe_helpers_are_opt_in_and_wire_cleanly():
     assert branched["pdfa_find_page_long"].num_branches == (8, 12)
     assert set(branched) == set(STAGE1_PDFA_BRANCHED_SOURCES)
 
-    # SA-1B default vs clean_v9: v9 audit reverted stuff-label stripping and max_points=30 cap.
+    # SA-1B default keeps max_points=60 and exclude_labels=() unless explicitly overridden.
     sa1b_v8 = build_stage1_sa1b_points_source(262144, dataset_path="/tmp/fake")
-    sa1b_v9 = build_stage1_sa1b_points_source(262144, dataset_path="/tmp/fake", clean_v9=True)
     assert sa1b_v8.max_points == 60 and sa1b_v8.exclude_labels == ()
-    assert sa1b_v9.max_points == 60 and sa1b_v9.exclude_labels == ()
     # Explicit overrides still work if explicitly requested.
     sa1b_custom = build_stage1_sa1b_points_source(
         262144, dataset_path="/tmp/fake", max_points=25, exclude_labels=SA1B_STUFF_EXCLUDE_LABELS
@@ -728,11 +726,6 @@ def test_phase1_recipe_helpers_are_opt_in_and_wire_cleanly():
     from olmo_core.data.multimodal.branched_image_text import BranchedImageTextDatasetConfig
     from olmo_core.data.multimodal.nemotron_image import NemotronImageDatasetConfig
     from olmo_core.data.multimodal.olmocr import OlmOcrMixDatasetConfig
-    from olmo_core.internal.vision_alignment_data import STAGE1_V9_PHASE1_DROPPED_V8_SOURCES
-
-    assert "nemotron_sparsetables" not in STAGE1_V9_PHASE1_DROPPED_V8_SOURCES
-    assert "nemotron_babyvision" not in STAGE1_V9_PHASE1_DROPPED_V8_SOURCES
-    assert "cosyn_music_exp" not in STAGE1_V9_PHASE1_DROPPED_V8_SOURCES
 
     sources = {
         "text_rich_chart": TextRichCaptionDatasetConfig(category="chart"),
@@ -757,7 +750,6 @@ def test_phase1_recipe_helpers_are_opt_in_and_wire_cleanly():
         unlock_text_rich_code=True,
         unlock_text_rich_data=False,
         filter_textocr_spam=True,
-        clean_sa1b=True,
         pointing_p_annotated_negatives=0.4,
         pointing_n_easy_samples=0,
         coord_format="coord_tokens",

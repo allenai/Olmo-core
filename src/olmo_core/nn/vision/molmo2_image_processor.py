@@ -265,6 +265,17 @@ def _image_to_patches_and_grids(
     crop_patch_h = base_hw[0] // patch_size
     crop_patch_w = base_hw[1] // patch_size
 
+    resized, resize_idx = _build_resized_image(image, base_hw, mean, std, patch_size)
+    resize_pooling = _arange_for_pooling(resize_idx, pool_h, pool_w)
+    resized_h, resized_w = resize_pooling.shape[:2]
+    resize_pooling = resize_pooling.reshape(-1, pool_h * pool_w)
+
+    if max_crops <= 0:
+        # Overview-only single-crop mode (e.g. video frames): avoids encoding a bit-identical
+        # 1x1 high-res tile alongside the global crop (~198 tokens/frame vs ~410).
+        image_grid = np.stack([np.array([resized_h, resized_w, 0, 0], dtype=np.int32)], 0)
+        return image_grid, _batch_pixels_to_patches_cf(resized, patch_size), resize_pooling
+
     crop_arr, patch_idx_arr = _build_overlapping_crops(
         image, max_crops, margins, base_hw, mean, std, patch_size
     )
@@ -273,12 +284,7 @@ def _image_to_patches_and_grids(
     h, w = pooling_idx.shape[:2]
     pooling_idx = pooling_idx.reshape(-1, pool_h * pool_w)
 
-    resized, resize_idx = _build_resized_image(image, base_hw, mean, std, patch_size)
     all_crops = np.concatenate([resized, crop_arr], 0)  # global crop first
-
-    resize_pooling = _arange_for_pooling(resize_idx, pool_h, pool_w)
-    resized_h, resized_w = resize_pooling.shape[:2]
-    resize_pooling = resize_pooling.reshape(-1, pool_h * pool_w)
 
     # Offset high-res patch indices past the global crop's patches
     pooling_idx = np.where(pooling_idx >= 0, pooling_idx + crop_patch_h * crop_patch_w, -1)

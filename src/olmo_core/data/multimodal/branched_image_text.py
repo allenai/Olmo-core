@@ -11,6 +11,7 @@ image (embedded bytes, PIL image, or path on disk) and either:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -24,6 +25,7 @@ from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 
 from .dataset_compat import BATCH_INDEX, IndexedArrow
+from .grounding import format_box_inline, format_point_inline, validate_coord_format
 from .message_sequence import encode_sft_example
 from .pixmo_cap import style_tag_prompt
 from .sft_common import (
@@ -57,20 +59,35 @@ _COLSPAN_RE = re.compile(r'colspan\s*=\s*["\']?(\d+)["\']?', re.I)
 _ROWSPAN_RE = re.compile(r'rowspan\s*=\s*["\']?(\d+)["\']?', re.I)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
-_DERIVED_MARK_CHART_CODE_RE = re.compile(
-    r"\b(?:kdeplot|violinplot|boxplot|swarmplot|stripplot|histplot|distplot|displot|boxenplot|"
-    r"ecdfplot|rugplot|hexbin|gaussian_kde|KernelDensity|create_distplot)\b"
-    r"|\b(?:contourf?|errorbar|hist2d)\s*\("
-    r"|\.(?:hist|kde|density|boxplot|violinplot)\s*\("
-    r"|\b(?:go|graph_objects)\.(?:Box|Violin|Histogram|Histogram2d|Histogram2dContour|Contour)\s*\("
-    r"|\bpx\.(?:box|violin|histogram|strip|density_contour|density_heatmap)\s*\("
+_HISTOGRAM_CHART_CODE_RE = re.compile(
+    r"\b(?:histplot|distplot|geom_histogram)\s*\("
+    r"|\.(?:hist)\s*\("
+    r"|\b(?:go|graph_objects)\.Histogram\s*\("
+    r"|\bpx\.histogram\s*\("
     r"|\b(?:np|numpy)\.histogram\s*\("
-    r"|\bkind\s*=\s*['\"](?:kde|density|hist|box|violin|swarm|strip|boxen|hex)['\"]"
-    r"|\bgeom_(?:density|violin|boxplot|histogram|jitter|dotplot)\s*\(",
+    r"|\bkind\s*=\s*['\"]hist['\"]",
     re.IGNORECASE,
 )
 
-_DERIVED_CHART_DROPPED_STYLES = frozenset({"chart_csv", "chart_summary"})
+_KDE_CHART_CODE_RE = re.compile(
+    r"\b(?:kdeplot|gaussian_kde|KernelDensity|create_distplot|geom_density)\b"
+    r"|\.(?:kde|density)\s*\("
+    r"|\bkind\s*=\s*['\"](?:kde|density)['\"]",
+    re.IGNORECASE,
+)
+
+_OVERLAY_POINTS_RE = re.compile(
+    r"\b(?:scatter|rugplot|stripplot|swarmplot|geom_point|geom_rug|jitter)\b"
+    r"|\brug\s*=\s*True\b"
+    r"|\bmarker\s*=",
+    re.IGNORECASE,
+)
+
+# Visual audit (20 histograms + 20 pure-KDE charts): chart_csv is systematically wrong/fabricated
+# on histograms (wrong bins/counts) and pure KDEs (fabricated density grids or un-derivable raw
+# rows), whereas chart_summary describes the drawn chart accurately (~16/20 hist, ~20/20 KDE).
+# Drop chart_csv only; keep chart_code and chart_summary.
+_DERIVED_CHART_DROPPED_STYLES = frozenset({"chart_csv"})
 
 
 def _cell_spans(attr: str) -> Tuple[int, int]:
@@ -129,10 +146,19 @@ def fix_sparsetables_html(html: str) -> str:
 
 
 def is_derived_mark_chart_code(code: str) -> bool:
-    """Return whether plotting code draws a statistical/derived-mark chart (KDE, violin, box,
-    swarm, strip, histogram, hexbin, contour, errorbar) whose rendered marks are derived from
-    underlying samples rather than verbatim table coordinates."""
-    return bool(code and _DERIVED_MARK_CHART_CODE_RE.search(code))
+    """Return whether plotting code draws a histogram or a pure KDE/density chart (with no overlaid
+    raw points) whose ``chart_csv`` target cannot be faithfully read from the rendered image.
+
+    Swarm, strip, box, violin, errorbar, heatmap, and contour charts are NOT flagged (visual audit
+    verified their CSVs match the drawn marks).
+    """
+    if not code:
+        return False
+    if _HISTOGRAM_CHART_CODE_RE.search(code):
+        return True
+    if _KDE_CHART_CODE_RE.search(code) and not _OVERLAY_POINTS_RE.search(code):
+        return True
+    return False
 
 
 @dataclass
@@ -160,13 +186,19 @@ class BranchedImageTextDatasetConfig(Config):
     """Strip Nemotron SparseTables extra empty ``<td colspan=N></td>`` placeholders under 2-D
     ``rowspan>1 & colspan>1`` cells via :func:`fix_sparsetables_html`."""
     drop_derived_chart_csv_summary: bool = False
-    """On multi-branch chart rows whose ``chart_code`` branch draws a derived-mark chart
-    (:func:`is_derived_mark_chart_code`, e.g. KDE / swarm / violin / box / histogram), drop
-    ``chart_csv`` and ``chart_summary`` branches while keeping ``chart_code``."""
+    """On multi-branch chart rows whose ``chart_code`` branch draws a histogram or pure-KDE chart
+    (:func:`is_derived_mark_chart_code`), drop ``chart_csv`` while keeping ``chart_code`` and
+    ``chart_summary``."""
     annotation_sampling: AnnotationSampling = "documents"
     """How multi-branch rows are encoded: ``"documents"``, ``"sequence"``, ``"all"`` (branched
     prefix sharing), or ``"one"``."""
     max_turns_per_doc: Optional[int] = None
+    max_branches_per_example: Optional[int] = None
+    """Optional epoch-seeded cap on how many branches are drawn per row (e.g. for dense region
+    corpora like DCI that store all eligible regions)."""
+    coord_format: str = "html-v2"
+    """Coordinate encoding applied to any structured ``boxes`` / ``points`` placeholders
+    (``{box0}``, ``{pt0}``, ...) carried by branch dicts."""
     max_crops: int = 8
     p_high_res: float = 0.0
     high_res_max_crops: int = 24
@@ -183,6 +215,11 @@ class BranchedImageTextDatasetConfig(Config):
         validate_sft_message_format(self.message_format)
         validate_annotation_sampling(self.annotation_sampling, self.loss_token_weighting)
         validate_max_turns_per_doc(self.max_turns_per_doc, self.annotation_sampling)
+        validate_coord_format(self.coord_format)
+        if self.max_branches_per_example is not None and self.max_branches_per_example < 1:
+            raise OLMoConfigurationError(
+                f"max_branches_per_example must be >= 1 or None, got {self.max_branches_per_example!r}"
+            )
         if (self.branches_column is not None) == (self.caption_column is not None):
             raise OLMoConfigurationError("Set exactly one of branches_column or caption_column")
         if self.branches_column is not None and not self.branches_column.strip():
@@ -237,7 +274,34 @@ class BranchedImageTextDataset(EpochSeededExamples):
     def __len__(self) -> int:
         return len(self._data) if self._keep is None else len(self._keep)
 
-    def _extract_turns(self, row: Dict[str, Any]) -> List[Tuple[str, str]]:
+    def _render_branch_coords(self, branch: Dict[str, Any], s: str) -> str:
+        if "{" not in s:
+            return s
+        boxes = branch.get("boxes")
+        points = branch.get("points")
+        if boxes is None and points is None:
+            raw_meta = branch.get("meta_json")
+            if raw_meta:
+                meta = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
+                if isinstance(meta, dict):
+                    boxes = meta.get("boxes")
+                    points = meta.get("points")
+        fmt = self.config.coord_format
+        if boxes:
+            for i, b in enumerate(boxes):
+                token = f"{{box{i}}}"
+                if token in s:
+                    s = s.replace(token, format_box_inline(b, coord_format=fmt))
+        if points:
+            for i, p in enumerate(points):
+                token = f"{{pt{i}}}"
+                if token in s:
+                    s = s.replace(token, format_point_inline(p, coord_format=fmt))
+        return s
+
+    def _extract_turns(
+        self, row: Dict[str, Any], rng: Optional[np.random.RandomState] = None
+    ) -> List[Tuple[str, str]]:
         cfg = self.config
         if cfg.caption_column is not None:
             assert cfg.style is not None
@@ -248,7 +312,7 @@ class BranchedImageTextDataset(EpochSeededExamples):
                 raise ValueError("empty caption")
             return [(style_tag_prompt(cfg.style.strip()), text)]
         assert cfg.branches_column is not None
-        raw_branches = row.get(cfg.branches_column) or []
+        raw_branches = list(row.get(cfg.branches_column) or [])
         drop_derived = False
         if cfg.drop_derived_chart_csv_summary:
             for branch in raw_branches:
@@ -258,6 +322,24 @@ class BranchedImageTextDataset(EpochSeededExamples):
                 ):
                     drop_derived = True
                     break
+        if (
+            cfg.max_branches_per_example is not None
+            and len(raw_branches) > cfg.max_branches_per_example
+            and rng is not None
+        ):
+            # Always keep whole-image summary/dense_caption branches first, subsample the rest.
+            pinned = [
+                b for b in raw_branches if str(b.get("style") or "") in ("image_caption", "dense_caption")
+            ]
+            rest = [
+                b for b in raw_branches if str(b.get("style") or "") not in ("image_caption", "dense_caption")
+            ]
+            rem = max(0, cfg.max_branches_per_example - len(pinned))
+            if rem < len(rest):
+                chosen = rng.choice(len(rest), size=rem, replace=False)
+                rest = [rest[int(i)] for i in sorted(chosen)]
+            raw_branches = pinned[: cfg.max_branches_per_example] + rest
+
         turns: List[Tuple[str, str]] = []
         for branch in raw_branches:
             style = str(branch.get("style") or cfg.style or "").strip()
@@ -271,6 +353,8 @@ class BranchedImageTextDataset(EpochSeededExamples):
                 text = fix_sparsetables_html(text).strip()
                 if not text:
                     continue
+            prompt = self._render_branch_coords(branch, prompt)
+            text = self._render_branch_coords(branch, text)
             if prompt:
                 user_msg = f"{style_tag_prompt(style)} {prompt}" if style else prompt
             else:
@@ -286,7 +370,7 @@ class BranchedImageTextDataset(EpochSeededExamples):
         row = self._data[row_idx]
         rng = self.epoch_rng(index, epoch)
         image = decode_pil_image(row[cfg.image_column])
-        turns = self._extract_turns(row)
+        turns = self._extract_turns(row, rng)
         if cfg.annotation_sampling == "one" and len(turns) > 1:
             k = select_annotation(cfg.seed, index, self.resolve_epoch(epoch), len(turns))
             turns = [turns[k]]

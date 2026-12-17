@@ -82,6 +82,7 @@ __all__ = [
     "truncate_example",
     "truncate_for_format",
     "get_example_with_skip",
+    "get_row_skip_stats",
     "track_row_skips",
     "sft_example_rng",
     "validate_annotation_sampling",
@@ -444,6 +445,25 @@ def track_row_skips() -> Iterator[Callable[[], int]]:
     yield lambda: max(0, _get_thread_row_skip_count() - before)
 
 
+def get_row_skip_stats(dataset) -> Dict[str, Any]:
+    """Return per-source row-attempt and skip accounting for a dataset using
+    :func:`get_example_with_skip`."""
+    attempts = int(getattr(dataset, "_row_attempt_count", 0))
+    skips = int(getattr(dataset, "_row_skip_count", 0))
+    by_err = dict(getattr(dataset, "_row_skip_by_error", {}) or {})
+    cfg = getattr(dataset, "config", None)
+    source_path = getattr(cfg, "dataset_path", "") if cfg is not None else ""
+    source_name = os.path.basename(str(source_path).rstrip("/")) if source_path else type(dataset).__name__
+    return {
+        "source": source_name,
+        "dataset_class": type(dataset).__name__,
+        "attempts": attempts,
+        "skips": skips,
+        "skip_rate": (skips / attempts) if attempts > 0 else 0.0,
+        "by_error": by_err,
+    }
+
+
 def get_example_with_skip(
     dataset,
     index: int,
@@ -458,7 +478,8 @@ def get_example_with_skip(
     subsequent rows are tried instead (wrapping at the end), which keeps the substitution
     deterministic and therefore identical across ranks and resumes.
 
-    Skipped rows are counted on the dataset (``_row_skip_count``, ``_row_skip_by_error``) and
+    Skipped rows are counted and reported per source on the dataset (``_row_attempt_count``,
+    ``_row_skip_count``, ``_row_skip_by_error``; queryable via :func:`get_row_skip_stats`) and
     recorded for :func:`track_row_skips`.
 
     :param dataset: Object exposing ``_build(i)`` and a mutable ``_warned`` counter.
@@ -473,6 +494,14 @@ def get_example_with_skip(
         configuration integrity error.
     :raises RuntimeError: If :data:`MAX_ROW_SKIP` consecutive rows all failed.
     """
+    cfg = getattr(dataset, "config", None)
+    src_path = getattr(cfg, "dataset_path", "") if cfg is not None else ""
+    src_tag = (
+        f"{type(dataset).__name__}[{os.path.basename(str(src_path).rstrip('/'))}]"
+        if src_path
+        else type(dataset).__name__
+    )
+    dataset._row_attempt_count = int(getattr(dataset, "_row_attempt_count", 0)) + 1
     last: Optional[Exception] = None
     for step in range(MAX_ROW_SKIP):
         i = (index + step) % max(size, 1)
@@ -494,24 +523,28 @@ def get_example_with_skip(
             if getattr(dataset, "_warned", 0) < 5:
                 dataset._warned = getattr(dataset, "_warned", 0) + 1
                 log.warning(
-                    "%s: skipping row %d (%s: %s)",
-                    type(dataset).__name__,
+                    "%s: skipping row %d (%s: %s) [skips=%d/%d]",
+                    src_tag,
                     i,
                     err_name,
                     exc,
+                    total_skips,
+                    dataset._row_attempt_count,
                 )
             elif total_skips in (50, 500, 5000) or (
                 total_skips >= 10000 and total_skips % 10000 == 0
             ):
                 log.warning(
-                    "%s: %d internal row substitutions so far (latest row=%d, errors=%s)",
-                    type(dataset).__name__,
+                    "%s: %d internal row substitutions out of %d draws (latest row=%d, errors=%s)",
+                    src_tag,
                     total_skips,
+                    dataset._row_attempt_count,
                     i,
                     by_err,
                 )
     raise RuntimeError(
-        f"{type(dataset).__name__}: {MAX_ROW_SKIP} consecutive rows from {index} were unusable"
+        f"{src_tag}: {MAX_ROW_SKIP} consecutive rows from {index} were unusable "
+        f"(total_skips={getattr(dataset, '_row_skip_count', 0)}, errors={getattr(dataset, '_row_skip_by_error', {})})"
     ) from last
 
 

@@ -204,6 +204,9 @@ def build_image_token_ids(
             tokens += [ids.im_patch_id] * resized_w + [ids.im_col_id]
     else:
         tokens += [ids.im_patch_id] * (resized_h * resized_w)
+    if h <= 0 or w <= 0:
+        tokens.append(ids.im_end_id)
+        return tokens
     tokens += [ids.im_end_id, ids.im_start_id]
     for _ in range(h):
         tokens += [ids.im_patch_id] * w + [ids.im_col_id]

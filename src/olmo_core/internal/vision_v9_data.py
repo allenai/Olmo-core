@@ -5,7 +5,7 @@ config (:class:`BranchedImageTextDatasetConfig`, :class:`MultiRegionGroundingDat
 :class:`InterleavedImageTextDatasetConfig`, or :class:`VideoMidtrainingDatasetConfig`).
 
 Sources are explicitly partitioned into:
-  - :data:`STAGE1_V9_ADOPT_SOURCES` (37 adopted, audited & decontaminated sources)
+  - :data:`STAGE1_V9_ADOPT_SOURCES` (39 adopted, audited & decontaminated sources)
   - :data:`STAGE1_V9_PILOT_SOURCES` (10 small-weight pilot-first sources)
 """
 
@@ -34,7 +34,7 @@ __all__ = [
 
 V9_PREPARED_ROOT = "/weka/oe-training-default/rustin/v7-recipe/v9-data/prepared"
 
-#: Audited v9 sources locked for adoption (Pillars 1-9).
+#: Audited v9 sources locked for adoption (Pillars 1-9; 39 sources).
 STAGE1_V9_ADOPT_SOURCES: tuple[str, ...] = (
     # Pillar 1 — Docs & Tables
     "doclaynet_layout",
@@ -86,7 +86,7 @@ STAGE1_V9_ADOPT_SOURCES: tuple[str, ...] = (
     "gnhk_handwriting",
 )
 
-#: Small-weight pilot-first v9 sources (require pilot ablation before full budget).
+#: Small-weight pilot-first v9 sources (require pilot ablation before full budget; 10 sources).
 STAGE1_V9_PILOT_SOURCES: tuple[str, ...] = (
     "page_omr_pilot",
     "mmsvg_pilot",
@@ -130,6 +130,7 @@ def build_stage1_v9_sources(
     message_format: SftMessageFormat = "document",
     annotation_sampling: AnnotationSampling = "sequence",
     max_regions_per_image: int = 10,
+    gui_point_prob: float = 0.7,
     include_sources: Optional[Collection[str]] = None,
 ) -> dict[str, Config]:
     """Build dataset configs for audited v9 mid-training sources.
@@ -138,12 +139,15 @@ def build_stage1_v9_sources(
     :param prepared_root: Directory containing prepared ``IndexedArrow`` subdirectories.
     :param include_pilots: Whether to include :data:`STAGE1_V9_PILOT_SOURCES` in addition to
         :data:`STAGE1_V9_ADOPT_SOURCES` (ignored if ``include_sources`` is explicitly given).
-    :param coord_format: Coordinate encoding for all pointing / 2D-box / GUI grounding sources
-        (``"html-v2"`` | ``"spaced_digits"`` | ``"coord_tokens"``).
+    :param coord_format: Coordinate encoding propagated to all pointing, 2D-box, GUI, 3D-cue,
+        and video grounding sources (``"html-v2"`` | ``"spaced_digits"`` | ``"coord_tokens"``).
     :param message_format: ``"document"`` (default for MT) or ``"qwen3"``.
-    :param annotation_sampling: Multi-branch layout (default ``"sequence"`` with
-        ``loss_token_weighting="none"``).
+    :param annotation_sampling: Default multi-branch layout for non-leaking sources. Sources
+        whose turns could leak answers across a shared sequence (DocLayNet, RefCOCO, WidgetCap,
+        RoboVQA, 3D pilots) always isolate turns with ``"documents"``.
     :param max_regions_per_image: Epoch-seeded region cap per image for multi-region datasets.
+    :param gui_point_prob: Per-turn click-point vs box ratio on GUI sources (default ``0.7``;
+        the prompt strictly decides ``<points>`` vs ``<boxes>``).
     :param include_sources: Optional explicit subset of source names to build.
     """
     if sequence_length <= 0:
@@ -173,19 +177,28 @@ def build_stage1_v9_sources(
             style=style,
             max_crops=max_crops,
             max_sequence_length=sequence_length,
+            coord_format=coord_format,
             message_format=message_format,
             annotation_sampling="documents",
             loss_token_weighting="none",
         )
 
-    def _branched(name: str, *, max_crops: int = 8) -> BranchedImageTextDatasetConfig:
+    def _branched(
+        name: str,
+        *,
+        max_crops: int = 8,
+        sampling: Optional[AnnotationSampling] = None,
+        max_branches: Optional[int] = None,
+    ) -> BranchedImageTextDatasetConfig:
         return BranchedImageTextDatasetConfig(
             dataset_path=_p(name),
             branches_column="branches",
             max_crops=max_crops,
             max_sequence_length=sequence_length,
+            max_branches_per_example=max_branches,
+            coord_format=coord_format,
             message_format=message_format,
-            annotation_sampling=annotation_sampling,
+            annotation_sampling=annotation_sampling if sampling is None else sampling,
             loss_token_weighting="none",
         )
 
@@ -195,7 +208,8 @@ def build_stage1_v9_sources(
         max_crops: int = 8,
         max_regions: int = max_regions_per_image,
         reverse_cap_prob: float = 0.0,
-        gui_center_pt: bool = False,
+        gui_pt_prob: float = 0.0,
+        sampling: Optional[AnnotationSampling] = None,
     ) -> MultiRegionGroundingDatasetConfig:
         return MultiRegionGroundingDatasetConfig(
             dataset_path=_p(name),
@@ -203,10 +217,10 @@ def build_stage1_v9_sources(
             max_sequence_length=sequence_length,
             max_regions_per_image=max_regions,
             coord_format=coord_format,
-            gui_emit_center_point=gui_center_pt,
+            gui_point_prob=gui_pt_prob,
             reverse_region_caption_prob=reverse_cap_prob,
             message_format=message_format,
-            annotation_sampling=annotation_sampling,
+            annotation_sampling=annotation_sampling if sampling is None else sampling,
             loss_token_weighting="none",
         )
 
@@ -242,20 +256,32 @@ def build_stage1_v9_sources(
             loss_token_weighting="none",
         )
 
-    def _video(name: str, fps_mode: str, *, frame_max_crops: int = 1) -> VideoMidtrainingDatasetConfig:
+    def _video(
+        name: str,
+        fps_mode: str,
+        *,
+        frame_max_crops: int = 0,
+        sampling: Optional[AnnotationSampling] = None,
+        max_turns_per_doc: Optional[int] = None,
+    ) -> VideoMidtrainingDatasetConfig:
+        eff_sampling = annotation_sampling if sampling is None else sampling
         return VideoMidtrainingDatasetConfig(
             dataset_path=_p(name),
             default_fps_mode=fps_mode,
             frame_max_crops=frame_max_crops,
+            coord_format=coord_format,
             max_sequence_length=sequence_length,
             message_format=message_format,
-            annotation_sampling=annotation_sampling,
+            annotation_sampling=eff_sampling,
+            max_turns_per_doc=max_turns_per_doc if eff_sampling == "documents" else None,
             loss_token_weighting="none",
         )
 
     all_builders: dict[str, Config] = {
         # Pillar 1 — Docs & Tables
-        "doclaynet_layout": _branched("doclaynet_layout", max_crops=12),
+        # DocLayNet uses MultiRegionGrounding + "documents" isolation (no layout<->OCR cross-turn leak,
+        # and unified coord_format across both layout boxes and region-OCR prompts).
+        "doclaynet_layout": _regions("doclaynet_layout", max_crops=12, max_regions=10, sampling="documents"),
         "fintabnet_otsl": _simple_caption("fintabnet_otsl", "table_html", max_crops=8),
         # Pillar 2 — Charts, Diagrams & College STEM
         "pubmedvision_clean": _simple_caption("pubmedvision_clean", "medical_caption", max_crops=8),
@@ -263,41 +289,51 @@ def build_stage1_v9_sources(
         "spiqa_captions": _simple_caption("spiqa_captions", "stem_figure_caption", max_crops=8),
         "decimer_smiles": _simple_caption("decimer_smiles", "chemistry_smiles", max_crops=6),
         "libretexts_clean": _simple_caption("libretexts_clean", "stem_figure_caption", max_crops=8),
-        "page_omr_pilot": _simple_caption("page_omr_pilot", "music_kern", max_crops=12),
+        "page_omr_pilot": _branched("page_omr_pilot", max_crops=12, sampling="documents"),
         "mmsvg_pilot": _branched("mmsvg_pilot", max_crops=6),
         # Pillar 3 — Dense Captions, Entities & Art
-        "dci_human": _branched("dci_human", max_crops=12),
-        "metmuseum_catalogue": _branched("metmuseum_catalogue", max_crops=8),
-        # Pillar 4 — Multi-FPS Video, Ego & Robotics
+        "dci_human": _branched("dci_human", max_crops=12, max_branches=8),
+        "metmuseum_catalogue": _branched("metmuseum_catalogue", max_crops=8, sampling="one"),
+        # Pillar 4 — Multi-FPS Video, Ego & Robotics (overview-only single crop = 198 tok/frame)
         "molmo2_cap": _video("molmo2_cap", "narrative"),
         "molmo2_videopoint": _video("molmo2_videopoint", "narrative"),
         "molmo2_videotrack": _video("molmo2_videotrack", "high_motion"),
-        "plm_sav_rcap": _video("plm_sav_rcap", "narrative"),
+        "plm_sav_rcap": _video("plm_sav_rcap", "narrative", sampling="documents"),
         "ego4d_clean": _video("ego4d_clean", "long_horizon"),
         "egoexo4d_keysteps": _video("egoexo4d_keysteps", "long_horizon"),
         "ssv2": _video("ssv2", "high_motion"),
-        "robovqa_human": _video("robovqa_human", "high_motion"),
+        "robovqa_human": _video("robovqa_human", "high_motion", sampling="documents"),
         "spatialvid_pilot": _video("spatialvid_pilot", "high_motion"),
-        "ego4d_nlq_pilot": _video("ego4d_nlq_pilot", "long_horizon"),
+        "ego4d_nlq_pilot": _video("ego4d_nlq_pilot", "narrative"),
         # Pillar 5 — Pointing
         "cap_region_points": _regions("cap_region_points", max_crops=8, max_regions=8),
         "refspatial_vacant": _regions("refspatial_vacant", max_crops=8, max_regions=8),
         "robopoint_clean": _regions("robopoint_clean", max_crops=8, max_regions=8),
-        # Pillar 6 — Web UI-to-Code & GUI Grounding
-        "groundcua": _regions("groundcua", max_crops=12, max_regions=10),
-        "os_atlas_amex": _regions("os_atlas_amex", max_crops=8, max_regions=10),
-        "widget_cap": _regions("widget_cap", max_crops=8, max_regions=10),
-        "uibert": _regions("uibert", max_crops=8, max_regions=8),
-        "android_world": _regions("android_world", max_crops=8, max_regions=8),
-        "guiact_web_single": _regions("guiact_web_single", max_crops=12, max_regions=8),
-        "guienv": _regions("guienv", max_crops=12, max_regions=10),
+        # Pillar 6 — Web UI-to-Code & GUI Grounding (70/30 click-vs-box where prompt decides format)
+        "groundcua": _regions("groundcua", max_crops=12, max_regions=10, gui_pt_prob=gui_point_prob),
+        "os_atlas_amex": _regions("os_atlas_amex", max_crops=8, max_regions=10, gui_pt_prob=gui_point_prob),
+        "widget_cap": _regions(
+            "widget_cap", max_crops=8, max_regions=8, gui_pt_prob=gui_point_prob, sampling="documents"
+        ),
+        "uibert": _regions("uibert", max_crops=8, max_regions=8, gui_pt_prob=gui_point_prob),
+        "android_world": _regions("android_world", max_crops=8, max_regions=8, gui_pt_prob=gui_point_prob),
+        "guiact_web_single": _regions(
+            "guiact_web_single", max_crops=12, max_regions=8, gui_pt_prob=gui_point_prob
+        ),
+        "guienv": _regions("guienv", max_crops=12, max_regions=10, gui_pt_prob=gui_point_prob),
         "webcode2m_en": _simple_caption("webcode2m_en", "html_code", max_crops=12),
-        "molmoweb2_grounding": _regions("molmoweb2_grounding", max_crops=12, max_regions=10),
+        "molmoweb2_grounding": _regions(
+            "molmoweb2_grounding", max_crops=12, max_regions=10, gui_pt_prob=gui_point_prob
+        ),
         "molmoweb2_qa": _branched("molmoweb2_qa", max_crops=12),
         # Pillar 7 — 2D Boxes, Regions & Spatial Pilot
-        "vg_regions": _regions("vg_regions", max_crops=8, max_regions=10, reverse_cap_prob=0.25),
+        "vg_regions": _regions(
+            "vg_regions", max_crops=8, max_regions=10, reverse_cap_prob=0.75, sampling="documents"
+        ),
         "objects365_boxes": _regions("objects365_boxes", max_crops=8, max_regions=10),
-        "refcoco_clean": _regions("refcoco_clean", max_crops=8, max_regions=10, reverse_cap_prob=0.2),
+        "refcoco_clean": _regions(
+            "refcoco_clean", max_crops=8, max_regions=10, reverse_cap_prob=0.2, sampling="documents"
+        ),
         "vg_phrasecut_attr": _regions("vg_phrasecut_attr", max_crops=8, max_regions=10),
         "vst_si_pilot": _branched("vst_si_pilot", max_crops=8),
         "vst_mi_pilot": _multi_img_branches("vst_mi_pilot", max_images=4, max_crops_per_image=4),
@@ -310,9 +346,9 @@ def build_stage1_v9_sources(
         "textocr_clean": _simple_caption("textocr_clean", "textocr", max_crops=12),
         "iam_line": _simple_caption("iam_line", "handwriting_ocr", max_crops=8),
         "gnhk_handwriting": _simple_caption("gnhk_handwriting", "handwriting_ocr", max_crops=12),
-        # Pillar 10 — Plain-Language Real-Sensor 3D Pilots
-        "academic_3dpoints_pilot": _branched("academic_3dpoints_pilot", max_crops=8),
-        "molmo3_3ddet_ordinal_pilot": _branched("molmo3_3ddet_ordinal_pilot", max_crops=8),
+        # Pillar 10 — Plain-Language Real-Sensor 3D Pilots (documents isolation; coords via loader)
+        "academic_3dpoints_pilot": _branched("academic_3dpoints_pilot", max_crops=8, sampling="documents"),
+        "molmo3_3ddet_ordinal_pilot": _branched("molmo3_3ddet_ordinal_pilot", max_crops=8, sampling="documents"),
     }
     assert set(all_builders) == set(STAGE1_V9_ALL_SOURCES)
     return {k: all_builders[k] for k in sorted(wanted)}

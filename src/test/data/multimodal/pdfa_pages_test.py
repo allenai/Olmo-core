@@ -160,41 +160,57 @@ def test_seo_spam_detection_and_filtering(tmp_path, monkeypatch):
         open(root / "pdfa" / "pdfa-0000.tar", "wb") as tar,
         open(root / "lighton" / "lighton-000.jsonl", "wb") as lo,
     ):
-        tar.write(b"\0" * 512)
-        pdf_off = tar.tell()
-        tar.write(pdf)
-        lines = json.dumps({"lines": [[], []]}).encode()
-        lines_off = tar.tell()
-        tar.write(lines)
-        rec = (
-            json.dumps(
-                {
-                    "key": "k0",
-                    "pages": [
-                        [0, "# Access Free Spam Book\nDownload ebook now"],
-                        [1, "# Real Scientific Paper\nActual body content."],
-                    ],
-                }
+        rows = []
+        for key, page_texts in [
+            (
+                "k_spam",
+                [
+                    "# Access Free Spam Book\nDownload ebook now",
+                    "# Continuation of spam PDF\nMore filler.",
+                ],
+            ),
+            (
+                "k_clean",
+                [
+                    "# Real Scientific Paper\nActual body content.",
+                    "# Second Page\nMore verified content.",
+                ],
+            ),
+        ]:
+            tar.write(b"\0" * 512)
+            pdf_off = tar.tell()
+            tar.write(pdf)
+            lines = json.dumps({"lines": [[], []]}).encode()
+            lines_off = tar.tell()
+            tar.write(lines)
+            rec = (
+                json.dumps(
+                    {
+                        "key": key,
+                        "pages": [[i, t] for i, t in enumerate(page_texts)],
+                    }
+                )
+                + "\n"
+            ).encode()
+            lo_off = lo.tell()
+            lo.write(rec)
+            rows.append(
+                dict(
+                    key=key,
+                    shard=0,
+                    pages=2,
+                    pdf_off=pdf_off,
+                    pdf_size=len(pdf),
+                    split="train",
+                    lo_bucket=0,
+                    lo_off=lo_off,
+                    lo_size=len(rec),
+                    lo_pages=2,
+                    lines_off=lines_off,
+                    lines_size=len(lines),
+                )
             )
-            + "\n"
-        ).encode()
-        lo_off = lo.tell()
-        lo.write(rec)
-    row = dict(
-        key="k0",
-        shard=0,
-        pages=2,
-        pdf_off=pdf_off,
-        pdf_size=len(pdf),
-        split="train",
-        lo_bucket=0,
-        lo_off=lo_off,
-        lo_size=len(rec),
-        lo_pages=2,
-        lines_off=lines_off,
-        lines_size=len(lines),
-    )
-    pq.write_table(pa.table({k: [v] for k, v in row.items()}), root / "index.parquet")
+    pq.write_table(pa.Table.from_pylist(rows), root / "index.parquet")
 
     monkeypatch.setattr(
         pdfa_mod,
@@ -202,10 +218,10 @@ def test_seo_spam_detection_and_filtering(tmp_path, monkeypatch):
         lambda pdf_bytes, pages, dim: [Image.new("RGB", (64, 64)) for _ in pages],
     )
     ds = _dataset(str(root), "page_ocr", filter_seo_spam=True)
-    with pytest.raises(ValueError, match="SEO spam"):
-        ds._plan(0, ds.epoch_rng(0, 0))
-    # Fetching index 0 transparently skips the spam page and serves page 1.
-    np.testing.assert_array_equal(ds[0]["input_ids"], ds[1]["input_ids"])
+    # Entire spam document k_spam is filtered at index build time; only k_clean's 2 pages remain!
+    assert len(ds) == 2
+    assert ds[0]["loss_masks"].sum() > 0
+    assert ds[1]["loss_masks"].sum() > 0
 
 
 def test_quotable_lines_skip_repeated_and_short_lines():

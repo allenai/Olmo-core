@@ -221,11 +221,14 @@ def test_fix_sparsetables_html_and_config_option(tmp_path):
     assert ds._extract_turns(ds._data[0]) == [("sparse_table_html:", fixed)]
 
 
-def test_drop_derived_chart_csv_summary_keeps_code_only_on_derived_marks(tmp_path):
+def test_drop_derived_chart_csv_summary_drops_csv_only_on_histograms_and_pure_kde(tmp_path):
     assert is_derived_mark_chart_code("g.map(sns.kdeplot, 'x')")
-    assert is_derived_mark_chart_code("sns.swarmplot(data=df, x='a', y='b')")
-    assert is_derived_mark_chart_code("fig = px.violin(df, y='val')")
     assert is_derived_mark_chart_code("ax.hist(values, bins=20)")
+    assert is_derived_mark_chart_code("sns.histplot(data=df, x='val')")
+    # Swarm, violin, box, errorbar, heatmap, and KDE with overlaid points keep chart_csv.
+    assert not is_derived_mark_chart_code("sns.swarmplot(data=df, x='a', y='b')")
+    assert not is_derived_mark_chart_code("fig = px.violin(df, y='val')")
+    assert not is_derived_mark_chart_code("sns.kdeplot(data=df, x='x')\nsns.rugplot(data=df, x='x')")
     assert not is_derived_mark_chart_code("ax.bar(labels, counts)")
     assert not is_derived_mark_chart_code("sns.lineplot(data=df, x='year', y='sales')")
 
@@ -257,7 +260,7 @@ def test_drop_derived_chart_csv_summary_keeps_code_only_on_derived_marks(tmp_pat
         drop_derived_chart_csv_summary=True,
         max_crops=1,
     ).build(FakeTokenizer())
-    assert [p for p, _ in ds._extract_turns(ds._data[0])] == ["chart_code:"]
+    assert [p for p, _ in ds._extract_turns(ds._data[0])] == ["chart_code:", "chart_summary:"]
     assert [p for p, _ in ds._extract_turns(ds._data[1])] == [
         "chart_csv:",
         "chart_code:",

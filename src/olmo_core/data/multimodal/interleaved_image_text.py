@@ -6,8 +6,10 @@ Supports two layouts on prepared ``IndexedArrow`` (or HF) datasets:
    Each row has ``images`` (list of image bytes / paths / PIL images) and ``segments`` (list of
    ``len(images) + 1`` prose strings: ``[text_before_img0, text_after_img0, ..., text_after_last]``).
    Builds a single causal document interleaving prose tokens (``loss_mask = 1.0``) and image
-   blocks (``loss_mask = 0.0``), stopping cleanly before ``max_images`` / ``max_total_crops`` /
-   ``max_sequence_length`` so no image block is ever partially truncated.
+   blocks (``loss_mask = 0.0``). Dynamically scales crops per image so documents with up to
+   ``max_images`` fit within ``max_total_crops``; if a document is truncated by ``max_images``,
+   ``max_total_crops``, or ``max_sequence_length``, trailing EOS loss is masked out so the model
+   is never trained to predict end-of-document on a cut document.
 
 2. **Multi-image branched mode** (multi-image ``VST-500K``, multi-image visual reasoning):
    Each row has ``images`` and ``branches`` (list of ``{"style", "text", optional "prompt"}``),
@@ -19,7 +21,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -28,10 +30,6 @@ from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_image_processor import preprocess_image_molmo2
 from olmo_core.nn.vision.molmo2_tokens import (
     DEFAULT_MOLMO2_TOKEN_IDS,
-    N_PATCHES_SQ,
-    PATCH_DIM,
-    POOL_H,
-    POOL_W,
     Molmo2TokenIds,
     build_image_token_ids,
 )
@@ -166,7 +164,9 @@ class InterleavedImageTextDataset(EpochSeededExamples):
 
         prefix = [eos_id]
         n_tokens = len(prefix)
-        max_len = cfg.max_sequence_length
+        # Reserve 1 slot for trailing EOS emitted by build_branched_sequence
+        max_len = cfg.max_sequence_length - 1
+        truncated = len(raw_images) > cfg.max_images
 
         crops_list: List[np.ndarray] = []
         pooling_list: List[np.ndarray] = []
@@ -183,20 +183,32 @@ class InterleavedImageTextDataset(EpochSeededExamples):
             avail = max_len - n_tokens
             if avail <= 0:
                 raise ValueError("max_sequence_length too small")
-            seg0_ids = seg0_ids[:avail]
+            if len(seg0_ids) > avail:
+                seg0_ids = seg0_ids[:avail]
+                truncated = True
             turn_segments.append(([], seg0_ids))
             n_tokens += len(seg0_ids)
 
-        for i, img_raw in enumerate(raw_images[: cfg.max_images]):
+        imgs_to_use = raw_images[: cfg.max_images]
+        n_imgs = max(1, len(imgs_to_use))
+        # Each image with high-res max_crops=k uses up to k+1 crops (overview + k tiles), while
+        # max_crops=0 uses exactly 1 overview crop. Choose per-image crop budget so all images fit.
+        per_img_slots = max(1, cfg.max_total_crops // n_imgs)
+        dyn_max_crops = min(cfg.max_crops_per_image, max(0, per_img_slots - 1))
+
+        for i, img_raw in enumerate(imgs_to_use):
             if total_crops >= cfg.max_total_crops or n_tokens >= max_len - 8:
+                truncated = True
                 break
+            rem_crops = cfg.max_total_crops - total_crops
+            eff_crops = min(dyn_max_crops, max(0, rem_crops - 1))
             pil_img = decode_pil_image(img_raw)
             images_t, pooling_t, grid = preprocess_image_molmo2(
                 pil_img,
                 dtype=torch.float32,
                 device=torch.device("cpu"),
-                max_crops=cfg.max_crops_per_image,
-                p_high_res=cfg.p_high_res,
+                max_crops=eff_crops,
+                p_high_res=cfg.p_high_res if eff_crops > 0 else 0.0,
                 high_res_max_crops=cfg.high_res_max_crops,
                 is_training=True,
                 rng=rng,
@@ -204,7 +216,21 @@ class InterleavedImageTextDataset(EpochSeededExamples):
             crops = images_t[0].numpy()
             n_img_crops = int(crops.shape[0])
             if total_crops + n_img_crops > cfg.max_total_crops:
-                break
+                # Retry with overview-only 1 crop if 1 slot remains
+                if total_crops + 1 <= cfg.max_total_crops and eff_crops > 0:
+                    images_t, pooling_t, grid = preprocess_image_molmo2(
+                        pil_img,
+                        dtype=torch.float32,
+                        device=torch.device("cpu"),
+                        max_crops=0,
+                        is_training=True,
+                        rng=rng,
+                    )
+                    crops = images_t[0].numpy()
+                    n_img_crops = int(crops.shape[0])
+                else:
+                    truncated = True
+                    break
             resized_h, resized_w, height, width = (int(grid[k]) for k in range(4))
             img_ids = build_image_token_ids(
                 resized_h, resized_w, height, width, token_ids=resolved_token_ids
@@ -216,10 +242,12 @@ class InterleavedImageTextDataset(EpochSeededExamples):
                 else []
             )
             if n_tokens + len(img_ids) > max_len:
+                truncated = True
                 break
             rem = max_len - n_tokens - len(img_ids)
             if rem < len(seg_ids):
                 seg_ids = seg_ids[:rem]
+                truncated = True
             pooled = pooling_t[0].numpy()
             pooled = np.where(pooled >= 0, pooled + pooled_offset, pooled)
             pooled_offset += int(np.prod(crops.shape[:2]))
@@ -240,6 +268,9 @@ class InterleavedImageTextDataset(EpochSeededExamples):
             image_token_ids=resolved_token_ids.image_token_ids,
             loss_token_weighting="none",
         )
+        # Never train EOS prediction at the end of a truncated document cut.
+        if truncated and len(seq["loss_masks"]) > 0 and int(seq["labels"][-1]) == eos_id:
+            seq["loss_masks"][-1] = 0.0
         if cfg.message_weight is not None:
             seq["loss_masks"] = (seq["loss_masks"] * float(cfg.message_weight)).astype(np.float32)
         seq["images"] = np.concatenate(crops_list, axis=0) if len(crops_list) > 1 else crops_list[0]
@@ -264,21 +295,26 @@ class InterleavedImageTextDataset(EpochSeededExamples):
             text = str(b.get("text") or "").strip()
             if (not style and not prompt) or not text:
                 continue
-            user_msg = f"{style_tag_prompt(style)} {prompt}" if (style and prompt) else (prompt or style_tag_prompt(style))
+            user_msg = (
+                f"{style_tag_prompt(style)} {prompt}"
+                if (style and prompt)
+                else (prompt or style_tag_prompt(style))
+            )
             turns.append((user_msg, text))
         if not turns:
             raise ValueError("no valid branches")
         if cfg.annotation_sampling == "one" and len(turns) > 1:
             k = select_annotation(cfg.seed, index, self.resolve_epoch(epoch), len(turns))
             turns = [turns[k]]
-        per_img_crops = min(cfg.max_crops_per_image, max(1, cfg.max_total_crops // len(pil_images)))
+        per_img_slots = max(1, cfg.max_total_crops // len(pil_images))
+        per_img_crops = min(cfg.max_crops_per_image, max(0, per_img_slots - 1))
         seq = encode_sft_example(
             self.tokenizer,
             pil_images,
             turns,
             max_crops=per_img_crops,
             max_images=cfg.max_images,
-            p_high_res=cfg.p_high_res,
+            p_high_res=cfg.p_high_res if per_img_crops > 0 else 0.0,
             high_res_max_crops=cfg.high_res_max_crops,
             loss_token_weighting=cfg.loss_token_weighting,
             message_weight=cfg.message_weight,

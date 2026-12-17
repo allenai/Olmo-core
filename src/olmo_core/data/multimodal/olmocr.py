@@ -300,7 +300,10 @@ class OlmOcrMixDataset(EpochSeededExamples):
             import pyarrow.compute as pc
 
             trimmed = pc.utf8_trim_whitespace(self._data.data.column("natural_text"))
-            non_empty = pc.greater(pc.utf8_length(trimmed), 0)
+            non_empty = pc.and_(
+                pc.greater(pc.utf8_length(trimmed), 0),
+                pc.not_equal(pc.utf8_lower(trimmed), "null"),
+            )
             mask &= pc.fill_null(non_empty, False).to_numpy(zero_copy_only=False).astype(bool)
         return np.flatnonzero(mask)
 
@@ -352,10 +355,6 @@ class OlmOcrMixDataset(EpochSeededExamples):
         rng = self.epoch_rng(i, epoch)
         # mm_olmo draw order: the render size in `format_example`, then the formatter's prefix.
         target_dim = self.target_dim_for(rng)
-        if cfg.drop_empty_transcripts:
-            raw_text = row["natural_text"]
-            if not isinstance(raw_text, str) or not raw_text.strip():
-                raise ValueError(f"row {row.get('id')!r} has an empty natural_text")
         text = self.transcription(row)
         image = render_pdf_page(self.pdf_path(row), target_dim)
         prompt = self.user_prompt()

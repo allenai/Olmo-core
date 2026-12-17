@@ -27,6 +27,8 @@ __all__ = [
     "COORD_TOKENS",
     "validate_coord_format",
     "format_coord",
+    "format_point_inline",
+    "format_box_inline",
     "format_points_tag",
     "format_multi_image_points_tag",
     "parse_points_tag",
@@ -36,9 +38,16 @@ __all__ = [
     "pointing_answer",
     "multi_image_pointing_answer",
     "POINTING_PROMPTS",
+    "SENTENCE_POINTING_PROMPTS",
     "POINT_COUNT_PROMPTS",
     "BOX_PROMPTS",
+    "NON_EXHAUSTIVE_BOX_PROMPTS",
     "GUI_GROUNDING_PROMPTS",
+    "GUI_CLICK_INTERACTIVE_PROMPTS",
+    "GUI_BOX_INTERACTIVE_PROMPTS",
+    "GUI_CLICK_TEXT_PROMPTS",
+    "GUI_BOX_TEXT_PROMPTS",
+    "GUI_OCR_BOX_PROMPTS",
     "REGION_CAPTION_PROMPTS",
     "MULTI_IMAGE_POINTING_PROMPTS",
     "MULTI_IMAGE_POINT_COUNT_PROMPTS",
@@ -464,10 +473,45 @@ def _scale_box(
     return sx1, sy1, max(sx1, sx2), max(sy1, sy2)
 
 
+def format_point_inline(
+    pt_norm: Sequence[float],
+    *,
+    coord_format: str = "html-v2",
+) -> str:
+    """Render one normalized ``(x, y)`` point for use inside a prompt, obeying ``coord_format``."""
+    validate_coord_format(coord_format)
+    max_val = 999 if coord_format == "spaced_digits" else 1000
+    x, y = _scale_point(float(pt_norm[0]), float(pt_norm[1]), max_val=max_val)
+    return f"[{format_coord(x, coord_format)}, {format_coord(y, coord_format)}]"
+
+
+def format_box_inline(
+    box_norm: Sequence[float],
+    *,
+    coord_format: str = "html-v2",
+) -> str:
+    """Render one normalized ``(x1, y1, x2, y2)`` box for use inside a prompt, obeying
+    ``coord_format``."""
+    validate_coord_format(coord_format)
+    max_val = 999 if coord_format == "spaced_digits" else 1000
+    x1, y1, x2, y2 = _scale_box(
+        float(box_norm[0]),
+        float(box_norm[1]),
+        float(box_norm[2]),
+        float(box_norm[3]),
+        max_val=max_val,
+    )
+    return (
+        f"[{format_coord(x1, coord_format)}, {format_coord(y1, coord_format)}, "
+        f"{format_coord(x2, coord_format)}, {format_coord(y2, coord_format)}]"
+    )
+
+
 def format_boxes_tag(
     boxes_norm: Sequence[Sequence[float]],
     label: str,
     *,
+    img_idx: int = 1,
     coord_format: str = "html-v2",
 ) -> str:
     """Render normalized (0-1) ``[x1, y1, x2, y2]`` boxes for one image as a ``<boxes>`` tag.
@@ -476,7 +520,7 @@ def format_boxes_tag(
 
         <boxes coords="1 1 X1 Y1 X2 Y2 2 X1 Y1 X2 Y2 ...">label</boxes>
 
-    where leading ``1`` is the single-image index and each box is sorted by ``(x1, y1, x2, y2)``.
+    where leading ``img_idx`` is the 1-based image index and boxes are sorted by ``(x1, y1, x2, y2)``.
     """
     validate_coord_format(coord_format)
     max_val = 999 if coord_format == "spaced_digits" else 1000
@@ -493,7 +537,7 @@ def format_boxes_tag(
         f"{format_coord(x2, coord_format)} {format_coord(y2, coord_format)}"
         for i, (x1, y1, x2, y2) in enumerate(scaled, start=1)
     )
-    return f'<boxes coords="1 {body}">{label}</boxes>'
+    return f'<boxes coords="{img_idx} {body}">{label}</boxes>'
 
 
 def parse_boxes_tag(text: str) -> List[Tuple[int, List[Tuple[float, float, float, float]]]]:
@@ -553,12 +597,63 @@ BOX_PROMPTS: Tuple[str, ...] = (
     "Where is {label} located? Return bounding boxes.",
 )
 
-GUI_GROUNDING_PROMPTS: Tuple[str, ...] = (
-    "Locate the UI element: {label}",
-    "Find the screen element matching: {label}",
-    'Where on the screen is "{label}"?',
-    "Locate the interactive element for: {label}",
+# Non-exhaustive 2D box grounding (e.g. VGPhraseCut / VG regions where boxes are not guaranteed
+# exhaustive across the scene). Never claims "Detect all instances".
+NON_EXHAUSTIVE_BOX_PROMPTS: Tuple[str, ...] = (
+    "Provide a bounding box for {label}.",
+    'Locate "{label}" with a bounding box.',
+    "Draw a bounding box around {label}.",
+    "Find the region matching: {label}",
 )
+
+# Full-sentence region descriptions (e.g. cap_region_points): avoids pasting sentences into
+# noun-phrase templates ("Locate every A vibrant image...").
+SENTENCE_POINTING_PROMPTS: Tuple[str, ...] = (
+    "Point to the region described: {label}",
+    "Locate the region matching this description: {label}",
+    "Indicate a point on the region described as: {label}",
+)
+
+# GUI click-point prompts (interactive controls) -> always emit <points>.
+GUI_CLICK_INTERACTIVE_PROMPTS: Tuple[str, ...] = (
+    "Click on {label}.",
+    "Point to the interactive element: {label}",
+    "Click the UI control matching: {label}",
+    'Point to where to click for "{label}".',
+)
+
+# GUI bounding-box prompts (interactive controls) -> always emit <boxes>.
+GUI_BOX_INTERACTIVE_PROMPTS: Tuple[str, ...] = (
+    "Draw a bounding box around {label}.",
+    "Give the bounding box of the UI element: {label}",
+    'Return the bounding box for the control "{label}".',
+    "Provide the bounding box for: {label}",
+)
+
+# GUI click-point prompts (static on-screen text, e.g. GUIEnv) -> always emit <points>.
+GUI_CLICK_TEXT_PROMPTS: Tuple[str, ...] = (
+    'Point to the text "{label}".',
+    'Where is the text "{label}" located? Give a point.',
+    'Click on the text "{label}".',
+)
+
+# GUI bounding-box prompts (static on-screen text, e.g. GUIEnv) -> always emit <boxes>.
+GUI_BOX_TEXT_PROMPTS: Tuple[str, ...] = (
+    'Draw a bounding box around the text "{label}".',
+    'Where is the text "{label}"? Give the bounding box.',
+    'Give the bounding box of the text "{label}".',
+)
+
+# Box-to-text OCR prompts (GUIEnv bbox2text, DocLayNet region OCR) — distinct from descriptive
+# REGION_CAPTION_PROMPTS.
+GUI_OCR_BOX_PROMPTS: Tuple[str, ...] = (
+    "Read the text in {box}.",
+    "Transcribe the text inside the bounding box {box}.",
+    "What text appears in {box}?",
+)
+
+# Retained alias for interactive box prompts.
+GUI_GROUNDING_PROMPTS: Tuple[str, ...] = GUI_BOX_INTERACTIVE_PROMPTS
 
 REGION_CAPTION_PROMPTS: Tuple[str, ...] = (
     "Describe the region {box}.",

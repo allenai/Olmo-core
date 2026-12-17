@@ -1,21 +1,21 @@
 """Adaptive multi-FPS video mid-training dataset reading compact path manifests.
 
 Covers v9 Pillar 4 video corpora (Molmo2-Cap, Molmo2-VideoPoint, Molmo2-VideoTrack,
-PLM-Video-Human SA-V rcap, Ego4D narrations/summaries/goalstep/NLQ, EgoExo4D keysteps,
+PLM-Video-Human SA-V rcap, Ego4D narrations/summaries/NLQ, EgoExo4D keysteps,
 Something-Something-v2, RoboVQA human, SpatialVID-HQ pilot) without duplicating raw video files.
 
 Expected prepared Arrow manifest schema:
   - ``id``: string
-  - ``video_path``: string (path to MP4/WebM/MKV on disk; empty string if ``frame_paths`` is used)
+  - ``video_path``: string (path to MP4/WebM/MKV on disk)
   - ``start_sec``: float64 (``>= 0.0``)
   - ``end_sec``: float64 (``<= 0.0`` uses full video duration)
   - ``fps_mode``: string (``"high_motion"`` | ``"narrative"`` | ``"long_horizon"``)
-  - ``branches``: list of structs ``{"style": str, "prompt": str, "text": str}``
-  - optional ``frame_paths``: list of JPEG/PNG frame paths on disk (used when ``video_path`` is empty)
+  - ``branches``: list of structs ``{"style": str, "prompt": str, "text": str, optional "meta_json": str}``
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -30,13 +30,17 @@ from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 
 from .dataset_compat import BATCH_INDEX, IndexedArrow
+from .grounding import (
+    format_box_inline,
+    format_multi_image_points_tag,
+    validate_coord_format,
+)
 from .message_sequence import encode_sft_example
 from .pixmo_cap import style_tag_prompt
 from .sft_common import (
     AnnotationSampling,
     EpochSeededExamples,
     SftMessageFormat,
-    decode_pil_image,
     get_example_with_skip,
     load_hf_dataset,
     load_keep_rows,
@@ -57,15 +61,15 @@ __all__ = [
 
 log = logging.getLogger(__name__)
 
-#: Default adaptive multi-FPS profiles matching the v9 recipe plan.
+#: Default adaptive multi-FPS profiles for v9 video corpora.
 VIDEO_FPS_PROFILES: Dict[str, Dict[str, Any]] = {
-    "high_motion": {"fps": 2.0, "max_frames": 32, "frame_max_crops": 1},
-    "narrative": {"fps": 1.0, "max_frames": 32, "frame_max_crops": 1},
-    "long_horizon": {"fps": 0.25, "max_frames": 64, "frame_max_crops": 1},
+    "high_motion": {"fps": 2.0, "max_frames": 32},
+    "narrative": {"fps": 1.0, "max_frames": 32},
+    "long_horizon": {"fps": 0.25, "max_frames": 64},
 }
 
 FrameDecoderFn = Callable[
-    [str, float, float, float, int, int],
+    ...,
     Tuple[List[Image.Image], List[float]],
 ]
 
@@ -78,6 +82,43 @@ def format_timestamp_label(sec: float) -> str:
     return f"[t={mins:02d}:{rem:05.2f}s]"
 
 
+def _build_target_times(
+    t0: float,
+    t1: float,
+    fps: float,
+    max_frames: int,
+    required_times: Optional[Sequence[float]] = None,
+) -> List[float]:
+    """Compute sorted absolute target timestamps in ``[t0, t1]``, prioritizing ``required_times``
+    (given clip-relative to ``t0``) so labelled frames are always decoded."""
+    clip_len = max(0.1, t1 - t0)
+    n_uniform = max(2, min(int(max_frames), int(math.ceil(clip_len * fps)) + 1))
+    uniform = np.linspace(t0, max(t0, t1 - 1e-3), n_uniform).tolist()
+
+    if not required_times:
+        return uniform
+
+    # Convert clip-relative required times to clamped absolute times and deduplicate within 0.12s.
+    req_abs: List[float] = []
+    for r in sorted(float(x) for x in required_times):
+        ab = min(max(t0 + r, t0), max(t0, t1 - 1e-3))
+        if not req_abs or abs(ab - req_abs[-1]) >= 0.12:
+            req_abs.append(ab)
+
+    if len(req_abs) >= max_frames:
+        idxs = np.linspace(0, len(req_abs) - 1, max_frames).round().astype(int).tolist()
+        return [req_abs[i] for i in idxs]
+
+    merged = list(req_abs)
+    for u in uniform:
+        if len(merged) >= max_frames:
+            break
+        if all(abs(u - m) >= 0.15 for m in merged):
+            merged.append(u)
+    merged.sort()
+    return merged
+
+
 def decode_video_frames_pyav(
     video_path: str,
     start_sec: float,
@@ -85,14 +126,21 @@ def decode_video_frames_pyav(
     fps: float,
     max_frames: int,
     max_side: int = 512,
+    required_times: Optional[Sequence[float]] = None,
 ) -> Tuple[List[Image.Image], List[float]]:
-    """Seek-and-sample RGB PIL frames from a video clip using PyAV."""
+    """Seek-and-sample RGB PIL frames from a video clip using PyAV.
+
+    Uses direct keyframe seeking between sparse target timestamps (gaps >= 2.5 s) to avoid
+    decoding every intermediate frame on long clips.
+    """
     import av
 
     if not os.path.isfile(video_path):
         raise FileNotFoundError(f"Video file not found: {video_path}")
 
     with av.open(video_path) as container:
+        if not container.streams.video:
+            raise ValueError(f"No video stream in {video_path}")
         stream = container.streams.video[0]
         stream.thread_type = "AUTO"
         tb = float(stream.time_base) if stream.time_base is not None else 1.0 / 30.0
@@ -105,42 +153,70 @@ def decode_video_frames_pyav(
         t0 = max(0.0, float(start_sec))
         t1 = float(end_sec) if end_sec > t0 else (dur if dur > t0 else t0 + 10.0)
         if dur > 0.0:
+            if t0 >= dur - 1e-2:
+                raise ValueError(
+                    f"start_sec={t0:.2f} >= video duration={dur:.2f} for {video_path}"
+                )
             t1 = min(t1, dur)
-        clip_len = max(0.1, t1 - t0)
-        n_target = max(2, min(int(max_frames), int(math.ceil(clip_len * fps)) + 1))
-        targets = np.linspace(t0, max(t0, t1 - 1e-3), n_target).tolist()
 
-        if t0 > 1.0:
-            try:
-                container.seek(int(max(0.0, t0 - 0.5) * 1_000_000), any_frame=False, backward=True)
-            except Exception:
-                pass
+        targets = _build_target_times(t0, t1, fps, max_frames, required_times=required_times)
 
         frames_out: List[Image.Image] = []
         ts_out: List[float] = []
-        ti = 0
         last_pil: Optional[Image.Image] = None
-        last_t = t0
+        cur_stream_t = -1e9
+        decoder = None
 
-        for frame in container.decode(stream):
-            t_cur = float(frame.pts * tb) if frame.pts is not None else last_t
-            if t_cur + 0.05 < targets[ti]:
-                continue
+        def _resize(frame) -> Image.Image:
             pil = frame.to_image().convert("RGB")
             if max(pil.size) > max_side:
                 pil.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
-            last_pil = pil
-            last_t = t_cur
-            while ti < len(targets) and t_cur + 0.05 >= targets[ti]:
-                frames_out.append(pil)
-                ts_out.append(max(0.0, t_cur - t0))
-                ti += 1
-            if ti >= len(targets) or (t1 > 0 and t_cur > t1 + 0.5):
+            return pil
+
+        def _seek_to(target_t: float):
+            nonlocal cur_stream_t
+            seek_ts = int(max(0.0, target_t - 0.5) * 1_000_000)
+            try:
+                container.seek(seek_ts, any_frame=False, backward=True)
+            except Exception:
+                container.seek(0, any_frame=False, backward=True)
+            cur_stream_t = -1e9
+            return container.decode(stream)
+
+        ti = 0
+        if targets[0] > 1.5:
+            decoder = _seek_to(targets[0])
+        else:
+            decoder = container.decode(stream)
+
+        while ti < len(targets):
+            target_t = targets[ti]
+            # Keyframe-jump across large gaps (>= 2.5 s) instead of decoding every frame.
+            if cur_stream_t > -1e8 and (target_t - cur_stream_t) >= 2.5:
+                decoder = _seek_to(target_t)
+
+            found_frame = False
+            for frame in decoder:
+                t_cur = float(frame.pts * tb) if frame.pts is not None else max(0.0, cur_stream_t)
+                cur_stream_t = t_cur
+                if t_cur + 0.05 < target_t:
+                    continue
+                pil = _resize(frame)
+                last_pil = pil
+                # Satisfy all targets at or before this decoded frame.
+                while ti < len(targets) and t_cur + 0.05 >= targets[ti]:
+                    frames_out.append(pil)
+                    ts_out.append(max(0.0, t_cur - t0))
+                    ti += 1
+                found_frame = True
+                break
+            if not found_frame:
+                # Reached EOF before remaining targets.
+                if last_pil is not None and not frames_out:
+                    frames_out.append(last_pil)
+                    ts_out.append(0.0)
                 break
 
-        if not frames_out and last_pil is not None:
-            frames_out.append(last_pil)
-            ts_out.append(0.0)
         if not frames_out:
             raise ValueError(f"Decoded 0 frames from {video_path} [{t0:.2f}, {t1:.2f}]")
         return frames_out, ts_out
@@ -153,7 +229,6 @@ class VideoMidtrainingDatasetConfig(Config):
     dataset_path: str
     split: str = "train"
     video_path_column: str = "video_path"
-    frame_paths_column: str = "frame_paths"
     start_sec_column: str = "start_sec"
     end_sec_column: str = "end_sec"
     fps_mode_column: str = "fps_mode"
@@ -162,8 +237,12 @@ class VideoMidtrainingDatasetConfig(Config):
     default_fps_mode: str = "narrative"
     fps_override: Optional[float] = None
     max_frames_override: Optional[int] = None
-    frame_max_crops: int = 1
+    frame_max_crops: int = 0
+    """Per-frame high-res crop count: ``0`` (default) uses a single overview crop (~198 vision
+    tokens/frame, eliminating duplicate 1x1 tiles); ``>= 1`` adds tiled crops."""
     frame_max_side: int = 512
+    coord_format: str = "html-v2"
+    """Coordinate encoding for structured video pointing/tracking targets and masklet cue boxes."""
     max_sequence_length: int = 8192
     loss_token_weighting: str = "none"
     message_weight: Optional[float] = None
@@ -178,12 +257,19 @@ class VideoMidtrainingDatasetConfig(Config):
         validate_sft_message_format(self.message_format)
         validate_annotation_sampling(self.annotation_sampling, self.loss_token_weighting)
         validate_max_turns_per_doc(self.max_turns_per_doc, self.annotation_sampling)
+        validate_coord_format(self.coord_format)
         if self.default_fps_mode not in VIDEO_FPS_PROFILES:
             raise OLMoConfigurationError(
                 f"default_fps_mode must be one of {tuple(VIDEO_FPS_PROFILES)}, got {self.default_fps_mode!r}"
             )
-        if self.frame_max_crops < 1:
-            raise OLMoConfigurationError(f"frame_max_crops must be >= 1, got {self.frame_max_crops!r}")
+        if self.frame_max_crops < 0:
+            raise OLMoConfigurationError(
+                f"frame_max_crops must be >= 0, got {self.frame_max_crops!r}"
+            )
+        if self.max_sequence_length < 1024:
+            raise OLMoConfigurationError(
+                f"VideoMidtrainingDataset requires max_sequence_length >= 1024, got {self.max_sequence_length!r}"
+            )
         if self.fps_override is not None and self.fps_override <= 0:
             raise OLMoConfigurationError(f"fps_override must be > 0, got {self.fps_override!r}")
         if self.max_frames_override is not None and self.max_frames_override < 1:
@@ -209,20 +295,27 @@ class VideoMidtrainingDataset(EpochSeededExamples):
     ):
         self.config = config
         self.tokenizer = tokenizer
-        self._frame_decoder: FrameDecoderFn = frame_decoder or decode_video_frames_pyav
+        if frame_decoder is None:
+            try:
+                import av  # noqa: F401
+            except ImportError as exc:
+                raise OLMoConfigurationError(
+                    "VideoMidtrainingDataset requires PyAV (`pip install av` or install the "
+                    "`ai2-olmo-core[video]` extra), but `import av` failed."
+                ) from exc
+            self._frame_decoder: FrameDecoderFn = decode_video_frames_pyav
+        else:
+            self._frame_decoder = frame_decoder
         if os.path.isfile(os.path.join(config.dataset_path, BATCH_INDEX)):
             self._data: Any = IndexedArrow(config.dataset_path)
         else:
             self._data = load_hf_dataset(config.dataset_path, split=config.split)
         cols = set(self._data.column_names)
-        if config.branches_column not in cols:
-            raise OLMoConfigurationError(
-                f"{config.dataset_path!r} lacks column {config.branches_column!r} (has {sorted(cols)})"
-            )
-        if config.video_path_column not in cols and config.frame_paths_column not in cols:
-            raise OLMoConfigurationError(
-                f"{config.dataset_path!r} lacks {config.video_path_column!r} and {config.frame_paths_column!r}"
-            )
+        for req in (config.branches_column, config.video_path_column):
+            if req not in cols:
+                raise OLMoConfigurationError(
+                    f"{config.dataset_path!r} lacks column {req!r} (has {sorted(cols)})"
+                )
         self._keep: Optional[np.ndarray] = (
             load_keep_rows(config.keep_rows_path, len(self._data), config.dataset_path)
             if config.keep_rows_path is not None
@@ -230,57 +323,185 @@ class VideoMidtrainingDataset(EpochSeededExamples):
         )
         self._warned = 0
         log.info(
-            "VideoMidtraining (%s): %d / %d rows (default_fps_mode=%s, frame_max_crops=%d)",
+            "VideoMidtraining (%s): %d / %d rows (default_fps_mode=%s, frame_max_crops=%d, coord_format=%s)",
             config.dataset_path,
             len(self),
             len(self._data),
             config.default_fps_mode,
             config.frame_max_crops,
+            config.coord_format,
         )
 
     def __len__(self) -> int:
         return len(self._data) if self._keep is None else len(self._keep)
 
-    def _resolve_profile(self, row: Dict[str, Any]) -> Tuple[float, int, int]:
+    def _resolve_profile(self, row: Dict[str, Any]) -> Tuple[float, int]:
         cfg = self.config
-        mode = str(row.get(cfg.fps_mode_column) or cfg.default_fps_mode).strip()
-        prof = VIDEO_FPS_PROFILES.get(mode, VIDEO_FPS_PROFILES[cfg.default_fps_mode])
+        raw_mode = row.get(cfg.fps_mode_column)
+        mode = str(raw_mode).strip() if raw_mode else cfg.default_fps_mode
+        if mode not in VIDEO_FPS_PROFILES:
+            raise ValueError(
+                f"Unknown fps_mode {mode!r}; expected one of {tuple(VIDEO_FPS_PROFILES)}"
+            )
+        prof = VIDEO_FPS_PROFILES[mode]
         fps = float(cfg.fps_override if cfg.fps_override is not None else prof["fps"])
         max_frames = int(
             cfg.max_frames_override if cfg.max_frames_override is not None else prof["max_frames"]
         )
-        frame_crops = int(cfg.frame_max_crops)
-        return fps, max_frames, frame_crops
+        return fps, max_frames
 
-    def _load_frames(self, row: Dict[str, Any]) -> Tuple[List[Image.Image], List[float], int]:
+    def _parse_branch_meta(self, branch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        raw_meta = branch.get("meta_json")
+        if not raw_meta:
+            return None
+        if isinstance(raw_meta, dict):
+            return raw_meta
+        return json.loads(raw_meta)
+
+    def _collect_required_times(self, raw_branches: Sequence[Dict[str, Any]]) -> List[float]:
+        req: List[float] = []
+        for b in raw_branches:
+            meta = self._parse_branch_meta(b)
+            if not meta:
+                continue
+            kind = meta.get("kind")
+            if kind == "video_points":
+                for ev in meta.get("events") or ():
+                    req.append(float(ev["t"]))
+            elif kind == "sav_rcap":
+                ws = float(meta.get("window_start", 0.0))
+                we = float(meta.get("window_end", 1e9))
+                mboxes = meta.get("masklet_boxes") or ()
+                # Require the earliest non-empty masklet frame inside the caption window.
+                in_win = [float(mb["t"]) for mb in mboxes if ws - 0.15 <= float(mb["t"]) <= we + 0.15]
+                if in_win:
+                    req.append(min(in_win))
+                elif mboxes:
+                    req.append(float(mboxes[0]["t"]))
+        return req
+
+    def _budget_max_frames(
+        self, max_frames: int, raw_branches: Sequence[Dict[str, Any]]
+    ) -> int:
         cfg = self.config
-        fps, max_frames, frame_crops = self._resolve_profile(row)
+        # Overview-only frame: 198 image tokens + ~8 timestamp tokens = ~206 tokens/frame.
+        # 1 high-res tile + overview: 410 image tokens + ~8 timestamp tokens = ~418 tokens/frame.
+        tokens_per_frame = 208 if cfg.frame_max_crops == 0 else 420
+        # Estimate text token budget so frames + text fit inside max_sequence_length.
+        text_chars = sum(
+            len(str(b.get("prompt") or "")) + len(str(b.get("text") or ""))
+            for b in raw_branches
+        )
+        # Account for structured point events when text is rendered at load time.
+        for b in raw_branches:
+            meta = self._parse_branch_meta(b)
+            if meta and meta.get("kind") == "video_points":
+                text_chars += 60 * len(meta.get("events") or ())
+        est_text_tokens = max(512, min(cfg.max_sequence_length // 2, int(text_chars / 3.0) + 256))
+        avail_for_video = max(tokens_per_frame * 2, cfg.max_sequence_length - est_text_tokens)
+        return max(2, min(max_frames, avail_for_video // tokens_per_frame))
+
+    def _load_frames(
+        self, row: Dict[str, Any], raw_branches: Sequence[Dict[str, Any]]
+    ) -> Tuple[List[Image.Image], List[float]]:
+        cfg = self.config
+        fps, max_frames = self._resolve_profile(row)
+        eff_max_frames = self._budget_max_frames(max_frames, raw_branches)
+        req_times = self._collect_required_times(raw_branches)
         vpath = str(row.get(cfg.video_path_column) or "").strip()
-        if vpath:
-            start_sec = float(row.get(cfg.start_sec_column) or 0.0)
-            end_sec = float(row.get(cfg.end_sec_column) or 0.0)
-            frames, ts = self._frame_decoder(
-                vpath, start_sec, end_sec, fps, max_frames, cfg.frame_max_side
-            )
-            return frames, ts, frame_crops
-        fpaths = list(row.get(cfg.frame_paths_column) or [])
-        if not fpaths:
-            raise ValueError("row has neither video_path nor frame_paths")
-        if len(fpaths) > max_frames:
-            idxs = np.linspace(0, len(fpaths) - 1, max_frames).round().astype(int).tolist()
-            fpaths = [fpaths[i] for i in idxs]
-        frames = [decode_pil_image(p) for p in fpaths]
-        ts = [i / max(fps, 1e-3) for i in range(len(frames))]
-        return frames, ts, frame_crops
+        if not vpath:
+            raise ValueError("row has empty video_path")
+        start_sec = float(row.get(cfg.start_sec_column) or 0.0)
+        end_sec = float(row.get(cfg.end_sec_column) or 0.0)
+        if req_times:
+            try:
+                return self._frame_decoder(
+                    vpath,
+                    start_sec,
+                    end_sec,
+                    fps,
+                    eff_max_frames,
+                    cfg.frame_max_side,
+                    required_times=req_times,
+                )
+            except TypeError:
+                # Backward compatibility for simple mock decoders in tests that take 6 positional args.
+                return self._frame_decoder(
+                    vpath, start_sec, end_sec, fps, eff_max_frames, cfg.frame_max_side
+                )
+        return self._frame_decoder(
+            vpath, start_sec, end_sec, fps, eff_max_frames, cfg.frame_max_side
+        )
 
-    def _extract_turns(self, row: Dict[str, Any]) -> List[Tuple[str, str]]:
+    def _extract_turns(
+        self, raw_branches: Sequence[Dict[str, Any]], shown_ts: Sequence[float]
+    ) -> List[Tuple[str, str]]:
         cfg = self.config
-        raw_branches = row.get(cfg.branches_column) or []
+        ts_arr = np.asarray(shown_ts, dtype=np.float64)
         turns: List[Tuple[str, str]] = []
         for b in raw_branches:
             style = str(b.get("style") or cfg.style or "").strip()
             prompt = str(b.get("prompt") or "").strip()
             text = str(b.get("text") or "").strip()
+            meta = self._parse_branch_meta(b)
+
+            if meta is not None:
+                kind = meta.get("kind")
+                if kind == "video_points":
+                    label = str(meta.get("label") or "").strip()
+                    events = meta.get("events") or []
+                    if not events:
+                        text = "There are none."
+                    else:
+                        lines: List[str] = []
+                        seen_fi: set[int] = set()
+                        for ev in events:
+                            t_ev = float(ev["t"])
+                            pts = ev.get("points") or []
+                            if not pts or len(ts_arr) == 0:
+                                continue
+                            fi = int(np.argmin(np.abs(ts_arr - t_ev)))
+                            # Only emit labels that align to a shown frame (<= 0.6s tolerance).
+                            if abs(float(ts_arr[fi]) - t_ev) > 0.6:
+                                continue
+                            if fi in seen_fi:
+                                continue
+                            seen_fi.add(fi)
+                            tag = format_multi_image_points_tag(
+                                [(fi + 1, pts)], label, coord_format=cfg.coord_format
+                            )
+                            lines.append(f"{format_timestamp_label(float(ts_arr[fi]))} {tag}")
+                        if not lines:
+                            continue
+                        text = "\n".join(lines)
+                elif kind == "sav_rcap":
+                    ws = float(meta.get("window_start", 0.0))
+                    we = float(meta.get("window_end", 0.0))
+                    subj = str(meta.get("subject") or "the subject").strip()
+                    mboxes = meta.get("masklet_boxes") or []
+                    if not mboxes or len(ts_arr) == 0:
+                        continue
+                    mb_ts = np.asarray([float(mb["t"]) for mb in mboxes], dtype=np.float64)
+                    # Find the FIRST shown frame inside the caption window with a non-empty masklet box.
+                    chosen_fi: Optional[int] = None
+                    chosen_box: Optional[Sequence[float]] = None
+                    for fi, t_show in enumerate(shown_ts):
+                        if not (ws - 0.15 <= t_show <= we + 0.15):
+                            continue
+                        mi = int(np.argmin(np.abs(mb_ts - t_show)))
+                        if abs(float(mb_ts[mi]) - t_show) <= 0.35:
+                            chosen_fi = fi
+                            chosen_box = mboxes[mi]["box"]
+                            break
+                    if chosen_fi is None or chosen_box is None:
+                        continue
+                    box_str = format_box_inline(chosen_box, coord_format=cfg.coord_format)
+                    t_cue = format_timestamp_label(float(shown_ts[chosen_fi]))
+                    prompt = (
+                        f"Describe what happens to {subj} at {box_str} in frame {t_cue} "
+                        f"during {format_timestamp_label(ws)}-{format_timestamp_label(we)}."
+                    )
+
             if (not style and not prompt) or not text:
                 continue
             user_msg = (
@@ -298,8 +519,11 @@ class VideoMidtrainingDataset(EpochSeededExamples):
         row_idx = index if self._keep is None else int(self._keep[index])
         row = self._data[row_idx]
         rng = self.epoch_rng(index, epoch)
-        frames, timestamps, frame_crops = self._load_frames(row)
-        turns = self._extract_turns(row)
+        raw_branches = list(row.get(cfg.branches_column) or [])
+        if not raw_branches:
+            raise ValueError("empty video branches")
+        frames, timestamps = self._load_frames(row, raw_branches)
+        turns = self._extract_turns(raw_branches, timestamps)
         if cfg.annotation_sampling == "one" and len(turns) > 1:
             k = select_annotation(cfg.seed, index, self.resolve_epoch(epoch), len(turns))
             turns = [turns[k]]
@@ -308,10 +532,10 @@ class VideoMidtrainingDataset(EpochSeededExamples):
             self.tokenizer,
             frames,
             turns,
-            max_crops=frame_crops,
+            max_crops=cfg.frame_max_crops,
             max_images=len(frames),
             image_labels=labels,
-            per_image_max_crops=[frame_crops] * len(frames),
+            per_image_max_crops=[cfg.frame_max_crops] * len(frames),
             loss_token_weighting=cfg.loss_token_weighting,
             message_weight=cfg.message_weight,
             token_ids=cfg.token_ids,

@@ -6,11 +6,10 @@ Two sources, English only, train splits only:
   SynthDoG-style data behind Nemotron OCR v2. Words and short phrases are scattered over photos
   or flat colours, often rotated or vertical, so it is scene-like text, not a page. It has a tag
   of its own, ``synth_ocr``, and its target is the text joined by spaces,
-  the form TextOCR's answers take. The dataset's own
-  ``labels`` field is NOT used as the target: it joins the words in the order of the sentence
-  they were cut from, which only 16% of images show visually (measured on 496 validation images),
-  so it would train the model to recite text in an order it cannot see. The target is rebuilt
-  from the line boxes in visual order instead (:func:`layout_text`).
+  the form TextOCR's answers take. For rows with ``para_idx`` and ``para_bboxes``, lines are
+  grouped by paragraph (in ``line_idx`` order) and paragraphs follow ``para_idx`` order whenever
+  every consecutive step moves right or down visually, falling back to visual row-major sorting
+  (:func:`layout_text`) when ``para_idx`` jumps backward across scattered SynthDoG fragments.
 * :class:`SyntheticReceiptsDataset` -- ``albertobarnabo/synthetic-receipts-ocr`` (Apache 2.0),
   thermal-printer receipts, of which the US and UK locales are English. It has a tag of its own,
   ``receipt_ocr``, and its target is the printed lines (:func:`receipt_text`).
@@ -127,14 +126,26 @@ def _row_major_order(
     return [it[3] for row in rows for it in sorted(row, key=lambda it: it[0])]
 
 
+def _is_geometrically_valid_order(
+    boxes: Sequence[Tuple[float, float, float, float]], *, eps: float = 2.0
+) -> bool:
+    """Return True iff every consecutive ``(x, y, w, h)`` box starts to the right of or below the
+    preceding box (with tolerance ``eps`` pixels)."""
+    for (ax, ay, aw, ah), (bx, by, _bw, _bh) in zip(boxes, boxes[1:]):
+        if not (bx >= ax + aw - eps or by >= ay + ah - eps):
+            return False
+    return True
+
+
 def layout_text(annotation: Dict[str, Any]) -> str:
     """The text of one annotated image in visual reading order, joined by spaces.
 
     When ``line_bboxes`` carry ``para_idx`` (all NVIDIA OCR-Synthetic-Multilingual-v1 rows),
-    lines are grouped by paragraph first so side-by-side columns are never interleaved: lines
-    within each paragraph follow ``line_idx`` (falling back to visual row order if ``line_idx``
-    is absent), and paragraphs are ordered visually top-to-bottom and left-to-right using
-    ``para_bboxes`` (or the union bounding box of each paragraph's lines).
+    lines are grouped by paragraph first and ordered by ``line_idx`` inside each paragraph.
+    Paragraphs follow ``para_idx`` order whenever every consecutive step moves visually right or
+    down (:func:`_is_geometrically_valid_order`, preserving multi-column and table layouts), and
+    fall back to visual row-major sorting (:func:`_row_major_order`) when ``para_idx`` is
+    spatially non-monotonic (scattered SynthDoG text).
 
     When ``para_idx`` is absent (or when falling back to ``word_bboxes``), boxes are grouped
     into rows by their vertical centres (within half the height of the shortest box involved),
@@ -152,7 +163,7 @@ def layout_text(annotation: Dict[str, Any]) -> str:
             if not text:
                 continue
             pid = b.get("para_idx")
-            key = ("p", pid) if pid is not None else ("u", k)
+            key = (0, int(pid)) if pid is not None else (1, k)
             by_para.setdefault(key, []).append((k, b, text))
         if not by_para:
             return ""
@@ -160,10 +171,12 @@ def layout_text(annotation: Dict[str, Any]) -> str:
         para_bbox_map: Dict[Any, Sequence[float]] = {}
         for pb in annotation.get("para_bboxes") or ():
             if pb.get("para_idx") is not None and pb.get("bbox") is not None:
-                para_bbox_map[("p", pb["para_idx"])] = pb["bbox"]
+                para_bbox_map[(0, int(pb["para_idx"]))] = pb["bbox"]
 
-        para_items: List[Tuple[float, float, float, str]] = []
-        for key, grp in by_para.items():
+        ordered_keys = sorted(by_para.keys())
+        para_records: List[Tuple[float, float, float, float, str]] = []
+        for key in ordered_keys:
+            grp = by_para[key]
             if all(b.get("line_idx") is not None for _, b, _ in grp):
                 grp_sorted = sorted(grp, key=lambda t: (int(t[1]["line_idx"]), t[0]))
                 para_text = " ".join(t[2] for t in grp_sorted)
@@ -181,14 +194,22 @@ def layout_text(annotation: Dict[str, Any]) -> str:
 
             pbox = para_bbox_map.get(key)
             if pbox is not None:
-                px, py, _, ph = (float(v) for v in pbox)
+                px, py, pw, ph = (float(v) for v in pbox)
             else:
                 xs = [float(b["bbox"][0]) for _, b, _ in grp]
                 ys = [float(b["bbox"][1]) for _, b, _ in grp]
+                x2s = [float(b["bbox"][0]) + float(b["bbox"][2]) for _, b, _ in grp]
                 y2s = [float(b["bbox"][1]) + float(b["bbox"][3]) for _, b, _ in grp]
-                px, py, ph = min(xs), min(ys), max(y2s) - min(ys)
-            para_items.append((px, py, max(ph, 1.0), para_text))
+                px, py, pw, ph = min(xs), min(ys), max(x2s) - min(xs), max(y2s) - min(ys)
+            para_records.append((px, py, max(pw, 1.0), max(ph, 1.0), para_text))
 
+        if len(para_records) <= 1 or (
+            all(k[0] == 0 for k in ordered_keys)
+            and _is_geometrically_valid_order([(r[0], r[1], r[2], r[3]) for r in para_records])
+        ):
+            return " ".join(r[4] for r in para_records)
+
+        para_items = [(r[0], r[1], r[3], r[4]) for r in para_records]
         return " ".join(_row_major_order(para_items, by_top=True))
 
     boxes = line_boxes or annotation.get("word_bboxes") or []

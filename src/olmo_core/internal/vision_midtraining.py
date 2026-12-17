@@ -387,17 +387,27 @@ class MixedMidtrainingRecipeConfig(Config):
     """v9 hygiene: drop olmOCR-mix rows with null/blank ``natural_text`` instead of training on
     ``"No text found"``."""
     pdfa_filter_seo_spam: bool = False
-    """v9 hygiene: skip PDFA pages/windows whose normalized LightOn transcript starts with an
-    SEO-spam PDF header."""
+    """v9 hygiene: drop whole SEO-spam PDFs at index-build time across all PDFA tasks."""
+    pdfa_seo_spam_keys_path: str | None = None
+    """Optional precomputed JSON key list for :attr:`pdfa_filter_seo_spam`."""
     sparsetables_fix_html: bool = False
     """v9 hygiene: repair ``nemotron_sparsetables`` 2-D merged-cell HTML into rectangular standard
     HTML."""
     chartnet_drop_derived_branches: bool = False
-    """v9 hygiene: drop ``chart_csv`` and ``chart_summary`` branches on derived-mark ChartNet
-    charts (KDE/swarm/violin/box/histogram), keeping ``chart_code``."""
+    """v9 hygiene: drop ``chart_csv`` on histogram and pure-KDE ``chartnet_core`` rows, keeping
+    ``chart_code`` and ``chart_summary``."""
     babyvision_drop_meta_cot: bool = False
     """v9 hygiene: keep the short grounded half of ``nemotron_babyvision`` (dropping rows
     containing third-person ``"The user"`` meta-CoT traces)."""
+    v9_loss_shares: dict[str, float] = field(default_factory=dict)
+    """Optional v9 prepared visual sources from :func:`~olmo_core.internal.vision_v9_data.build_stage1_v9_sources`
+    with their target visual loss shares."""
+    v9_mean_loss_weights: dict[str, float] = field(default_factory=dict)
+    """Calibrated mean loss weights for each source in :attr:`v9_loss_shares`."""
+    v9_data_root: str | None = None
+    """Optional override root directory for prepared v9 datasets."""
+    v9_include_pilots: bool = False
+    """Whether pilot v9 sources may be selected in :attr:`v9_loss_shares`."""
     pointing_p_annotated_negatives: float | None = None
     """Optional override for ``pixmo_points_v2.p_annotated_negatives`` (e.g. ``0.4``)."""
     pointing_n_easy_samples: int | None = None
@@ -1426,8 +1436,14 @@ def _check_stage1_only_options(recipe: MixedMidtrainingRecipeConfig) -> None:
         ),
         (recipe.textocr_filter_spam, "recipe.textocr_filter_spam", "stage1_v3 to stage1_v7"),
         (recipe.sa1b_clean_v9, "recipe.sa1b_clean_v9", "stage1_v3 to stage1_v7"),
+        (recipe.sa1b_exclude_stuff, "recipe.sa1b_exclude_stuff", "stage1_v3 to stage1_v7"),
         (recipe.olmocr_drop_empty, "recipe.olmocr_drop_empty", "stage1_v3 to stage1_v7"),
         (recipe.pdfa_filter_seo_spam, "recipe.pdfa_filter_seo_spam", "stage1_v3 to stage1_v7"),
+        (
+            bool(recipe.v9_loss_shares or recipe.v9_mean_loss_weights),
+            "recipe.v9_loss_shares",
+            "stage1_v3 to stage1_v7",
+        ),
         (recipe.sparsetables_fix_html, "recipe.sparsetables_fix_html", "stage1_v3 to stage1_v7"),
         (
             recipe.chartnet_drop_derived_branches,
@@ -1568,6 +1584,28 @@ def _build_stage1_visual_sources_and_means(
             allowed_sources=STAGE1_EXTRA_SOURCES,
             label="Extra visual",
         )
+    if recipe.v9_loss_shares or recipe.v9_mean_loss_weights:
+        from olmo_core.internal.vision_v9_data import (
+            STAGE1_V9_ADOPT_SOURCES,
+            STAGE1_V9_PILOT_SOURCES,
+        )
+
+        allowed_v9 = (
+            STAGE1_V9_ADOPT_SOURCES + STAGE1_V9_PILOT_SOURCES
+            if recipe.v9_include_pilots
+            else STAGE1_V9_ADOPT_SOURCES
+        )
+        _collect_added_visual_sources(
+            existing_names,
+            combined_added_shares,
+            combined_added_means,
+            recipe.v9_loss_shares,
+            recipe.v9_mean_loss_weights,
+            shares_field="v9_loss_shares",
+            means_field="v9_mean_loss_weights",
+            allowed_sources=allowed_v9,
+            label="v9 visual",
+        )
     if combined_added_shares:
         try:
             recipe.visual_loss_shares = with_added_loss_shares(
@@ -1615,8 +1653,7 @@ def _build_stage1_visual_sources_and_means(
     if recipe.sa1b_points_loss_share:
         visual_sources[SA1B_POINTS_SOURCE_NAME] = build_stage1_sa1b_points_source(
             recipe.sequence_length,
-            clean_v9=recipe.sa1b_clean_v9,
-            max_points=recipe.sa1b_max_points if recipe.sa1b_clean_v9 else None,
+            max_points=recipe.sa1b_max_points,
         )
     for name, path in recipe.shard_sources.items():
         visual_sources[name] = build_stage1_shard_source(
@@ -1630,6 +1667,17 @@ def _build_stage1_visual_sources_and_means(
     if recipe.extra_loss_shares:
         extras = build_stage1_extra_sources(recipe.sequence_length)
         visual_sources.update({name: extras[name] for name in recipe.extra_loss_shares})
+    if recipe.v9_loss_shares:
+        from olmo_core.internal.vision_v9_data import V9_PREPARED_ROOT, build_stage1_v9_sources
+
+        v9_sources = build_stage1_v9_sources(
+            recipe.sequence_length,
+            prepared_root=recipe.v9_data_root or V9_PREPARED_ROOT,
+            include_pilots=recipe.v9_include_pilots,
+            include_sources=tuple(recipe.v9_loss_shares.keys()),
+            coord_format=recipe.pointing_coord_format,
+        )
+        visual_sources.update(v9_sources)
     if documents and recipe.annotation_layout in ("sequence", "branched"):
         sampling = "all" if recipe.annotation_layout == "branched" else "sequence"
         kwargs = (
@@ -1649,6 +1697,8 @@ def _build_stage1_visual_sources_and_means(
         recipe.text_rich_unlock_code_data
         or recipe.textocr_filter_spam
         or recipe.sa1b_clean_v9
+        or recipe.sa1b_max_points != 60
+        or recipe.sa1b_exclude_stuff
         or recipe.pointing_p_annotated_negatives is not None
         or recipe.pointing_n_easy_samples is not None
         or recipe.pointing_coord_format != "html-v2"
@@ -1671,6 +1721,7 @@ def _build_stage1_visual_sources_and_means(
             coord_format=recipe.pointing_coord_format,
             drop_empty_olmocr=recipe.olmocr_drop_empty,
             filter_pdfa_seo_spam=recipe.pdfa_filter_seo_spam,
+            pdfa_seo_spam_keys_path=recipe.pdfa_seo_spam_keys_path,
             fix_sparsetables_html=recipe.sparsetables_fix_html,
             filter_chartnet_derived_branches=recipe.chartnet_drop_derived_branches,
             filter_babyvision_meta_cot=recipe.babyvision_drop_meta_cot,
