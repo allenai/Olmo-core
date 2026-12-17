@@ -396,11 +396,69 @@ DOC_OCR_HIGH_RES: Tuple[str, ...] = (
 """The document and chart QA sources and the OCR replay: the sources the ``hires`` variant draws
 at high resolution."""
 
-_HIRES_MEAN_TOKENS: Dict[str, float] = {}
+_HIRES_MEAN_TOKENS: Dict[str, float] = {
+    "ai2_diagram_v2_mix_transparent": 869.8,  # n=400
+    "chart_qa_weighted": 1055.0,  # n=400
+    "cosyn_chart_exp": 2472.9,  # n=400
+    "cosyn_chemical_exp": 1437.0,  # n=400
+    "cosyn_diagram_exp": 2214.6,  # n=400
+    "cosyn_document": 1825.7,  # n=400
+    "cosyn_music_exp": 1689.9,  # n=400
+    "cosyn_table_exp": 2168.8,  # n=400
+    "doc_qa": 1659.5,  # n=400
+    "dv_qa": 1120.3,  # n=400
+    "figure_qa": 1190.8,  # n=400
+    "info_qa": 1622.2,  # n=400
+    "nvidia_synth_en": 1468.0,  # n=400
+    "olmocr_books": 2134.8,  # n=600
+    "olmocr_documents": 2184.9,  # n=600
+    "olmocr_loc_transcripts": 1821.1,  # n=600
+    "olmocr_national_archives": 1833.0,  # n=600
+    "plot_qa": 7151.4,  # n=400
+    "st_qa": 678.1,  # n=400
+    "synth_receipts_en": 1269.6,  # n=400
+    "text_rich_chart": 1750.9,  # n=400
+    "text_rich_diagram": 1707.9,  # n=400
+    "text_rich_doc": 1870.0,  # n=400
+    "text_rich_graphic": 1129.3,  # n=400
+    "text_rich_table": 1835.3,  # n=400
+    "text_vqa": 1280.7,  # n=400
+    "textocr": 1333.2,  # n=400
+}
 """Mean tokens per example of :data:`DOC_OCR_HIGH_RES` under the ``hires`` variant
-(``src/scripts/olmo35_sft_mm_probe.py --mixture v4 --variant hires``)."""
+(``src/scripts/olmo35_sft_mm_probe.py --mixture v4 --variant hires``, 2026-12-17, seed 0, epoch 0,
+400 rows per source and 600 for olmOCR; receipt
+``/weka/oe-training-default/jasonr/mmsft-v4-data/probe-v4-hires/probe.json``)."""
 
-_HIRES_MEAN_LOSS_WEIGHTS: Dict[str, float] = {}
+_HIRES_MEAN_LOSS_WEIGHTS: Dict[str, float] = {
+    "ai2_diagram_v2_mix_transparent": 5.3,
+    "chart_qa_weighted": 3.29,
+    "cosyn_chart_exp": 458.63,
+    "cosyn_chemical_exp": 281.32,
+    "cosyn_diagram_exp": 346.1,
+    "cosyn_document": 58.89,
+    "cosyn_music_exp": 269.09,
+    "cosyn_table_exp": 444.87,
+    "doc_qa": 6.58,
+    "dv_qa": 36.65,
+    "figure_qa": 39.57,
+    "info_qa": 4.81,
+    "nvidia_synth_en": 200.38,
+    "olmocr_books": 512.47,
+    "olmocr_documents": 684.23,
+    "olmocr_loc_transcripts": 250.15,
+    "olmocr_national_archives": 276.45,
+    "plot_qa": 836.08,
+    "st_qa": 4.73,
+    "synth_receipts_en": 160.59,
+    "text_rich_chart": 185.72,
+    "text_rich_diagram": 211.4,
+    "text_rich_doc": 268.34,
+    "text_rich_graphic": 163.39,
+    "text_rich_table": 269.87,
+    "text_vqa": 4.69,
+    "textocr": 56.99,
+}
 """Mean summed loss weight per example of :data:`DOC_OCR_HIGH_RES` under the ``hires`` variant,
 same probe as :data:`_HIRES_MEAN_TOKENS`."""
 
