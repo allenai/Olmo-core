@@ -262,7 +262,8 @@ class BranchedImageTextDataset(EpochSeededExamples):
         for branch in raw_branches:
             style = str(branch.get("style") or cfg.style or "").strip()
             text = str(branch.get("text") or "").strip()
-            if not style or not text:
+            prompt = str(branch.get("prompt") or "").strip()
+            if (not style and not prompt) or not text:
                 continue
             if drop_derived and style in _DERIVED_CHART_DROPPED_STYLES:
                 continue
@@ -270,7 +271,11 @@ class BranchedImageTextDataset(EpochSeededExamples):
                 text = fix_sparsetables_html(text).strip()
                 if not text:
                     continue
-            turns.append((style_tag_prompt(style), text))
+            if prompt:
+                user_msg = f"{style_tag_prompt(style)} {prompt}" if style else prompt
+            else:
+                user_msg = style_tag_prompt(style)
+            turns.append((user_msg, text))
         if not turns:
             raise ValueError("no non-empty branches")
         return turns

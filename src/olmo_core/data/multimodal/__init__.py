@@ -41,6 +41,10 @@ from .finevision import (
 )
 from .gui_syn import GuiSynDataset, GuiSynDatasetConfig
 from .image_text_shards import ImageTextShardsDataset, ImageTextShardsDatasetConfig
+from .interleaved_image_text import (
+    InterleavedImageTextDataset,
+    InterleavedImageTextDatasetConfig,
+)
 from .message_weight import MessageWeight, apply_message_weight_to_loss_masks
 from .mixture_data_loader import MixtureDataLoader
 from .mixture_weights import DatasetSource, SubMixture, compute_flat_mixture_weights
@@ -50,6 +54,10 @@ from .mmfinereason import (
     extract_answer_text,
 )
 from .multi_image_datasets import PixMoMultiPointsDataset, PixMoMultiPointsDatasetConfig
+from .multi_region_grounding import (
+    MultiRegionGroundingDataset,
+    MultiRegionGroundingDatasetConfig,
+)
 from .nemotron_image import NemotronImageDataset, NemotronImageDatasetConfig
 from .ocr_caption_tars import (
     OcrCaptionTarsDataset,
@@ -106,6 +114,13 @@ from .synthetic_ocr import (
 )
 from .text_rich_caption import TextRichCaptionDataset, TextRichCaptionDatasetConfig
 from .tulu import Tulu4Dataset, Tulu4DatasetConfig
+from .video_midtraining import (
+    VIDEO_FPS_PROFILES,
+    VideoMidtrainingDataset,
+    VideoMidtrainingDatasetConfig,
+    decode_video_frames_pyav,
+    format_timestamp_label,
+)
 from .vision_alignment_perception import (
     VISION_ALIGNMENT_OCR_SOURCES,
     VisionAlignmentAuditedAlignmentDataset,
@@ -155,6 +170,15 @@ __all__ = [
     "GuiSynDatasetConfig",
     "ImageTextShardsDataset",
     "ImageTextShardsDatasetConfig",
+    "InterleavedImageTextDataset",
+    "InterleavedImageTextDatasetConfig",
+    "MultiRegionGroundingDataset",
+    "MultiRegionGroundingDatasetConfig",
+    "VIDEO_FPS_PROFILES",
+    "VideoMidtrainingDataset",
+    "VideoMidtrainingDatasetConfig",
+    "decode_video_frames_pyav",
+    "format_timestamp_label",
     "PdfaPagesDataset",
     "PdfaPagesDatasetConfig",
     "OlmOcrMixDataset",

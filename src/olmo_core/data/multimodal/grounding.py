@@ -30,10 +30,16 @@ __all__ = [
     "format_points_tag",
     "format_multi_image_points_tag",
     "parse_points_tag",
+    "format_boxes_tag",
+    "parse_boxes_tag",
+    "boxes_answer",
     "pointing_answer",
     "multi_image_pointing_answer",
     "POINTING_PROMPTS",
     "POINT_COUNT_PROMPTS",
+    "BOX_PROMPTS",
+    "GUI_GROUNDING_PROMPTS",
+    "REGION_CAPTION_PROMPTS",
     "MULTI_IMAGE_POINTING_PROMPTS",
     "MULTI_IMAGE_POINT_COUNT_PROMPTS",
 ]
@@ -54,6 +60,7 @@ COORD_TOKENS: Tuple[str, ...] = tuple(f"<|coord_{d}|>" for d in range(10))
 _COORD_TOKEN_TO_DIGIT = {tok: str(d) for d, tok in enumerate(COORD_TOKENS)}
 _COORD_TOKEN_RE = re.compile(r"<\|coord_([0-9])\|>")
 _POINTS_TAG_RE = re.compile(r'<points\s+coords="([^"]*)">.*?</points>', re.S)
+_BOXES_TAG_RE = re.compile(r'<boxes\s+coords="([^"]*)">.*?</boxes>', re.S)
 
 
 def validate_coord_format(coord_format: str) -> str:
@@ -441,4 +448,120 @@ MULTI_IMAGE_POINT_COUNT_PROMPTS: Tuple[str, ...] = (
     "Can you point then count {selected_label} in {selected_images}?",
     "Point to {selected_label} in {selected_images}, then count them.",
     "Point to all {selected_label} in {selected_images}, then count them.",
+)
+
+
+# ---------------------------------------------------------------------------
+# 2D bounding-box grounding helpers (shared coord_format with pointing)
+# ---------------------------------------------------------------------------
+
+
+def _scale_box(
+    x1: float, y1: float, x2: float, y2: float, *, max_val: int = 1000
+) -> Tuple[int, int, int, int]:
+    sx1, sy1 = _scale_point(min(x1, x2), min(y1, y2), max_val=max_val)
+    sx2, sy2 = _scale_point(max(x1, x2), max(y1, y2), max_val=max_val)
+    return sx1, sy1, max(sx1, sx2), max(sy1, sy2)
+
+
+def format_boxes_tag(
+    boxes_norm: Sequence[Sequence[float]],
+    label: str,
+    *,
+    coord_format: str = "html-v2",
+) -> str:
+    """Render normalized (0-1) ``[x1, y1, x2, y2]`` boxes for one image as a ``<boxes>`` tag.
+
+    Follows the same layout and ``coord_format`` convention as :func:`format_points_tag`::
+
+        <boxes coords="1 1 X1 Y1 X2 Y2 2 X1 Y1 X2 Y2 ...">label</boxes>
+
+    where leading ``1`` is the single-image index and each box is sorted by ``(x1, y1, x2, y2)``.
+    """
+    validate_coord_format(coord_format)
+    max_val = 999 if coord_format == "spaced_digits" else 1000
+    scaled = [
+        _scale_box(b[0], b[1], b[2], b[3], max_val=max_val)
+        for b in boxes_norm
+        if len(b) >= 4
+    ]
+    if not scaled:
+        return ""
+    scaled.sort()
+    body = " ".join(
+        f"{i} {format_coord(x1, coord_format)} {format_coord(y1, coord_format)} "
+        f"{format_coord(x2, coord_format)} {format_coord(y2, coord_format)}"
+        for i, (x1, y1, x2, y2) in enumerate(scaled, start=1)
+    )
+    return f'<boxes coords="1 {body}">{label}</boxes>'
+
+
+def parse_boxes_tag(text: str) -> List[Tuple[int, List[Tuple[float, float, float, float]]]]:
+    """Parse ``<boxes coords="...">`` tags across all three ``coord_format`` encodings."""
+    out: List[Tuple[int, List[Tuple[float, float, float, float]]]] = []
+    for m in _BOXES_TAG_RE.finditer(text):
+        raw = m.group(1).strip()
+        if not raw:
+            continue
+        is_coord_tokens = "<|coord_" in raw
+        normalized = _COORD_TOKEN_RE.sub(r"\1", raw) if is_coord_tokens else raw
+        toks = normalized.split()
+        if len(toks) < 6:
+            continue
+        img_idx = int(toks[0])
+        rest = toks[1:]
+        # Detect spaced_digits: each box has 1 box_id + 4*3 single digits = 13 tokens
+        boxes: List[Tuple[float, float, float, float]] = []
+        if not is_coord_tokens and len(rest) % 13 == 0 and all(len(t) == 1 for t in rest[1:13]):
+            for k in range(0, len(rest), 13):
+                x1 = int("".join(rest[k + 1 : k + 4])) / 1000.0
+                y1 = int("".join(rest[k + 4 : k + 7])) / 1000.0
+                x2 = int("".join(rest[k + 7 : k + 10])) / 1000.0
+                y2 = int("".join(rest[k + 10 : k + 13])) / 1000.0
+                boxes.append((x1, y1, x2, y2))
+        elif len(rest) % 5 == 0:
+            for k in range(0, len(rest), 5):
+                x1 = int(rest[k + 1]) / 1000.0
+                y1 = int(rest[k + 2]) / 1000.0
+                x2 = int(rest[k + 3]) / 1000.0
+                y2 = int(rest[k + 4]) / 1000.0
+                boxes.append((x1, y1, x2, y2))
+        if boxes:
+            out.append((img_idx, boxes))
+    return out
+
+
+def boxes_answer(
+    boxes_norm: Sequence[Sequence[float]],
+    label: str,
+    *,
+    coord_format: str = "html-v2",
+) -> str:
+    """Assemble a 2D bounding-box grounding answer."""
+    validate_coord_format(coord_format)
+    if not boxes_norm:
+        return "There are none."
+    return format_boxes_tag(boxes_norm, label, coord_format=coord_format)
+
+
+BOX_PROMPTS: Tuple[str, ...] = (
+    "Locate {label} with bounding boxes.",
+    "Detect all instances of {label} in the image.",
+    'Find the bounding box for "{label}".',
+    "Provide bounding boxes for {label}.",
+    "Locate the region matching: {label}",
+    "Where is {label} located? Return bounding boxes.",
+)
+
+GUI_GROUNDING_PROMPTS: Tuple[str, ...] = (
+    "Locate the UI element: {label}",
+    "Find the screen element matching: {label}",
+    'Where on the screen is "{label}"?',
+    "Locate the interactive element for: {label}",
+)
+
+REGION_CAPTION_PROMPTS: Tuple[str, ...] = (
+    "Describe the region {box}.",
+    "What is shown inside the bounding box {box}?",
+    "Caption the image region {box}.",
 )
