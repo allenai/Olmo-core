@@ -23,9 +23,11 @@ from olmo_core.nn.attention import (
     AttentionBackendName,
     AttentionConfig,
     AttentionType,
+    image_span_tail,
 )
 from olmo_core.nn.attention.backend import FlexAttentionBackend
 from olmo_core.nn.attention.kda import KimiDeltaAttentionConfig
+from olmo_core.nn.attention.kv_cache import KVCacheManager
 from olmo_core.nn.ddp.block import OLMoDDPTransformerBlockConfig
 from olmo_core.nn.layer_norm import LayerNormConfig, LayerNormType
 from olmo_core.nn.lm_head import LMHeadConfig
@@ -319,6 +321,7 @@ def test_hybrid_bidirectional_leaves_the_recurrent_layers_alone():
         assert on_first.get(name) == off_first.get(name)
     # Off, nothing beyond the boundaries is sent, exactly as before the flag existed.
     kwargs = off_forward.call_args.kwargs
+    assert "image_span_ids" not in kwargs
     assert kwargs["or_mask"] is None and kwargs["and_mask"] is None
     assert kwargs["flex_attn_block_mask"] is None and kwargs["position_ids"] is None
     assert kwargs["doc_lens"].tolist() == [[9, 5, 3], [17, 0, 0]]
@@ -352,6 +355,10 @@ def test_hybrid_bidirectional_sends_span_and_document_masks():
     assert torch.equal(combined, allowed)
     # The recurrent layers still get the document boundaries.
     assert kwargs["doc_lens"].tolist() == [[9, 5, 3], [17, 0, 0]]
+    # Scalable-Softmax gets the span ids; with the flag off the LM call has no such kwarg.
+    assert torch.equal(
+        kwargs["image_span_ids"], image_span_ids_from_token_types(_TOKEN_TYPES, _EXAMPLE_IDS)
+    )
 
 
 def test_attention_only_flag_off_keeps_the_all_image_mask():
@@ -427,3 +434,83 @@ def test_hybrid_bidirectional_with_real_kda_matches_dense_reference():
         reference = reference_model(input_ids, token_type_ids=token_types, example_ids=example_ids)
     scale = float(reference.abs().max())
     assert float((logits - reference).abs().max()) <= 1e-4 * max(scale, 1e-3)
+
+
+def _maxtext_ssmax_lengths(
+    token_type_ids: torch.Tensor, example_ids: torch.Tensor
+) -> List[List[int]]:
+    """MaxText's Scalable-Softmax count (``attentions.py``, ``image_span_tail``), element-wise:
+    in-document position + 1, plus, for an image token, the distance to its span's last token."""
+    lengths = []
+    for types, docs in zip(token_type_ids.tolist(), example_ids.tolist()):
+        row = []
+        for t in range(len(types)):
+            start = t
+            while start > 0 and docs[start - 1] == docs[t]:
+                start -= 1
+            end = t
+            if types[t] != 0:
+                while end + 1 < len(types) and types[end + 1] != 0 and docs[end + 1] == docs[t]:
+                    end += 1
+            row.append(t - start + 1 + (end - t))
+        lengths.append(row)
+    return lengths
+
+
+def _ssmax_attention() -> Attention:
+    attention = _attention_mixer().build(d_model=_D_MODEL, layer_idx=0, n_layers=1)
+    assert isinstance(attention, Attention) and attention.ssmax_scale is not None
+    return attention
+
+
+def test_image_span_tail():
+    spans = torch.tensor([[0, 1, 1, 1, 0, 2, 2, 3, 0]])
+    assert image_span_tail(spans).tolist() == [[0, 2, 1, 0, 0, 1, 0, 0, 0]]
+
+
+@pytest.mark.parametrize(
+    "token_types", [_TOKEN_TYPES, _TOKEN_TYPES_BOUNDARY], ids=["packed", "span-across-examples"]
+)
+def test_ssmax_lengths_match_maxtext_in_document_mode(token_types):
+    """The uncached (training / full-forward) path with packed documents."""
+    from olmo_core.data.utils import get_cumulative_document_lengths
+    from olmo_core.nn.vision.multimodal import document_lengths_from_example_ids
+
+    attention = _ssmax_attention()
+    doc_lens, _ = document_lengths_from_example_ids(_EXAMPLE_IDS)
+    cu_doc_lens = get_cumulative_document_lengths(doc_lens)
+    spans = image_span_ids_from_token_types(token_types, _EXAMPLE_IDS)
+    q = torch.ones(2, 17, 2, 8)
+    with torch.no_grad():
+        scaled = attention._apply_scalable_softmax(q, cu_doc_lens, image_span_ids=spans)
+        plain = attention._apply_scalable_softmax(q, cu_doc_lens)
+    expected = torch.tensor(_maxtext_ssmax_lengths(token_types, _EXAMPLE_IDS)).float().log()
+    assert torch.allclose(scaled[:, :, 0, 0], expected)
+    # Without span ids (flag off) the lengths are the causal ones.
+    causal = _maxtext_ssmax_lengths(torch.zeros_like(token_types), _EXAMPLE_IDS)
+    assert torch.allclose(plain[:, :, 0, 0], torch.tensor(causal).float().log())
+
+
+def test_ssmax_lengths_match_maxtext_at_cached_prefill():
+    """The eval path: a left-padded cached prefill driven by explicit per-row positions."""
+    attention = _ssmax_attention()
+    prompts = [[0, 1, 1, 0, 1, 1, 1, 0], [0, 0, 1, 1, 0]]
+    S = max(len(p) for p in prompts)
+    leftpad = torch.tensor([S - len(p) for p in prompts])
+    token_types = torch.zeros(2, S, dtype=torch.long)
+    for row, prompt in enumerate(prompts):
+        token_types[row, S - len(prompt) :] = torch.tensor(prompt)
+    position_ids = (torch.arange(S)[None, :] - leftpad[:, None]).clamp_min(0)
+    attention.kv_cache_manager = KVCacheManager(2, 32, 2, 8, torch.device("cpu"))
+    q = torch.ones(2, S, 2, 8)
+    with torch.no_grad():
+        scaled = attention._apply_scalable_softmax(
+            q,
+            None,
+            position_ids=position_ids,
+            image_span_ids=image_span_ids_from_token_types(token_types),
+        )
+    for row, prompt in enumerate(prompts):
+        types = torch.tensor([prompt])
+        expected = torch.tensor(_maxtext_ssmax_lengths(types, torch.zeros_like(types))).float()
+        assert torch.allclose(scaled[row, leftpad[row] :, 0, 0], expected[0].log())

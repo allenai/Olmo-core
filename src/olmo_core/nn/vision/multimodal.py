@@ -1163,6 +1163,8 @@ class MultimodalLM(nn.Module):
             response_logits_only=response_logits_only,
             response_mask=response_mask,
             drop_mask=drop_mask,
+            # Only with `bidirectional_image_attention`, so the LM call is unchanged without it.
+            **({} if image_span_ids is None else {"image_span_ids": image_span_ids}),
             **kwargs,
         )
 

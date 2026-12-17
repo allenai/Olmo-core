@@ -719,6 +719,7 @@ class Transformer(nn.Module):
         flex_attn_block_mask: Optional[torch.Tensor] = None,
         pos_sin: Optional[torch.Tensor] = None,
         pos_cos: Optional[torch.Tensor] = None,
+        image_span_ids: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> Union[torch.Tensor, LMOutputWithLoss]:
         """
@@ -797,6 +798,13 @@ class Transformer(nn.Module):
         # each block's attention; only the dense SDPA backend honors it.
         if and_mask is not None:
             all_block_kwargs["and_mask"] = move_to_device(and_mask, self.device)
+
+        # Per-token image span ids (bidirectional image attention); Scalable-Softmax extends
+        # an image query's visible length to the end of its span.
+        if image_span_ids is not None:
+            if self._cp_load_balancer is not None:
+                raise RuntimeError("`image_span_ids` are not supported with context parallelism.")
+            all_block_kwargs["image_span_ids"] = move_to_device(image_span_ids, self.device)
 
         if flex_attn_is_image is not None:
             all_block_kwargs["flex_attn_is_image"] = move_to_device(flex_attn_is_image, self.device)

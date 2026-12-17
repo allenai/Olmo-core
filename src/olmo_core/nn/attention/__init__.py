@@ -327,6 +327,33 @@ def _resolve_attention_backend(
     return backend
 
 
+def image_span_tail(image_span_ids: torch.Tensor) -> torch.Tensor:
+    """
+    The number of tokens from each image token to the last token of its span (``0`` for the
+    span's last token and for text).
+
+    A bidirectional image token sees its whole span, so its Scalable-Softmax count of visible
+    keys is the count of the span's last token, i.e. its own plus this tail (MaxText
+    ``image_span_attention.image_span_tail``; OLMo-core #987's span maximum).
+
+    :param image_span_ids: ``(B, S)`` span ids, ``0`` for text and ``1, 2, ...`` per contiguous
+        image span.
+
+    :returns: A ``long`` tensor of shape ``(B, S)``.
+    """
+    span_ids = image_span_ids.to(torch.long)
+    S = span_ids.shape[-1]
+    idx = torch.arange(S, device=span_ids.device).expand_as(span_ids)
+    is_img = span_ids > 0
+    next_span = torch.zeros_like(span_ids)
+    next_span[:, :-1] = span_ids[:, 1:]
+    is_end = is_img & (next_span != span_ids)
+    end_idx = torch.where(is_end, idx, torch.full_like(idx, S))
+    # Reverse cumulative minimum: the index of the next span end at or after each token.
+    end_idx = end_idx.flip(-1).cummin(dim=-1).values.flip(-1)
+    return torch.where(is_img, end_idx - idx, torch.zeros_like(idx))
+
+
 class AttentionType(StrEnum):
     """
     An enumeration of the different attention implementations.
@@ -898,6 +925,7 @@ class Attention(SequenceMixer):
         cu_doc_lens: Optional[torch.Tensor],
         position_ids: Optional[torch.Tensor] = None,
         start_pos: Optional[Union[int, torch.Tensor]] = None,
+        image_span_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if not self.scalable_softmax:
             return q
@@ -932,6 +960,13 @@ class Attention(SequenceMixer):
             document_indices = torch.searchsorted(boundaries[1:], token_indices, right=True)
             document_starts = boundaries[document_indices]
             visible_lengths = (token_indices - document_starts + 1).view(q.shape[0], q.shape[1])
+
+        if image_span_ids is not None:
+            # Bidirectional image spans: an image query sees its whole span, so it counts the
+            # keys of the span's last token (spans are contiguous and inside one document).
+            visible_lengths = visible_lengths + image_span_tail(image_span_ids.to(q.device)).to(
+                visible_lengths.dtype
+            )
 
         assert self.ssmax_scale is not None
         ssmax_scale = self.ssmax_scale
@@ -989,6 +1024,7 @@ class Attention(SequenceMixer):
         start_pos: Optional[int] = None,
         cu_doc_lens: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
+        image_span_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         Project the input into per-head Q/K/V (with clip, QK norm, and RoPE applied), returning
@@ -1047,7 +1083,11 @@ class Attention(SequenceMixer):
             )
 
         q = self._apply_scalable_softmax(
-            q, cu_doc_lens, position_ids=position_ids, start_pos=start_pos
+            q,
+            cu_doc_lens,
+            position_ids=position_ids,
+            start_pos=start_pos,
+            image_span_ids=image_span_ids,
         )
         return q, k, v
 
@@ -1072,6 +1112,7 @@ class Attention(SequenceMixer):
         flex_attn_subsegment_ids: Optional[torch.Tensor] = None,
         flex_attn_example_ids: Optional[torch.Tensor] = None,
         flex_attn_block_mask: Optional[torch.Tensor] = None,
+        image_span_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Apply attention to the input.
@@ -1106,6 +1147,7 @@ class Attention(SequenceMixer):
                     start_pos=start_pos,
                     cu_doc_lens=cu_doc_lens,
                     position_ids=position_ids,
+                    image_span_ids=image_span_ids,
                 ),
             )
         else:
@@ -1117,6 +1159,7 @@ class Attention(SequenceMixer):
                 start_pos=start_pos,
                 cu_doc_lens=cu_doc_lens,
                 position_ids=position_ids,
+                image_span_ids=image_span_ids,
             )
 
         # Optionally save Q/K/V for backward as MXFP8 to reduce the saved-activation footprint.
@@ -1432,7 +1475,9 @@ class NormalizedAttention(Attention):
         flex_attn_subsegment_ids: Optional[torch.Tensor] = None,
         flex_attn_example_ids: Optional[torch.Tensor] = None,
         flex_attn_block_mask: Optional[torch.Tensor] = None,
+        image_span_ids: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        del image_span_ids  # only Scalable-Softmax reads it
         if cache_leftpad:
             raise NotImplementedError(
                 "cache_leftpad is not supported for the normalized attention variant"
@@ -1778,7 +1823,9 @@ class FusedAttentionV2(Attention):
         start_pos: Optional[int] = None,
         cu_doc_lens: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.Tensor] = None,
+        image_span_ids: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        del image_span_ids  # only Scalable-Softmax reads it, which this variant does not use
         B, T, _ = x.shape
 
         qkv = self.w_qkv(x)

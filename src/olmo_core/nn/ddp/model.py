@@ -1343,7 +1343,7 @@ class OLMoDDPModel(olmo_core.nn.transformer.Transformer):
         # explicit `position_ids` (which drive RoPE and Scalable-Softmax under a KV cache), the
         # `or_mask`/`and_mask` attention masks and external RoPE buffers were silently ignored.
         passthrough: Dict[str, Any] = {}
-        for key in ("position_ids", "or_mask", "and_mask", "pos_sin", "pos_cos"):
+        for key in ("position_ids", "or_mask", "and_mask", "pos_sin", "pos_cos", "image_span_ids"):
             value = kwargs.pop(key, None)
             if value is not None:
                 passthrough[key] = value
