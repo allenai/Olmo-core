@@ -814,3 +814,58 @@ def test_style_override_and_high_res_validation(tmp_path, monkeypatch):
     ):
         with pytest.raises(OLMoConfigurationError):
             NemotronImageDatasetConfig(subset="nemotron_openimages_1", **bad).validate()
+
+
+def test_drop_user_meta_reasoning_filters_both_hf_and_indexed_arrow(tmp_path):
+    from datasets import Dataset
+
+    assert nv.has_user_meta_reasoning(["<think>\nThe user wants to count the squares.\n</think>\n4"])
+    assert not nv.has_user_meta_reasoning(["<think>\nThere are four red squares.\n</think>\n4"])
+
+    rows = [
+        {
+            "id": "long0",
+            "image": _png(),
+            "prompts": ["How many dots?"],
+            "responses": ["<think>\nThe user is asking to count dots.\n</think>\n3"],
+        },
+        {
+            "id": "short1",
+            "image": _png(),
+            "prompts": ["How many dots?"],
+            "responses": ["<think>\nCounting left to right gives three.\n</think>\n3"],
+        },
+        {
+            "id": "short2",
+            "image": _png(),
+            "prompts": ["Which shape matches?"],
+            "responses": ["<think>\nOption B matches the rotation.\n</think>\nB"],
+        },
+    ]
+    sub_dir = tmp_path / "nemotron_babyvision"
+    Dataset.from_list(rows).save_to_disk(str(sub_dir))
+
+    # HF Dataset path (no batch_index.json)
+    ds_hf = NemotronImageDatasetConfig(
+        subset="nemotron_babyvision",
+        dataset_path=str(tmp_path),
+        drop_user_meta_reasoning=True,
+        max_crops=1,
+    ).build(_PromptTok())
+    assert len(ds_hf) == 2
+    assert [ds_hf._data[int(k)]["id"] for k in ds_hf._keep] == ["short1", "short2"]
+
+    # IndexedArrow path (with batch_index.json) + keep_rows_path intersection
+    assert nv.write_batch_index(str(sub_dir)) == 3
+    keep_path = tmp_path / "keep.json"
+    keep_path.write_text(json.dumps({"prepared_rows": 3, "rows": [0, 1]}))
+    ds_idx = NemotronImageDatasetConfig(
+        subset="nemotron_babyvision",
+        dataset_path=str(tmp_path),
+        keep_rows_path=str(keep_path),
+        drop_user_meta_reasoning=True,
+        max_crops=1,
+    ).build(_PromptTok())
+    assert len(ds_idx) == 1
+    assert [ds_idx._data[int(k)]["id"] for k in ds_idx._keep] == ["short1"]
+    assert ds_idx[0]["loss_masks"].sum() > 0

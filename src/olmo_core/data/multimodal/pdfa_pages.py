@@ -63,6 +63,7 @@ __all__ = [
     "PDFA_TASKS",
     "PdfaPagesDatasetConfig",
     "PdfaPagesDataset",
+    "is_seo_spam_page",
     "normalize_lighton_text",
     "quotable_lines",
     "render_pdf_pages",
@@ -118,8 +119,23 @@ _STYLE_ATTR = re.compile(r'\s+(?:style|class|border|cellpadding|cellspacing)="[^
 _WRAPPER_TAG = re.compile(r"</?(?:div|span)\b[^>]*>")
 _IMAGE_MARK = re.compile(r"!\[[^\]]*\]\([^)]*\)|<!--.*?-->|<img\b[^>]*>", re.S)
 _TEACHER_NOTE = re.compile(
-    r"(?im)^[ \t>*_(\[]*note:.*(?:the image contains|not transcribed|not included in the "
-    r"(?:markdown|transcription)|graphical element).*$"
+    r"(?im)^[ \t>*_(\[]*note:.*(?:"
+    r"the image contains|not transcribed|not included in the (?:markdown|transcription)|"
+    r"graphical element|placeholder|markdown|latex|\bocr\b|"
+    r"cannot be (?:embedded|rendered|extracted|displayed)|"
+    r"alt[- ]text|represented as|as per instructions|"
+    r"preserved (?:as[- ]is|as a note|as closely|in the markdown)|"
+    r"(?:actual )?image (?:file|path|url|data|link|collage)|"
+    r"image(?:s| url| file| data)? (?:is|are) not (?:available|provided|included)|"
+    r"in a real (?:implementation|scenario)|in actual implementation|"
+    r"in practice, you would replace"
+    r").*$"
+)
+_SEO_SPAM_FIRST_LINE = re.compile(
+    r"^(?:#+\s*)?(?:Read PDF|Where To Download|Download Free|Read Free|Bookmark File PDF|"
+    r"Access Free|Get Free|Download File PDF|Read Online|Online Library|Acces PDF|"
+    r"File Type PDF|Read Book|Download Ebook|Site To Download)\b",
+    re.IGNORECASE,
 )
 _BLANK_RUN = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)+")
 _MARKUP = re.compile(r"<[^>]+>|[#*_`|>]+|\$+|\\[()\[\]]")
@@ -142,6 +158,13 @@ def normalize_lighton_text(text: str) -> str:
     text = _WRAPPER_TAG.sub("", text)
     text = "\n".join(line.rstrip() for line in text.split("\n"))
     return _BLANK_RUN.sub("\n\n", text).strip()
+
+
+def is_seo_spam_page(text: str) -> bool:
+    """Return whether a normalized PDFA transcript begins with a known SEO-spam PDF header
+    (e.g. ``"Read PDF ..."``, ``"Access Free ..."``, ``"Where To Download ..."``)."""
+    first_line = text.lstrip().split("\n", 1)[0].strip()
+    return bool(first_line and _SEO_SPAM_FIRST_LINE.search(first_line))
 
 
 def _plain(text: str) -> str:
@@ -249,6 +272,10 @@ class PdfaPagesDatasetConfig(Config):
     max_turns_per_doc: Optional[int] = None
     """With ``annotation_sampling="sequence"``, cap how many branches appear in each document
     before resetting ``document_ids`` and repeating the image prefix."""
+
+    filter_seo_spam: bool = False
+    """Skip pages / document windows whose normalized LightOn transcript starts with an SEO-spam
+    PDF header (:func:`is_seo_spam_page`; ~11.6% of PDFA pages)."""
 
     loss_token_weighting: str = "none"
     message_weight: Optional[float] = None
@@ -543,6 +570,8 @@ class PdfaPagesDataset(EpochSeededExamples):
         answer = normalize_lighton_text(texts[page])
         if not answer:
             raise ValueError("empty transcript")
+        if self.config.filter_seo_spam and is_seo_spam_page(answer):
+            raise ValueError("SEO spam page")
         return _PagePlan(
             doc=doc,
             pages=[page],
@@ -575,6 +604,9 @@ class PdfaPagesDataset(EpochSeededExamples):
 
         raw = self.transcripts(doc)
         texts = {p: t for p in window if p in raw and (t := normalize_lighton_text(raw[p]))}
+        if cfg.filter_seo_spam:
+            if any(is_seo_spam_page(t) for t in texts.values()):
+                raise ValueError("SEO spam document")
         if not texts:
             raise ValueError("no transcribed page in the run")
         candidates = sorted(texts)

@@ -371,14 +371,33 @@ class MixedMidtrainingRecipeConfig(Config):
     """v9 Phase 1: enable multi-branch sibling turns on PDFA multi-page sources
     (:data:`~olmo_core.internal.vision_alignment_data.STAGE1_PDFA_BRANCHED_SOURCES`)."""
     text_rich_unlock_code_data: bool = False
-    """v9 Phase 1: attach ``code`` (all categories) and non-placeholder ``data`` (chart/diagram/doc/table)
-    sibling branches on ``text_rich_*`` sources off the same shared image crops."""
+    """v9 Phase 1: attach the ``code`` sibling branch on ``text_rich_*`` sources off the same
+    shared image crops (skips the 78%-placeholder ``data`` column per the v9 source audit)."""
     textocr_filter_spam: bool = False
     """v9 Phase 1: drop ``textocr`` rows containing ``>= 3`` consecutive repeated 1-4 word phrases."""
     sa1b_clean_v9: bool = False
-    """v9 Phase 1: cap ``sa1b_points`` to :attr:`sa1b_max_points` and drop broad stuff classes."""
-    sa1b_max_points: int = 30
+    """v9 Phase 1: apply :attr:`sa1b_max_points` (default ``60``, keeping stuff labels per audit)
+    to ``sa1b_points``."""
+    sa1b_max_points: int = 60
     """Point cap applied to ``sa1b_points`` when :attr:`sa1b_clean_v9` is ``True``."""
+    sa1b_exclude_stuff: bool = False
+    """Optionally drop broad stuff labels from ``sa1b_points`` when :attr:`sa1b_clean_v9` is
+    ``True``. Defaults to ``False`` (audit verified 98.4% are valid single-point targets)."""
+    olmocr_drop_empty: bool = False
+    """v9 hygiene: drop olmOCR-mix rows with null/blank ``natural_text`` instead of training on
+    ``"No text found"``."""
+    pdfa_filter_seo_spam: bool = False
+    """v9 hygiene: skip PDFA pages/windows whose normalized LightOn transcript starts with an
+    SEO-spam PDF header."""
+    sparsetables_fix_html: bool = False
+    """v9 hygiene: repair ``nemotron_sparsetables`` 2-D merged-cell HTML into rectangular standard
+    HTML."""
+    chartnet_drop_derived_branches: bool = False
+    """v9 hygiene: drop ``chart_csv`` and ``chart_summary`` branches on derived-mark ChartNet
+    charts (KDE/swarm/violin/box/histogram), keeping ``chart_code``."""
+    babyvision_drop_meta_cot: bool = False
+    """v9 hygiene: keep the short grounded half of ``nemotron_babyvision`` (dropping rows
+    containing third-person ``"The user"`` meta-CoT traces)."""
     pointing_p_annotated_negatives: float | None = None
     """Optional override for ``pixmo_points_v2.p_annotated_negatives`` (e.g. ``0.4``)."""
     pointing_n_easy_samples: int | None = None
@@ -1407,6 +1426,19 @@ def _check_stage1_only_options(recipe: MixedMidtrainingRecipeConfig) -> None:
         ),
         (recipe.textocr_filter_spam, "recipe.textocr_filter_spam", "stage1_v3 to stage1_v7"),
         (recipe.sa1b_clean_v9, "recipe.sa1b_clean_v9", "stage1_v3 to stage1_v7"),
+        (recipe.olmocr_drop_empty, "recipe.olmocr_drop_empty", "stage1_v3 to stage1_v7"),
+        (recipe.pdfa_filter_seo_spam, "recipe.pdfa_filter_seo_spam", "stage1_v3 to stage1_v7"),
+        (recipe.sparsetables_fix_html, "recipe.sparsetables_fix_html", "stage1_v3 to stage1_v7"),
+        (
+            recipe.chartnet_drop_derived_branches,
+            "recipe.chartnet_drop_derived_branches",
+            "stage1_v3 to stage1_v7",
+        ),
+        (
+            recipe.babyvision_drop_meta_cot,
+            "recipe.babyvision_drop_meta_cot",
+            "stage1_v3 to stage1_v7",
+        ),
         (
             recipe.pointing_p_annotated_negatives is not None,
             "recipe.pointing_p_annotated_negatives",
@@ -1620,17 +1652,28 @@ def _build_stage1_visual_sources_and_means(
         or recipe.pointing_p_annotated_negatives is not None
         or recipe.pointing_n_easy_samples is not None
         or recipe.pointing_coord_format != "html-v2"
+        or recipe.olmocr_drop_empty
+        or recipe.pdfa_filter_seo_spam
+        or recipe.sparsetables_fix_html
+        or recipe.chartnet_drop_derived_branches
+        or recipe.babyvision_drop_meta_cot
     ):
         apply_v9_phase1_cleanups(
             visual_sources,
             unlock_text_rich_code=recipe.text_rich_unlock_code_data,
-            unlock_text_rich_data=recipe.text_rich_unlock_code_data,
+            unlock_text_rich_data=False,
             filter_textocr_spam=recipe.textocr_filter_spam,
             clean_sa1b=recipe.sa1b_clean_v9,
             sa1b_max_points=recipe.sa1b_max_points,
+            exclude_sa1b_stuff=recipe.sa1b_exclude_stuff,
             pointing_p_annotated_negatives=recipe.pointing_p_annotated_negatives,
             pointing_n_easy_samples=recipe.pointing_n_easy_samples,
             coord_format=recipe.pointing_coord_format,
+            drop_empty_olmocr=recipe.olmocr_drop_empty,
+            filter_pdfa_seo_spam=recipe.pdfa_filter_seo_spam,
+            fix_sparsetables_html=recipe.sparsetables_fix_html,
+            filter_chartnet_derived_branches=recipe.chartnet_drop_derived_branches,
+            filter_babyvision_meta_cot=recipe.babyvision_drop_meta_cot,
         )
     return visual_sources, means
 

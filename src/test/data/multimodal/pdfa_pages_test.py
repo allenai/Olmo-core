@@ -10,6 +10,7 @@ import pytest
 from olmo_core.data.multimodal import pdfa_pages as pdfa_mod
 from olmo_core.data.multimodal.pdfa_pages import (
     PdfaPagesDatasetConfig,
+    is_seo_spam_page,
     normalize_lighton_text,
     quotable_lines,
 )
@@ -124,15 +125,87 @@ def test_normalize_removes_what_the_labeller_added():
     raw = (
         '<div style="text-align: center;">\n  ![image](image_1.png)\n</div>\n\n# Title\n\n'
         '<table border="1" class="dataframe">\n  <tr style="text-align: right;"><td>1</td></tr>\n</table>\n\n'
-        "<!-- Image: Figure 4 -->\nNote: * Authorisation letter should be attached\n\n\n\n"
-        "*Note: The image contains a logo in the top right corner, which is not transcribed.*"
+        "<!-- Image: Figure 4 -->\nNote: * Authorisation letter should be attached\n"
+        "**Note:** The 2019-2020 data are not available due to COVID-19.\n\n\n\n"
+        "*Note: The image contains a logo in the top right corner, which is not transcribed.*\n"
+        "Note: The actual image files are represented as placeholders (`image1.jpg`) since the "
+        "original images cannot be embedded in Markdown.\n"
+        "*Note: The image URL in the markdown above is a placeholder. In a real scenario, you would replace it.*"
     )
     out = normalize_lighton_text(raw)
     assert (
         out
-        == "# Title\n\n<table>\n  <tr><td>1</td></tr>\n</table>\n\nNote: * Authorisation letter should be attached"
+        == "# Title\n\n<table>\n  <tr><td>1</td></tr>\n</table>\n\n"
+        "Note: * Authorisation letter should be attached\n"
+        "**Note:** The 2019-2020 data are not available due to COVID-19."
     )
     assert normalize_lighton_text("![image](image_1.png)\n") == ""
+
+
+def test_seo_spam_detection_and_filtering(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from PIL import Image
+
+    assert is_seo_spam_page("# Access Free Adrenal Fatigue\nClick here to download")
+    assert is_seo_spam_page("Read PDF Toyota Forklift Manual Online")
+    assert is_seo_spam_page("Where To Download Some Textbook")
+    assert not is_seo_spam_page("# Annual Report 2024\nRead PDF attachments in Appendix A.")
+
+    root = tmp_path / "pdfa_spam"
+    (root / "pdfa").mkdir(parents=True)
+    (root / "lighton").mkdir()
+    pdf = _pdf(2, 60)
+    with (
+        open(root / "pdfa" / "pdfa-0000.tar", "wb") as tar,
+        open(root / "lighton" / "lighton-000.jsonl", "wb") as lo,
+    ):
+        tar.write(b"\0" * 512)
+        pdf_off = tar.tell()
+        tar.write(pdf)
+        lines = json.dumps({"lines": [[], []]}).encode()
+        lines_off = tar.tell()
+        tar.write(lines)
+        rec = (
+            json.dumps(
+                {
+                    "key": "k0",
+                    "pages": [
+                        [0, "# Access Free Spam Book\nDownload ebook now"],
+                        [1, "# Real Scientific Paper\nActual body content."],
+                    ],
+                }
+            )
+            + "\n"
+        ).encode()
+        lo_off = lo.tell()
+        lo.write(rec)
+    row = dict(
+        key="k0",
+        shard=0,
+        pages=2,
+        pdf_off=pdf_off,
+        pdf_size=len(pdf),
+        split="train",
+        lo_bucket=0,
+        lo_off=lo_off,
+        lo_size=len(rec),
+        lo_pages=2,
+        lines_off=lines_off,
+        lines_size=len(lines),
+    )
+    pq.write_table(pa.table({k: [v] for k, v in row.items()}), root / "index.parquet")
+
+    monkeypatch.setattr(
+        pdfa_mod,
+        "render_pdf_pages",
+        lambda pdf_bytes, pages, dim: [Image.new("RGB", (64, 64)) for _ in pages],
+    )
+    ds = _dataset(str(root), "page_ocr", filter_seo_spam=True)
+    with pytest.raises(ValueError, match="SEO spam"):
+        ds._plan(0, ds.epoch_rng(0, 0))
+    # Fetching index 0 transparently skips the spam page and serves page 1.
+    np.testing.assert_array_equal(ds[0]["input_ids"], ds[1]["input_ids"])
 
 
 def test_quotable_lines_skip_repeated_and_short_lines():

@@ -228,6 +228,15 @@ def test_blank_page_transcribes_as_no_text_found(tmp_path, stub_renderer):
     assert ds.transcription(rows[0]) == ROWS[0][2]
 
 
+def test_drop_empty_transcripts_excludes_null_and_blank_rows(tmp_path, stub_renderer):
+    root = _write_root(tmp_path)
+    ds = _cfg(root, drop_empty_transcripts=True).build(_FakeTok())
+    rows = [ds._data[int(i)] for i in ds._index]
+    assert [r["id"] for r in rows] == ["en-short", "en-long"]
+    assert len(ds) == 2
+    assert ds[0]["loss_masks"].sum() > 0
+
+
 # ---------------------------------------------------------------------------
 # Examples
 # ---------------------------------------------------------------------------

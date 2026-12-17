@@ -90,6 +90,39 @@ def test_layout_text_falls_back_to_word_boxes_and_skips_blanks():
     assert layout_text({"line_bboxes": []}) == ""
 
 
+def test_layout_text_groups_by_para_idx_without_interleaving_columns():
+    # Two side-by-side multi-line columns at matching y coordinates must be read paragraph-by-
+    # paragraph (left column completely, then right column completely), never interleaved.
+    ann = {
+        "para_bboxes": [
+            {"para_idx": 0, "bbox": [10, 10, 150, 90], "text": "L1 L2 L3"},
+            {"para_idx": 1, "bbox": [220, 12, 150, 90], "text": "R1 R2 R3"},
+            {"para_idx": 2, "bbox": [10, 150, 300, 30], "text": "Footer"},
+        ],
+        "line_bboxes": [
+            {"text": "R2", "bbox": [220, 42, 140, 20], "para_idx": 1, "line_idx": 1},
+            {"text": "L1", "bbox": [10, 10, 140, 20], "para_idx": 0, "line_idx": 0},
+            {"text": "R1", "bbox": [220, 12, 140, 20], "para_idx": 1, "line_idx": 0},
+            {"text": "L3", "bbox": [10, 70, 140, 20], "para_idx": 0, "line_idx": 2},
+            {"text": "Footer", "bbox": [10, 150, 300, 25], "para_idx": 2, "line_idx": 0},
+            {"text": "L2", "bbox": [10, 40, 140, 20], "para_idx": 0, "line_idx": 1},
+            {"text": "R3", "bbox": [220, 72, 140, 20], "para_idx": 1, "line_idx": 2},
+        ],
+    }
+    assert layout_text(ann) == "L1 L2 L3 R1 R2 R3 Footer"
+
+    # Also works cleanly when para_bboxes / line_idx are omitted (derives union bbox & line order).
+    ann_no_pbox = {
+        "line_bboxes": [
+            {"text": "R1", "bbox": [220, 12, 140, 20], "para_idx": 1},
+            {"text": "L2", "bbox": [10, 40, 140, 20], "para_idx": 0},
+            {"text": "R2", "bbox": [220, 42, 140, 20], "para_idx": 1},
+            {"text": "L1", "bbox": [10, 10, 140, 20], "para_idx": 0},
+        ]
+    }
+    assert layout_text(ann_no_pbox) == "L1 L2 R1 R2"
+
+
 def test_receipt_text_collapses_padding_and_drops_rules():
     full = (
         "JANSEN STORES\n"

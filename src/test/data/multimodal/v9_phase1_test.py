@@ -713,18 +713,41 @@ def test_phase1_recipe_helpers_are_opt_in_and_wire_cleanly():
     assert branched["pdfa_find_page_long"].num_branches == (8, 12)
     assert set(branched) == set(STAGE1_PDFA_BRANCHED_SOURCES)
 
-    # SA-1B default vs clean_v9.
+    # SA-1B default vs clean_v9: v9 audit reverted stuff-label stripping and max_points=30 cap.
     sa1b_v8 = build_stage1_sa1b_points_source(262144, dataset_path="/tmp/fake")
     sa1b_v9 = build_stage1_sa1b_points_source(262144, dataset_path="/tmp/fake", clean_v9=True)
     assert sa1b_v8.max_points == 60 and sa1b_v8.exclude_labels == ()
-    assert sa1b_v9.max_points == 30 and sa1b_v9.exclude_labels == SA1B_STUFF_EXCLUDE_LABELS
+    assert sa1b_v9.max_points == 60 and sa1b_v9.exclude_labels == ()
+    # Explicit overrides still work if explicitly requested.
+    sa1b_custom = build_stage1_sa1b_points_source(
+        262144, dataset_path="/tmp/fake", max_points=25, exclude_labels=SA1B_STUFF_EXCLUDE_LABELS
+    )
+    assert sa1b_custom.max_points == 25 and sa1b_custom.exclude_labels == SA1B_STUFF_EXCLUDE_LABELS
 
     # apply_v9_phase1_cleanups updates every Phase 1 source cleanly.
+    from olmo_core.data.multimodal.branched_image_text import BranchedImageTextDatasetConfig
+    from olmo_core.data.multimodal.nemotron_image import NemotronImageDatasetConfig
+    from olmo_core.data.multimodal.olmocr import OlmOcrMixDatasetConfig
+    from olmo_core.internal.vision_alignment_data import STAGE1_V9_PHASE1_DROPPED_V8_SOURCES
+
+    assert "nemotron_sparsetables" not in STAGE1_V9_PHASE1_DROPPED_V8_SOURCES
+    assert "nemotron_babyvision" not in STAGE1_V9_PHASE1_DROPPED_V8_SOURCES
+    assert "cosyn_music_exp" not in STAGE1_V9_PHASE1_DROPPED_V8_SOURCES
+
     sources = {
         "text_rich_chart": TextRichCaptionDatasetConfig(category="chart"),
         "text_rich_graphic": TextRichCaptionDatasetConfig(category="graphic"),
         "textocr": OcrCaptionTarsDatasetConfig(dataset_path="/tmp/t", style="textocr"),
         "gldv2": OcrCaptionTarsDatasetConfig(dataset_path="/tmp/g", style="landmark_caption"),
+        "olmocr_loc_transcripts": OlmOcrMixDatasetConfig(subset="loc_transcripts"),
+        "pdfa_page_ocr": PdfaPagesDatasetConfig(task="page_ocr"),
+        "nemotron_sparsetables": BranchedImageTextDatasetConfig(
+            dataset_path="/tmp/st", caption_column="text", style="sparse_table_html"
+        ),
+        "chartnet_core": BranchedImageTextDatasetConfig(
+            dataset_path="/tmp/cn", branches_column="branches"
+        ),
+        "nemotron_babyvision": NemotronImageDatasetConfig(subset="nemotron_babyvision"),
         SA1B_POINTS_SOURCE_NAME: sa1b_v8,
         "pixmo_points_v2": PixMoPointsV2DatasetConfig(),
         "cosyn_point_v2": CoSynPointDatasetConfig(),
@@ -732,25 +755,34 @@ def test_phase1_recipe_helpers_are_opt_in_and_wire_cleanly():
     apply_v9_phase1_cleanups(
         sources,
         unlock_text_rich_code=True,
-        unlock_text_rich_data=True,
+        unlock_text_rich_data=False,
         filter_textocr_spam=True,
         clean_sa1b=True,
-        sa1b_max_points=25,
         pointing_p_annotated_negatives=0.4,
         pointing_n_easy_samples=0,
         coord_format="coord_tokens",
+        drop_empty_olmocr=True,
+        filter_pdfa_seo_spam=True,
+        fix_sparsetables_html=True,
+        filter_chartnet_derived_branches=True,
+        filter_babyvision_meta_cot=True,
     )
-    assert sources["text_rich_chart"].levels == ALL_LEVELS
+    assert sources["text_rich_chart"].levels == CAPTION_LEVELS + ("code",)
     assert sources["text_rich_graphic"].levels == CAPTION_LEVELS + ("code",)
     assert sources["textocr"].max_consecutive_repeats == 2
     assert sources["textocr"].repeat_ngram_max == 4
     assert sources["gldv2"].max_consecutive_repeats is None  # untouched non-textocr tar
-    assert sources[SA1B_POINTS_SOURCE_NAME].max_points == 25
-    assert sources[SA1B_POINTS_SOURCE_NAME].exclude_labels == SA1B_STUFF_EXCLUDE_LABELS
+    assert sources[SA1B_POINTS_SOURCE_NAME].max_points == 60
+    assert sources[SA1B_POINTS_SOURCE_NAME].exclude_labels == ()
     assert sources["pixmo_points_v2"].p_annotated_negatives == 0.4
     assert sources["pixmo_points_v2"].n_easy_samples == 0
     assert sources["pixmo_points_v2"].coord_format == "coord_tokens"
     assert sources["cosyn_point_v2"].coord_format == "coord_tokens"
+    assert sources["olmocr_loc_transcripts"].drop_empty_transcripts is True
+    assert sources["pdfa_page_ocr"].filter_seo_spam is True
+    assert sources["nemotron_sparsetables"].fix_sparsetables_merged_cells is True
+    assert sources["chartnet_core"].drop_derived_chart_csv_summary is True
+    assert sources["nemotron_babyvision"].drop_user_meta_reasoning is True
 
 
 def test_vision_midtraining_recipe_wires_v9_phase1_flags():
@@ -764,6 +796,15 @@ def test_vision_midtraining_recipe_wires_v9_phase1_flags():
     bad = MixedMidtrainingRecipeConfig(pdfa_branched=True)
     with pytest.raises(OLMoConfigurationError, match="recipe.pdfa_branched"):
         _check_stage1_only_options(bad)
+    for bad_flag in (
+        "olmocr_drop_empty",
+        "pdfa_filter_seo_spam",
+        "sparsetables_fix_html",
+        "chartnet_drop_derived_branches",
+        "babyvision_drop_meta_cot",
+    ):
+        with pytest.raises(OLMoConfigurationError, match=f"recipe.{bad_flag}"):
+            _check_stage1_only_options(MixedMidtrainingRecipeConfig(**{bad_flag: True}))
 
     # Stage-1 v7 recipe with Phase 1 flags wires every upgraded config field.
     recipe = MixedMidtrainingRecipeConfig(
@@ -774,14 +815,20 @@ def test_vision_midtraining_recipe_wires_v9_phase1_flags():
         pdfa_mean_loss_weights={"pdfa_transcribe_page": 1500.0, "pdfa_find_page_long": 50.0},
         sa1b_points_loss_share=0.02,
         sa1b_points_mean_loss_weight=120.0,
+        extra_loss_shares={"nemotron_sparsetables": 0.01, "chartnet_core": 0.02},
+        extra_mean_loss_weights={"nemotron_sparsetables": 200.0, "chartnet_core": 400.0},
         pdfa_branched=True,
         text_rich_unlock_code_data=True,
         textocr_filter_spam=True,
         sa1b_clean_v9=True,
-        sa1b_max_points=25,
         pointing_p_annotated_negatives=0.4,
         pointing_n_easy_samples=0,
         pointing_coord_format="spaced_digits",
+        olmocr_drop_empty=True,
+        pdfa_filter_seo_spam=True,
+        sparsetables_fix_html=True,
+        chartnet_drop_derived_branches=True,
+        babyvision_drop_meta_cot=True,
     )
     sources, _ = _build_stage1_visual_sources_and_means(
         recipe, documents=True, build_sources=True
@@ -789,17 +836,23 @@ def test_vision_midtraining_recipe_wires_v9_phase1_flags():
     assert sources["pdfa_transcribe_page"].num_branches == (4, 5)
     assert sources["pdfa_transcribe_page"].extra_find_page_branches == (8, 12)
     assert sources["pdfa_find_page_long"].num_branches == (8, 12)
-    assert sources["text_rich_chart"].levels == ALL_LEVELS
+    assert sources["pdfa_transcribe_page"].filter_seo_spam is True
+    assert sources["text_rich_chart"].levels == CAPTION_LEVELS + ("code",)
     assert sources["text_rich_graphic"].levels == CAPTION_LEVELS + ("code",)
     assert sources["textocr"].max_consecutive_repeats == 2
     assert sources["textocr"].repeat_ngram_max == 4
-    assert sources["sa1b_points"].max_points == 25
-    assert sources["sa1b_points"].exclude_labels == SA1B_STUFF_EXCLUDE_LABELS
+    assert sources["sa1b_points"].max_points == 60
+    assert sources["sa1b_points"].exclude_labels == ()
     assert sources["pixmo_points_v2"].p_annotated_negatives == 0.4
     assert sources["pixmo_points_v2"].n_easy_samples == 0
     assert sources["pixmo_points_v2"].coord_format == "spaced_digits"
     assert sources["sa1b_points"].coord_format == "spaced_digits"
     assert sources["cosyn_point_v2"].coord_format == "spaced_digits"
+    assert sources["olmocr_loc_transcripts"].drop_empty_transcripts is True
+    assert sources["nemotron_sparsetables"].fix_sparsetables_merged_cells is True
+    assert sources["chartnet_core"].drop_derived_chart_csv_summary is True
+    assert sources["nemotron_babyvision"].drop_user_meta_reasoning is True
+    assert "cosyn_music_exp" in sources
 
 
 def test_prepare_molmo2_tokenizer_registers_coord_tokens_as_non_special():

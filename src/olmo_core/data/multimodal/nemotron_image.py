@@ -93,6 +93,7 @@ __all__ = [
     "clean_caption",
     "clean_reasoning",
     "strip_think_tags",
+    "has_user_meta_reasoning",
     "parse_conversation",
     "prepare_nemotron_subset",
     "write_batch_index",
@@ -193,6 +194,20 @@ def clean_reasoning(text: str) -> Optional[str]:
     if not trace or not answer:
         return None
     return f"<think>\n{trace}\n</think>\n{answer}"
+
+
+_USER_META_REASONING = re.compile(r"\bthe user\b", re.IGNORECASE)
+
+
+def has_user_meta_reasoning(responses: Sequence[str]) -> bool:
+    """Return whether any reasoning response contains third-person SFT meta-CoT references
+    (``"The user..."``).
+
+    On ``nemotron_babyvision``, this splits the bimodal pool right down the seam into the bloated
+    third-person SFT-CoT half (median ~474 words) vs the short grounded half (~48K rows, median
+    ~120 words).
+    """
+    return any(isinstance(r, str) and bool(_USER_META_REASONING.search(r)) for r in responses)
 
 
 def strip_think_tags(text: str) -> str:
@@ -1093,6 +1108,10 @@ class NemotronImageDatasetConfig(Config):
     strip_think_tags: bool = True
     """Strip ``<think>``/``</think>`` wrapper tags on reasoning subsets, leaving
     ``{trace}\\n\\n{answer}``. Ignored on caption subsets."""
+    drop_user_meta_reasoning: bool = False
+    """Drop rows whose responses contain third-person meta-CoT references matching
+    ``\\bthe user\\b`` (case-insensitive). On ``nemotron_babyvision``, retains the ~48K short
+    grounded half while dropping the bloated SFT-CoT half."""
 
     max_crops: int = 8
     p_high_res: float = 0.0
@@ -1168,6 +1187,8 @@ class NemotronImageDataset(EpochSeededExamples):
             if config.keep_rows_path is not None
             else None
         )
+        if config.drop_user_meta_reasoning:
+            self._keep = self._filter_user_meta_reasoning(self._keep)
         self._captions: Optional[_CaptionOverrides] = None
         if config.caption_overrides is not None:
             if NEMOTRON_SUBSETS[config.subset].reasoning:
@@ -1183,6 +1204,30 @@ class NemotronImageDataset(EpochSeededExamples):
                     f"{config.caption_overrides!r}: row IDs do not match {prepared!r}"
                 )
         log.info("%s: %d of %d rows", config.subset, len(self), len(self._data))
+
+    def _filter_user_meta_reasoning(self, keep: Optional[np.ndarray]) -> np.ndarray:
+        """Filter ``responses`` column at init time to drop third-person ``"The user"`` CoT rows."""
+        if isinstance(self._data, IndexedArrow):
+            cand_set = None if keep is None else set(int(x) for x in keep)
+            kept = [
+                idx
+                for idx, resps in self._data.iter_column("responses")
+                if (cand_set is None or idx in cand_set)
+                and not has_user_meta_reasoning(resps or ())
+            ]
+            return np.asarray(kept, dtype=np.int64)
+
+        indices = range(len(self._data)) if keep is None else (int(x) for x in keep)
+        if hasattr(self._data, "data") and getattr(self._data, "_indices", None) is None:
+            all_resps = self._data.data.column("responses").to_pylist()
+            kept = [idx for idx in indices if not has_user_meta_reasoning(all_resps[idx] or ())]
+        else:
+            kept = [
+                idx
+                for idx in indices
+                if not has_user_meta_reasoning(self._data[idx]["responses"] or ())
+            ]
+        return np.asarray(kept, dtype=np.int64)
 
     def __len__(self) -> int:
         return len(self._data) if self._keep is None else len(self._keep)

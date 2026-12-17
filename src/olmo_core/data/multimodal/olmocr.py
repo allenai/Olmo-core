@@ -205,6 +205,11 @@ class OlmOcrMixDatasetConfig(Config):
     """Keep only rows whose ``primary_language`` (ISO 639-1; English is ~94% of the corpus) is
     listed. ``None`` keeps every language."""
 
+    drop_empty_transcripts: bool = False
+    """Drop rows whose ``natural_text`` is null or blank instead of emitting ``"No text found"``.
+    Recommended for v9+: 9–16% of ``loc_transcripts`` and ``national_archives`` have empty
+    ``natural_text`` even when the scan shows visible text."""
+
     max_crops: int = 8
     p_high_res: float = 0.0
     """Probability of cropping a training page with :attr:`high_res_max_crops` instead of
@@ -279,18 +284,24 @@ class OlmOcrMixDataset(EpochSeededExamples):
         )
 
     def _build_index(self) -> np.ndarray:
-        """Rows passing the ``languages`` filter (mm_olmo's build-time ``ds.filter``), computed
-        on the Arrow column so no cache file is written."""
-        if self.config.languages is None:
-            return np.arange(len(self._data))
-        import pyarrow as pa
-        import pyarrow.compute as pc
+        """Rows passing the ``languages`` and ``drop_empty_transcripts`` filters, computed on the
+        Arrow columns so no cache file is written."""
+        mask = np.ones(len(self._data), dtype=bool)
+        if self.config.languages is not None:
+            import pyarrow as pa
+            import pyarrow.compute as pc
 
-        keep = pc.is_in(
-            self._data.data.column("primary_language"),
-            value_set=pa.array(list(self.config.languages)),
-        )
-        mask = pc.fill_null(keep, False).to_numpy(zero_copy_only=False).astype(bool)
+            keep = pc.is_in(
+                self._data.data.column("primary_language"),
+                value_set=pa.array(list(self.config.languages)),
+            )
+            mask &= pc.fill_null(keep, False).to_numpy(zero_copy_only=False).astype(bool)
+        if self.config.drop_empty_transcripts:
+            import pyarrow.compute as pc
+
+            trimmed = pc.utf8_trim_whitespace(self._data.data.column("natural_text"))
+            non_empty = pc.greater(pc.utf8_length(trimmed), 0)
+            mask &= pc.fill_null(non_empty, False).to_numpy(zero_copy_only=False).astype(bool)
         return np.flatnonzero(mask)
 
     def __len__(self) -> int:
@@ -341,6 +352,10 @@ class OlmOcrMixDataset(EpochSeededExamples):
         rng = self.epoch_rng(i, epoch)
         # mm_olmo draw order: the render size in `format_example`, then the formatter's prefix.
         target_dim = self.target_dim_for(rng)
+        if cfg.drop_empty_transcripts:
+            raw_text = row["natural_text"]
+            if not isinstance(raw_text, str) or not raw_text.strip():
+                raise ValueError(f"row {row.get('id')!r} has an empty natural_text")
         text = self.transcription(row)
         image = render_pdf_page(self.pdf_path(row), target_dim)
         prompt = self.user_prompt()

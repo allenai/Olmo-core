@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -44,9 +45,94 @@ from .sft_common import (
 __all__ = [
     "BranchedImageTextDatasetConfig",
     "BranchedImageTextDataset",
+    "fix_sparsetables_html",
+    "is_derived_mark_chart_code",
 ]
 
 log = logging.getLogger(__name__)
+
+_ROW_RE = re.compile(r"(<tr[^>]*>)(.*?)(</tr>)", re.S | re.I)
+_CELL_RE = re.compile(r"<(t[dh])([^>]*)>(.*?)</t[dh]>", re.S | re.I)
+_COLSPAN_RE = re.compile(r'colspan\s*=\s*["\']?(\d+)["\']?', re.I)
+_ROWSPAN_RE = re.compile(r'rowspan\s*=\s*["\']?(\d+)["\']?', re.I)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+_DERIVED_MARK_CHART_CODE_RE = re.compile(
+    r"\b(?:kdeplot|violinplot|boxplot|swarmplot|stripplot|histplot|distplot|displot|boxenplot|"
+    r"ecdfplot|rugplot|hexbin|gaussian_kde|KernelDensity|create_distplot)\b"
+    r"|\b(?:contourf?|errorbar|hist2d)\s*\("
+    r"|\.(?:hist|kde|density|boxplot|violinplot)\s*\("
+    r"|\b(?:go|graph_objects)\.(?:Box|Violin|Histogram|Histogram2d|Histogram2dContour|Contour)\s*\("
+    r"|\bpx\.(?:box|violin|histogram|strip|density_contour|density_heatmap)\s*\("
+    r"|\b(?:np|numpy)\.histogram\s*\("
+    r"|\bkind\s*=\s*['\"](?:kde|density|hist|box|violin|swarm|strip|boxen|hex)['\"]"
+    r"|\bgeom_(?:density|violin|boxplot|histogram|jitter|dotplot)\s*\(",
+    re.IGNORECASE,
+)
+
+_DERIVED_CHART_DROPPED_STYLES = frozenset({"chart_csv", "chart_summary"})
+
+
+def _cell_spans(attr: str) -> Tuple[int, int]:
+    cm = _COLSPAN_RE.search(attr)
+    rm = _ROWSPAN_RE.search(attr)
+    return (int(cm.group(1)) if cm else 1, int(rm.group(1)) if rm else 1)
+
+
+def fix_sparsetables_html(html: str) -> str:
+    """Repair Nemotron SparseTables 2-D merged-cell HTML into valid standard rectangular HTML.
+
+    The SparseTables generator emits an extra empty ``<td colspan="C"></td>`` placeholder in each
+    covered row below every 2-D merged cell (``colspan > 1`` and ``rowspan > 1``), making 81.5%
+    of tables non-rectangular under standard HTML table semantics. Stripping those exact covered
+    empty placeholders yields 100% valid rectangular HTML across the entire 36,871-row corpus.
+    """
+    low = html.lower()
+    if "rowspan" not in low or "colspan" not in low:
+        return html
+    occ: set[Tuple[int, int]] = set()
+    expect: Dict[Tuple[int, int], int] = {}
+    row_idx = 0
+
+    def _fix_row(match: re.Match) -> str:
+        nonlocal row_idx
+        ri = row_idx
+        row_idx += 1
+        open_tr, inner, close_tr = match.group(1), match.group(2), match.group(3)
+        col = 0
+        out_parts: List[str] = []
+        last_end = 0
+        for cm in _CELL_RE.finditer(inner):
+            cs, rs = _cell_spans(cm.group(2))
+            while (ri, col) in occ:
+                col += 1
+            body_txt = _HTML_TAG_RE.sub("", cm.group(3)).strip()
+            if (ri, col) in expect and cs == expect[(ri, col)] and rs == 1 and not body_txt:
+                out_parts.append(inner[last_end : cm.start()])
+                last_end = cm.end()
+                col += cs
+                continue
+            out_parts.append(inner[last_end : cm.end()])
+            last_end = cm.end()
+            if rs > 1:
+                if cs == 1:
+                    for dr in range(1, rs):
+                        occ.add((ri + dr, col))
+                else:
+                    for dr in range(1, rs):
+                        expect[(ri + dr, col)] = cs
+            col += cs
+        out_parts.append(inner[last_end:])
+        return open_tr + "".join(out_parts) + close_tr
+
+    return _ROW_RE.sub(_fix_row, html)
+
+
+def is_derived_mark_chart_code(code: str) -> bool:
+    """Return whether plotting code draws a statistical/derived-mark chart (KDE, violin, box,
+    swarm, strip, histogram, hexbin, contour, errorbar) whose rendered marks are derived from
+    underlying samples rather than verbatim table coordinates."""
+    return bool(code and _DERIVED_MARK_CHART_CODE_RE.search(code))
 
 
 @dataclass
@@ -70,6 +156,13 @@ class BranchedImageTextDatasetConfig(Config):
     keep_rows_path: Optional[str] = None
     """Optional JSON ``{"prepared_rows": N, "rows": [...]}`` restricting training to selected row
     indices."""
+    fix_sparsetables_merged_cells: bool = False
+    """Strip Nemotron SparseTables extra empty ``<td colspan=N></td>`` placeholders under 2-D
+    ``rowspan>1 & colspan>1`` cells via :func:`fix_sparsetables_html`."""
+    drop_derived_chart_csv_summary: bool = False
+    """On multi-branch chart rows whose ``chart_code`` branch draws a derived-mark chart
+    (:func:`is_derived_mark_chart_code`, e.g. KDE / swarm / violin / box / histogram), drop
+    ``chart_csv`` and ``chart_summary`` branches while keeping ``chart_code``."""
     annotation_sampling: AnnotationSampling = "documents"
     """How multi-branch rows are encoded: ``"documents"``, ``"sequence"``, ``"all"`` (branched
     prefix sharing), or ``"one"``."""
@@ -149,17 +242,34 @@ class BranchedImageTextDataset(EpochSeededExamples):
         if cfg.caption_column is not None:
             assert cfg.style is not None
             text = str(row.get(cfg.caption_column) or "").strip()
+            if cfg.fix_sparsetables_merged_cells and text:
+                text = fix_sparsetables_html(text).strip()
             if not text:
                 raise ValueError("empty caption")
             return [(style_tag_prompt(cfg.style.strip()), text)]
         assert cfg.branches_column is not None
         raw_branches = row.get(cfg.branches_column) or []
+        drop_derived = False
+        if cfg.drop_derived_chart_csv_summary:
+            for branch in raw_branches:
+                b_style = str(branch.get("style") or cfg.style or "").strip()
+                if b_style == "chart_code" and is_derived_mark_chart_code(
+                    str(branch.get("text") or "")
+                ):
+                    drop_derived = True
+                    break
         turns: List[Tuple[str, str]] = []
         for branch in raw_branches:
             style = str(branch.get("style") or cfg.style or "").strip()
             text = str(branch.get("text") or "").strip()
             if not style or not text:
                 continue
+            if drop_derived and style in _DERIVED_CHART_DROPPED_STYLES:
+                continue
+            if cfg.fix_sparsetables_merged_cells:
+                text = fix_sparsetables_html(text).strip()
+                if not text:
+                    continue
             turns.append((style_tag_prompt(style), text))
         if not turns:
             raise ValueError("no non-empty branches")

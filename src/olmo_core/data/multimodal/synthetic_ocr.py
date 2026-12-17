@@ -101,38 +101,105 @@ def _run_example(
 # ---------------------------------------------------------------------------
 
 
+def _row_major_order(
+    items: Sequence[Tuple[float, float, float, Any]], *, by_top: bool = False
+) -> List[Any]:
+    """Group ``(x, y, h, payload)`` boxes into visual rows top-to-bottom, then left-to-right.
+
+    A box joins the current row when its vertical reference (``y`` when ``by_top`` is true, else
+    vertical centre ``y + h / 2``) is within half the height of the shortest box in the row.
+    """
+    ordered = sorted(
+        items, key=lambda it: (it[1] if by_top else it[1] + it[2] / 2.0, it[0])
+    )
+    rows: List[List[Tuple[float, float, float, Any]]] = []
+    for it in ordered:
+        pos = it[1] if by_top else it[1] + it[2] / 2.0
+        if rows:
+            last = rows[-1]
+            ref = (
+                sum((r[1] if by_top else r[1] + r[2] / 2.0) for r in last) / len(last)
+            )
+            if abs(pos - ref) < 0.5 * min(it[2], min(r[2] for r in last)):
+                last.append(it)
+                continue
+        rows.append([it])
+    return [it[3] for row in rows for it in sorted(row, key=lambda it: it[0])]
+
+
 def layout_text(annotation: Dict[str, Any]) -> str:
     """The text of one annotated image in visual reading order, joined by spaces.
 
-    Line boxes are grouped into rows by their vertical centres (a box joins a row when its centre
-    is within half the height of the shortest box involved), rows are read top to bottom and the
-    boxes in a row left to right. Using the shortest height keeps a tall, vertical word from
-    swallowing the several lines it spans: it joins only the line through its centre. Falls back
-    to the word boxes when an image has no line boxes.
+    When ``line_bboxes`` carry ``para_idx`` (all NVIDIA OCR-Synthetic-Multilingual-v1 rows),
+    lines are grouped by paragraph first so side-by-side columns are never interleaved: lines
+    within each paragraph follow ``line_idx`` (falling back to visual row order if ``line_idx``
+    is absent), and paragraphs are ordered visually top-to-bottom and left-to-right using
+    ``para_bboxes`` (or the union bounding box of each paragraph's lines).
+
+    When ``para_idx`` is absent (or when falling back to ``word_bboxes``), boxes are grouped
+    into rows by their vertical centres (within half the height of the shortest box involved),
+    read top to bottom and left to right.
 
     :param annotation: One decoded ``annotations`` entry (``line_bboxes`` / ``word_bboxes``).
 
     :returns: The text, or ``""`` when the image has none.
     """
-    boxes = annotation.get("line_bboxes") or annotation.get("word_bboxes") or []
-    items = []
+    line_boxes = annotation.get("line_bboxes")
+    if line_boxes and any(b.get("para_idx") is not None for b in line_boxes):
+        by_para: Dict[Any, List[Tuple[int, Dict[str, Any], str]]] = {}
+        for k, b in enumerate(line_boxes):
+            text = (b.get("text") or "").strip()
+            if not text:
+                continue
+            pid = b.get("para_idx")
+            key = ("p", pid) if pid is not None else ("u", k)
+            by_para.setdefault(key, []).append((k, b, text))
+        if not by_para:
+            return ""
+
+        para_bbox_map: Dict[Any, Sequence[float]] = {}
+        for pb in annotation.get("para_bboxes") or ():
+            if pb.get("para_idx") is not None and pb.get("bbox") is not None:
+                para_bbox_map[("p", pb["para_idx"])] = pb["bbox"]
+
+        para_items: List[Tuple[float, float, float, str]] = []
+        for key, grp in by_para.items():
+            if all(b.get("line_idx") is not None for _, b, _ in grp):
+                grp_sorted = sorted(grp, key=lambda t: (int(t[1]["line_idx"]), t[0]))
+                para_text = " ".join(t[2] for t in grp_sorted)
+            else:
+                line_items = [
+                    (
+                        float(b["bbox"][0]),
+                        float(b["bbox"][1]),
+                        max(float(b["bbox"][3]), 1.0),
+                        txt,
+                    )
+                    for _, b, txt in grp
+                ]
+                para_text = " ".join(_row_major_order(line_items, by_top=False))
+
+            pbox = para_bbox_map.get(key)
+            if pbox is not None:
+                px, py, _, ph = (float(v) for v in pbox)
+            else:
+                xs = [float(b["bbox"][0]) for _, b, _ in grp]
+                ys = [float(b["bbox"][1]) for _, b, _ in grp]
+                y2s = [float(b["bbox"][1]) + float(b["bbox"][3]) for _, b, _ in grp]
+                px, py, ph = min(xs), min(ys), max(y2s) - min(ys)
+            para_items.append((px, py, max(ph, 1.0), para_text))
+
+        return " ".join(_row_major_order(para_items, by_top=True))
+
+    boxes = line_boxes or annotation.get("word_bboxes") or []
+    items: List[Tuple[float, float, float, str]] = []
     for b in boxes:
         text = (b.get("text") or "").strip()
         if not text:
             continue
         x, y, _, h = (float(v) for v in b["bbox"])
-        items.append((y + h / 2.0, max(h, 1.0), x, text))
-    items.sort(key=lambda it: it[0])
-    rows: List[List[Tuple[float, float, float, str]]] = []
-    for it in items:
-        if rows:
-            last = rows[-1]
-            cy = sum(r[0] for r in last) / len(last)
-            if abs(it[0] - cy) < 0.5 * min(it[1], min(r[1] for r in last)):
-                last.append(it)
-                continue
-        rows.append([it])
-    return " ".join(it[3] for row in rows for it in sorted(row, key=lambda it: it[2]))
+        items.append((x, y, max(h, 1.0), text))
+    return " ".join(_row_major_order(items, by_top=False))
 
 
 @dataclass

@@ -1315,24 +1315,18 @@ def build_stage1_sa1b_points_source(
 
     :param sequence_length: Maximum serialized example length.
     :param dataset_path: Prepared ``save_to_disk`` directory; the module default when ``None``.
-    :param clean_v9: When ``True``, apply v9 Wave-1 hygiene defaults (``max_points=30`` and
-        ``exclude_labels=SA1B_STUFF_EXCLUDE_LABELS``) unless explicitly overridden.
+    :param clean_v9: Retained for API compatibility. Keeps ``max_points=60`` and all labels by
+        default (the v9 source audit verified that stuff labels are 98.4% single valid points and
+        ``>30``-point rows are valid countable objects driving SA-Co gains) unless ``max_points``
+        or ``exclude_labels`` are explicitly overridden.
     """
     from olmo_core.data.multimodal.paths import SA1B_POINTS
-    from olmo_core.data.multimodal.pixmo_points_v2 import (
-        SA1B_STUFF_EXCLUDE_LABELS,
-        PixMoPointsV2DatasetConfig,
-    )
+    from olmo_core.data.multimodal.pixmo_points_v2 import PixMoPointsV2DatasetConfig
 
+    del clean_v9  # kept for compatibility; v9 audit reverted stuff-label stripping and max_points=30
     common = _stage1_document_common(sequence_length)
-    resolved_max_points = (
-        max_points if max_points is not None else (30 if clean_v9 else 60)
-    )
-    resolved_exclude = (
-        exclude_labels
-        if exclude_labels is not None
-        else (SA1B_STUFF_EXCLUDE_LABELS if clean_v9 else ())
-    )
+    resolved_max_points = 60 if max_points is None else max_points
+    resolved_exclude = () if exclude_labels is None else exclude_labels
     return PixMoPointsV2DatasetConfig(
         dataset_path=SA1B_POINTS if dataset_path is None else dataset_path,
         heldout_paths=(),
@@ -1725,13 +1719,13 @@ def apply_high_res_share(
 
 
 STAGE1_V9_PHASE1_DROPPED_V8_SOURCES: tuple[str, ...] = (
-    "nemotron_sparsetables",
     "nemotron_fintabnet",
-    "nemotron_babyvision",
     "nemotron_deepvision",
     "nemotron_hopchain",
 )
-"""Wave-1 junk v8 sources to drop in v9 Phase 1 (empty gibberish tables and leaked SFT CoT)."""
+"""Wave-1 v8 reasoning sources to drop in v9 (leaked SFT CoT). ``nemotron_sparsetables`` (fixed
+via 2-D merged-cell HTML repair), ``nemotron_babyvision`` (short grounded half without ``"The user"``
+meta-CoT), and ``cosyn_music_exp`` (zero overlap with ``cosyn_derender``) are retained."""
 
 #: Calibrated ``mean_loss_weight`` (active non--100 loss tokens/example) for v9 Phase-1 upgraded
 #: sources under Dolma2 rev ``5292e5d6``, ``sequence_length=262144``, ``annotation_layout="branched"``,
@@ -1754,8 +1748,8 @@ STAGE1_V9_PHASE1_MEAN_LOSS_WEIGHTS: dict[str, float] = {
 #: Calibrated ``mean_loss_weight`` for all 6 pointing sources under single-digit coordinate formats
 #: (``coord_tokens`` with ``<|coord_0|>..<|coord_9|>`` at IDs 100284..100293, and ``spaced_digits``).
 #: ``iso_v8`` keeps v8 pointing configs unchanged for pure coordinate-format ablations; ``v9_clean``
-#: applies v9 SA-1B cleaning (``max_points=30`` + stuff filter) and PixMo refusal balancing
-#: (``n_easy_samples=0, p_annotated_negatives=0.4``).
+#: keeps SA-1B at ``max_points=60`` with all labels (per v9 source audit) and applies PixMo refusal
+#: balancing (``n_easy_samples=0, p_annotated_negatives=0.4``).
 STAGE1_V9_COORD_MEAN_LOSS_WEIGHTS: dict[str, dict[str, float]] = {
     "iso_v8_coord_tokens": {
         "pixmo_points_v2": 381.4648,
@@ -1778,7 +1772,7 @@ STAGE1_V9_COORD_MEAN_LOSS_WEIGHTS: dict[str, dict[str, float]] = {
         "pixmo_count_v2": 46.1641,
         "cosyn_point_v2": 104.7852,
         "lvis_points": 140.7070,
-        "sa1b_points": 301.1289,
+        "sa1b_points": 607.6992,
         "pixmo_multi_points_v2": 148.7695,
     },
     "v9_clean_spaced_digits": {
@@ -1786,7 +1780,7 @@ STAGE1_V9_COORD_MEAN_LOSS_WEIGHTS: dict[str, dict[str, float]] = {
         "pixmo_count_v2": 58.9297,
         "cosyn_point_v2": 126.8477,
         "lvis_points": 170.4375,
-        "sa1b_points": 394.8164,
+        "sa1b_points": 817.3398,
         "pixmo_multi_points_v2": 200.8789,
     },
 }
@@ -1799,18 +1793,28 @@ def apply_v9_phase1_cleanups(
     unlock_text_rich_data: bool = False,
     filter_textocr_spam: bool = False,
     clean_sa1b: bool = False,
-    sa1b_max_points: int = 30,
+    sa1b_max_points: int = 60,
+    exclude_sa1b_stuff: bool = False,
     pointing_p_annotated_negatives: float | None = None,
     pointing_n_easy_samples: int | None = None,
     coord_format: str = "html-v2",
+    drop_empty_olmocr: bool = False,
+    filter_pdfa_seo_spam: bool = False,
+    fix_sparsetables_html: bool = False,
+    filter_chartnet_derived_branches: bool = False,
+    filter_babyvision_meta_cot: bool = False,
 ) -> None:
     """Apply opt-in v9 Phase-1 source hygiene and branching upgrades in place.
 
     Every option defaults to inert v8-identical behavior.
     """
+    from olmo_core.data.multimodal.branched_image_text import BranchedImageTextDatasetConfig
     from olmo_core.data.multimodal.grounding import validate_coord_format
     from olmo_core.data.multimodal.multi_image_datasets import PixMoMultiPointsDatasetConfig
+    from olmo_core.data.multimodal.nemotron_image import NemotronImageDatasetConfig
     from olmo_core.data.multimodal.ocr_caption_tars import OcrCaptionTarsDatasetConfig
+    from olmo_core.data.multimodal.olmocr import OlmOcrMixDatasetConfig
+    from olmo_core.data.multimodal.pdfa_pages import PdfaPagesDatasetConfig
     from olmo_core.data.multimodal.pixmo_points import (
         CoSynPointDatasetConfig,
         PixMoCountDatasetConfig,
@@ -1867,7 +1871,7 @@ def apply_v9_phase1_cleanups(
             config, PixMoPointsV2DatasetConfig
         ):
             config.max_points = sa1b_max_points
-            config.exclude_labels = SA1B_STUFF_EXCLUDE_LABELS
+            config.exclude_labels = SA1B_STUFF_EXCLUDE_LABELS if exclude_sa1b_stuff else ()
         if name == "pixmo_points_v2" and isinstance(config, PixMoPointsV2DatasetConfig):
             if pointing_p_annotated_negatives is not None:
                 config.p_annotated_negatives = pointing_p_annotated_negatives
@@ -1875,6 +1879,28 @@ def apply_v9_phase1_cleanups(
                 config.n_easy_samples = pointing_n_easy_samples
         if coord_format != "html-v2" and isinstance(config, pointing_types):
             config.coord_format = coord_format
+        if drop_empty_olmocr and isinstance(config, OlmOcrMixDatasetConfig):
+            config.drop_empty_transcripts = True
+        if filter_pdfa_seo_spam and isinstance(config, PdfaPagesDatasetConfig):
+            config.filter_seo_spam = True
+        if (
+            fix_sparsetables_html
+            and name == "nemotron_sparsetables"
+            and isinstance(config, BranchedImageTextDatasetConfig)
+        ):
+            config.fix_sparsetables_merged_cells = True
+        if (
+            filter_chartnet_derived_branches
+            and name in ("chartnet_core", "chartnet_multichart")
+            and isinstance(config, BranchedImageTextDatasetConfig)
+        ):
+            config.drop_derived_chart_csv_summary = True
+        if (
+            filter_babyvision_meta_cot
+            and name == "nemotron_babyvision"
+            and isinstance(config, NemotronImageDatasetConfig)
+        ):
+            config.drop_user_meta_reasoning = True
 
 
 # ---------------------------------------------------------------------------------------------

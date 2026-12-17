@@ -87,7 +87,16 @@ ALL_LEVELS: Tuple[str, ...] = CAPTION_LEVELS + EXTRA_LEVELS
 
 #: Sentinel strings written into the ``data`` column when the underlying data is embedded in ``code``.
 DATA_PLACEHOLDER_VALUES: FrozenSet[str] = frozenset(
-    {"already included in the code", "none", "n/a", "na"}
+    {
+        "already included in the code",
+        "already included in code",
+        "included in the code",
+        "embedded in the code",
+        "see code",
+        "none",
+        "n/a",
+        "na",
+    }
 )
 
 _LEVEL_STYLES: Dict[str, str] = {

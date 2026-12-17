@@ -302,6 +302,30 @@ class IndexedArrow:
                 self._schema = pa.ipc.read_schema(pa.ipc.read_message(pa.BufferReader(buffer)))
         return buffer
 
+    def iter_column(self, column: str):
+        """Yield ``(row_index, value)`` for one column across all shards without decoding other
+        columns (such as embedded ``image`` bytes)."""
+        import pyarrow as pa
+
+        if not self._paths:
+            return
+        offsets_by_file: List[List[Tuple[int, int]]] = [[] for _ in self._paths]
+        for b, (k, offset) in enumerate(self._batches):
+            offsets_by_file[k].append((self._starts[b], offset))
+        for k, path in enumerate(self._paths):
+            if not offsets_by_file[k]:
+                continue
+            with pa.memory_map(path, "r") as mm:
+                buf = mm.read_buffer()
+                schema = pa.ipc.read_schema(pa.ipc.read_message(pa.BufferReader(buf)))
+                if column not in schema.names:
+                    raise OLMoConfigurationError(f"{path!r} has no {column!r} column")
+                for start_row, offset in offsets_by_file[k]:
+                    message = pa.ipc.read_message(pa.BufferReader(buf.slice(offset)))
+                    batch = pa.ipc.read_record_batch(message, schema)
+                    for j, value in enumerate(batch.column(column).to_pylist()):
+                        yield start_row + j, value
+
     def __getitem__(self, i: int) -> Dict[str, Any]:
         import pyarrow as pa
 

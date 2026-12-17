@@ -7,7 +7,11 @@ import datasets
 import pytest
 from PIL import Image
 
-from olmo_core.data.multimodal.branched_image_text import BranchedImageTextDatasetConfig
+from olmo_core.data.multimodal.branched_image_text import (
+    BranchedImageTextDatasetConfig,
+    fix_sparsetables_html,
+    is_derived_mark_chart_code,
+)
 from olmo_core.data.multimodal.dataset_compat import IndexedArrow, write_batch_index
 from olmo_core.data.multimodal.message_weight import ATTEND_ALL_SUBSEGMENT_ID
 from olmo_core.exceptions import OLMoConfigurationError
@@ -182,3 +186,80 @@ def test_branched_image_text_indexed_arrow_and_raw_bytes_white_bg(tmp_path):
     assert ex_transparent["images"].mean() > ex_black["images"].mean() + 0.5
     joined = "".join(tok.encoded)
     assert "wiki_ocr:" in joined and "Transparent figure." in joined
+
+
+def test_fix_sparsetables_html_and_config_option(tmp_path):
+    broken = (
+        "<table>"
+        '<tr><td colspan="2" rowspan="2">Header</td><td>A</td></tr>'
+        '<tr><td colspan="2"></td><td>B</td></tr>'
+        "<tr><td>1</td><td>2</td><td>3</td></tr>"
+        "</table>"
+    )
+    fixed = fix_sparsetables_html(broken)
+    assert fixed == (
+        "<table>"
+        '<tr><td colspan="2" rowspan="2">Header</td><td>A</td></tr>'
+        "<tr><td>B</td></tr>"
+        "<tr><td>1</td><td>2</td><td>3</td></tr>"
+        "</table>"
+    )
+    # Valid table without 2-D merged cells is untouched.
+    valid = '<table><tr><td rowspan="2">A</td><td>1</td></tr><tr><td>2</td></tr></table>'
+    assert fix_sparsetables_html(valid) == valid
+
+    rows = [{"image": {"bytes": _png_bytes(), "path": None}, "text": broken}]
+    ds_dir = tmp_path / "st_ds"
+    datasets.Dataset.from_list(rows).save_to_disk(str(ds_dir))
+    ds = BranchedImageTextDatasetConfig(
+        dataset_path=str(ds_dir),
+        caption_column="text",
+        style="sparse_table_html",
+        fix_sparsetables_merged_cells=True,
+        max_crops=1,
+    ).build(FakeTokenizer())
+    assert ds._extract_turns(ds._data[0]) == [("sparse_table_html:", fixed)]
+
+
+def test_drop_derived_chart_csv_summary_keeps_code_only_on_derived_marks(tmp_path):
+    assert is_derived_mark_chart_code("g.map(sns.kdeplot, 'x')")
+    assert is_derived_mark_chart_code("sns.swarmplot(data=df, x='a', y='b')")
+    assert is_derived_mark_chart_code("fig = px.violin(df, y='val')")
+    assert is_derived_mark_chart_code("ax.hist(values, bins=20)")
+    assert not is_derived_mark_chart_code("ax.bar(labels, counts)")
+    assert not is_derived_mark_chart_code("sns.lineplot(data=df, x='year', y='sales')")
+
+    rows = [
+        {
+            "id": "kde0",
+            "image": {"bytes": _png_bytes(), "path": None},
+            "branches": [
+                {"style": "chart_csv", "text": "x\n1\n2"},
+                {"style": "chart_code", "text": "import seaborn as sns\nsns.kdeplot(data=df, x='x')"},
+                {"style": "chart_summary", "text": "A KDE plot."},
+            ],
+        },
+        {
+            "id": "bar0",
+            "image": {"bytes": _png_bytes(), "path": None},
+            "branches": [
+                {"style": "chart_csv", "text": "k,v\na,1"},
+                {"style": "chart_code", "text": "import matplotlib.pyplot as plt\nplt.bar(['a'], [1])"},
+                {"style": "chart_summary", "text": "A bar chart."},
+            ],
+        },
+    ]
+    ds_dir = tmp_path / "cn_ds"
+    datasets.Dataset.from_list(rows).save_to_disk(str(ds_dir))
+    ds = BranchedImageTextDatasetConfig(
+        dataset_path=str(ds_dir),
+        branches_column="branches",
+        drop_derived_chart_csv_summary=True,
+        max_crops=1,
+    ).build(FakeTokenizer())
+    assert [p for p, _ in ds._extract_turns(ds._data[0])] == ["chart_code:"]
+    assert [p for p, _ in ds._extract_turns(ds._data[1])] == [
+        "chart_csv:",
+        "chart_code:",
+        "chart_summary:",
+    ]
