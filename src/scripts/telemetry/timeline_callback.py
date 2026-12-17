@@ -647,7 +647,7 @@ class PowerTimelineCallback(Callback):
         if (
             self._fault_step > 0
             and self.step == self._fault_step
-            and event == "mb_bwd_start"
+            and event == "mb_fwd_end"
             and extra.get("mb") == 1
             and get_rank() == self._fault_rank
         ):
