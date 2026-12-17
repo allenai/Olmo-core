@@ -7,7 +7,8 @@ small model's C18 evaluation (H269, Dec 2026) against Molmo2-4B and the Molmo3 s
 
 * **multi-image cut** from 40.8% to 22.6% of the tokens: CoSyn multi-doc x0.38 (it was 37% of the
   image loss, on documents, where C18 already matches Molmo2), correction QA and Mantis LLaVA cut,
-  Mantis NLVR2 and spot-the-diff raised (MuirBench retrieval and difference spotting);
+  Mantis NLVR2 and spot-the-diff raised (MuirBench retrieval and difference spotting), with
+  spot-the-diff held to about 13 passes over its 7.5k rows;
 * **pointing V1 -> V2**: the Molmo2 PixMo-Points / Count / CoSyn-Point / multi-point sources are
   replaced by Molmo3's audited V2 sources plus synthetic GUI points (22.2%). Molmo3's COCO leg is
   segmentation masks, which this model does not train, so it is not used. Its ``stage1_pointing``
@@ -20,7 +21,8 @@ small model's C18 evaluation (H269, Dec 2026) against Molmo2-4B and the Molmo3 s
   traces, the RefSpatial fit yes/no and DoPoints MCQ legs and affordance. Molmo3's multi-turn
   grounding (answers carry its segmentation and depth tokens) and point-to-depth (depth-value
   answers; RefSpatial carried BLINK-Depth in Molmo3's ablations) are not used;
-* **short-answer VQA up** (AI2D, TextVQA, ST-VQA, VQA v2, A-OKVQA, TallyQA), CapQA cut;
+* **short-answer VQA up** (AI2D, TextVQA, ST-VQA, VQA v2, A-OKVQA, TallyQA), CapQA cut; AI2D held
+  to about 9 passes over its 15k rows, the rest of its share on CoSyn diagrams;
 * **stage-1 academic sources restored** at small shares (DVQA, FigureQA, PlotQA, single-image
   CoSyn), in the chat format, although mid-training trained them 1.4-30 times;
 * **OCR replay** (4%): the 12 stage-1 OCR sources in proportion to their mid-training loss
@@ -127,14 +129,14 @@ _BASE_SHARES: Dict[str, float] = {
     "chart_qa_weighted": 1.05,
     "st_qa": 0.9,
     "info_qa": 1.11,
-    "ai2_diagram_v2_mix_transparent": 1.5,
+    "ai2_diagram_v2_mix_transparent": 0.9,  # 15 -> 9 passes over 15k rows
     "dv_qa": 0.1,
     "figure_qa": 0.1,
     "plot_qa": 0.2,
     "cosyn_chart_exp": 0.25,
     "cosyn_document": 0.25,
     "cosyn_table_exp": 0.25,
-    "cosyn_diagram_exp": 0.5,
+    "cosyn_diagram_exp": 1.1,  # takes AI2D's 0.6
     "cosyn_music_exp": 0.1,
     "cosyn_chemical_exp": 0.1,
     # Math / science
@@ -144,8 +146,8 @@ _BASE_SHARES: Dict[str, float] = {
     # Multi-image
     "correction_qa_multi_only_max5": 5.6,
     "mantis_instruct_llava_665k_multi_multi_only": 5.0,
-    "mantis_instruct_nlvr2_multi_only": 3.5,
-    "mantis_instruct_spot-the-diff_multi_only": 1.5,
+    "mantis_instruct_nlvr2_multi_only": 4.2,  # takes spot-the-diff's 0.7
+    "mantis_instruct_spot-the-diff_multi_only": 0.8,  # 24 -> 13 passes over 7.5k rows
     # Pointing / counting (Molmo3 V2)
     "pixmo_points_v2": 10.0,
     "pixmo_count_v2": 3.5,
@@ -537,7 +539,9 @@ def _build_source_config(
             **common,
         )
     if name == "spatial_corpus_v3":
-        from olmo_core.data.multimodal.spatial_corpus_v3 import SpatialCorpusV3DatasetConfig
+        from olmo_core.data.multimodal.spatial_corpus_v3 import (
+            SpatialCorpusV3DatasetConfig,
+        )
 
         return SpatialCorpusV3DatasetConfig(max_sequence_length=max_sequence_length, **common)
     return _pointing_v2_config(name, max_sequence_length=max_sequence_length, **common)
