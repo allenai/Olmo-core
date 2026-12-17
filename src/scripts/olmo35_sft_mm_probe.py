@@ -12,6 +12,8 @@ recipe (``tokenizer.json`` split, think tags promoted) and 65,536-token sequence
 ``--mixture v4`` probes the v4 sources (:mod:`olmo_core.data.multimodal.mixtures.olmo35_sft_mm_v4`)
 through their ``build_source_config``; ``--n`` and ``--n-per-source name=N,...`` set the rows drawn
 per source, and ``--frames-root`` / ``--min-frame-coverage`` reach the EVUD and STAR frame loaders.
+``--variant hires`` builds the v4 sources as the ``hires`` variant (H309); without ``--sources`` it
+probes the high-res sources that have no ``hires`` measurement yet.
 
 It writes ``<out>/probe.json`` (one entry per source) and ``<out>/renders/<source>.txt``.
 """
@@ -40,13 +42,19 @@ def _all_sources():
     return [s.name for g in IMAGE_ONLY_V9_SUBMIXTURES if g.name != "nlp" for s in g.datasets]
 
 
-def _config(name: str, annotation_sampling: str, mixture: str = "v1", frames: dict | None = None):
+def _config(
+    name: str,
+    annotation_sampling: str,
+    mixture: str = "v1",
+    frames: dict | None = None,
+    variant: str = "base",
+):
     if mixture == "v4":
         import dataclasses
 
         from olmo_core.data.multimodal.mixtures import olmo35_sft_mm_v4 as v4
 
-        cfg = v4.build_source_config(name)
+        cfg = v4.build_source_config(name, variant=variant)
         if frames and name in ("evud_frames", "star_frames"):
             cfg = dataclasses.replace(cfg, **frames)
         return cfg
@@ -107,6 +115,7 @@ def probe_source(
     seed: int = SEED,
     frames: dict | None = None,
     tokenizer_path: str | None = None,
+    variant: str = "base",
 ) -> dict:
     from olmo_core.data.multimodal.olmo35_layout import (
         OLMO35_TOKEN_IDS,
@@ -120,7 +129,7 @@ def probe_source(
     image_ids = set(OLMO35_TOKEN_IDS.image_token_ids)
     entry: dict = {"source": name}
     try:
-        dataset = _config(name, annotation_sampling, mixture, frames).build(tokenizer)
+        dataset = _config(name, annotation_sampling, mixture, frames, variant).build(tokenizer)
     except Exception as exc:  # noqa: BLE001
         entry["error"] = f"build: {type(exc).__name__}: {exc}"
         entry["traceback"] = traceback.format_exc()[-2000:]
@@ -182,6 +191,12 @@ def main() -> None:
     parser.add_argument("--annotation-sampling", default="all")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--mixture", choices=("v1", "v4"), default="v1")
+    parser.add_argument(
+        "--variant",
+        choices=("base", "hires"),
+        default="base",
+        help="v4 variant (olmo35_sft_mm_v4.VARIANTS); hires probes the 24-crop draws of H309",
+    )
     parser.add_argument("--n", type=int, default=N_PROBE, help="Rows drawn per source")
     parser.add_argument("--n-per-source", default="", help="name=N,... overrides of --n")
     parser.add_argument("--seed", type=int, default=SEED)
@@ -205,7 +220,7 @@ def main() -> None:
     elif args.mixture == "v4":
         from olmo_core.data.multimodal.mixtures import olmo35_sft_mm_v4 as v4
 
-        names = list(v4.missing_mean_tokens())
+        names = list(v4.missing_mean_tokens(v4.mean_tokens(args.variant)))
     else:
         names = _all_sources()
     results = {}
@@ -221,6 +236,7 @@ def main() -> None:
                 args.seed,
                 frames,
                 args.tokenizer,
+                args.variant,
             ): n
             for n in names
         }

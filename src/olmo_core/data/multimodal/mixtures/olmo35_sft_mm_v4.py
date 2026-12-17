@@ -58,6 +58,11 @@ __all__ = [
     "PENDING_PORT",
     "POINTING_HIGH_RES",
     "HIGH_RES_MAX_CROPS",
+    "DOC_OCR_HIGH_RES",
+    "DOC_OCR_P_HIGH_RES",
+    "VARIANTS",
+    "mean_tokens",
+    "mean_loss_weights",
     "ER_SOURCES",
     "AFFORDANCE_SOURCES",
     "FRAME_SOURCES",
@@ -376,6 +381,58 @@ MEAN_LOSS_WEIGHTS: Dict[str, float] = {
 """Mean summed loss weight per example, same probes and coverage as :data:`MEAN_TOKENS`."""
 
 
+VARIANTS: Tuple[str, ...] = ("base", "hires")
+"""Variants of the v4 mixture. ``base`` is H306's v4; ``hires`` (H309) draws 30% of the examples
+of :data:`DOC_OCR_HIGH_RES` at up to :data:`HIGH_RES_MAX_CROPS` crops, at the same token shares."""
+
+DOC_OCR_P_HIGH_RES = 0.30
+"""``p_high_res`` of the ``hires`` variant on :data:`DOC_OCR_HIGH_RES` (the pointing rate,
+:data:`POINTING_HIGH_RES`, and Rustin's mid-training ``high_res_share``)."""
+
+DOC_OCR_HIGH_RES: Tuple[str, ...] = (
+    *(name for name in SOURCES if GROUPS[name] == "doc_qa"),
+    *OCR_REPLAY,
+)
+"""The document and chart QA sources and the OCR replay: the sources the ``hires`` variant draws
+at high resolution."""
+
+_HIRES_MEAN_TOKENS: Dict[str, float] = {}
+"""Mean tokens per example of :data:`DOC_OCR_HIGH_RES` under the ``hires`` variant
+(``src/scripts/olmo35_sft_mm_probe.py --mixture v4 --variant hires``)."""
+
+_HIRES_MEAN_LOSS_WEIGHTS: Dict[str, float] = {}
+"""Mean summed loss weight per example of :data:`DOC_OCR_HIGH_RES` under the ``hires`` variant,
+same probe as :data:`_HIRES_MEAN_TOKENS`."""
+
+
+def _check_variant(variant: str) -> None:
+    if variant not in VARIANTS:
+        raise ValueError(f"unknown v4 variant {variant!r}; expected one of {VARIANTS}")
+
+
+def mean_tokens(variant: str = "base") -> Dict[str, float]:
+    """Measured mean tokens per example of every source under ``variant``: :data:`MEAN_TOKENS`,
+    with the ``hires`` measurements in place of the base ones for :data:`DOC_OCR_HIGH_RES`. A
+    high-res source without a ``hires`` measurement is left out, so
+    :func:`missing_mean_tokens` reports it."""
+    _check_variant(variant)
+    if variant == "base":
+        return dict(MEAN_TOKENS)
+    out = {n: v for n, v in MEAN_TOKENS.items() if n not in DOC_OCR_HIGH_RES}
+    out.update(_HIRES_MEAN_TOKENS)
+    return out
+
+
+def mean_loss_weights(variant: str = "base") -> Dict[str, float]:
+    """Measured mean summed loss weight per example under ``variant`` (see :func:`mean_tokens`)."""
+    _check_variant(variant)
+    if variant == "base":
+        return dict(MEAN_LOSS_WEIGHTS)
+    out = {n: v for n, v in MEAN_LOSS_WEIGHTS.items() if n not in DOC_OCR_HIGH_RES}
+    out.update(_HIRES_MEAN_LOSS_WEIGHTS)
+    return out
+
+
 def missing_mean_tokens(mean_tokens: Optional[Mapping[str, float]] = None) -> Tuple[str, ...]:
     """The v4 sources with no mean-token measurement in ``mean_tokens`` (default
     :data:`MEAN_TOKENS`)."""
@@ -466,6 +523,7 @@ def build_source_config(
     token_ids: Molmo2TokenIds = OLMO35_TOKEN_IDS,
     max_sequence_length: int = v1.SEQUENCE_LENGTH,
     data_root: Optional[str] = None,
+    variant: str = "base",
 ) -> Config:
     """The config of one v4 source in the ``olmo35`` layout.
 
@@ -476,13 +534,23 @@ def build_source_config(
     :param data_root: Read the sources that have a copy in the v4 data tree from the copy under
         this root (:func:`data_root_overrides`, e.g. :data:`MMSFT_V4_DATA`) instead of their
         original locations. ``None`` keeps each loader's defaults.
+    :param variant: One of :data:`VARIANTS`. ``hires`` sets ``p_high_res`` to
+        :data:`DOC_OCR_P_HIGH_RES` (and ``high_res_max_crops`` to :data:`HIGH_RES_MAX_CROPS` where
+        the config has it) on :data:`DOC_OCR_HIGH_RES`; every other source is built as in ``base``.
 
     :raises KeyError: If ``name`` is not a v4 source.
     :raises NotImplementedError: If the source's loader is not ported yet (:data:`PENDING_PORT`).
     """
+    _check_variant(variant)
     config = _build_source_config(
         name, seed=seed, token_ids=token_ids, max_sequence_length=max_sequence_length
     )
+    if variant == "hires" and name in DOC_OCR_HIGH_RES:
+        if not hasattr(config, "p_high_res"):
+            raise AttributeError(f"{type(config).__name__} has no field 'p_high_res'")
+        setattr(config, "p_high_res", DOC_OCR_P_HIGH_RES)
+        if hasattr(config, "high_res_max_crops"):
+            setattr(config, "high_res_max_crops", HIGH_RES_MAX_CROPS)
     if data_root is not None:
         for field_name, value in data_root_overrides(name, data_root).items():
             if not hasattr(config, field_name):

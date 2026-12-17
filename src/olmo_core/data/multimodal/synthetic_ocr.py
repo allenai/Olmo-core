@@ -87,6 +87,8 @@ def _run_example(
         image,
         [(prompt, text)],
         max_crops=cfg.max_crops,
+        p_high_res=cfg.p_high_res,
+        high_res_max_crops=cfg.high_res_max_crops,
         loss_token_weighting=cfg.loss_token_weighting,
         message_weight=cfg.message_weight,
         token_ids=cfg.token_ids,
@@ -143,6 +145,12 @@ class NvidiaSynthOcrDatasetConfig(Config):
     """The dataset's local copy; ``en/train/*.h5`` is read under it and nothing else."""
 
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that an example's image is cut into up to ``high_res_max_crops`` crops instead
+    of ``max_crops`` (mm_olmo ``override_p_high_res``). At 0 no random draw is made, so examples
+    are unchanged."""
+    high_res_max_crops: int = 24
+    """Crop budget of a high-res draw."""
     max_sequence_length: Optional[int] = None
     """Tail-truncate the built sequence to this many tokens (see
     :func:`~.sft_common.truncate_example`)."""
@@ -345,6 +353,12 @@ class SyntheticReceiptsDatasetConfig(Config):
     by :func:`prepare_synthetic_receipts`."""
 
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that an example's image is cut into up to ``high_res_max_crops`` crops instead
+    of ``max_crops`` (mm_olmo ``override_p_high_res``). At 0 no random draw is made, so examples
+    are unchanged."""
+    high_res_max_crops: int = 24
+    """Crop budget of a high-res draw."""
     max_sequence_length: Optional[int] = None
     """Tail-truncate the built sequence to this many tokens (see
     :func:`~.sft_common.truncate_example`)."""
