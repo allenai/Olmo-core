@@ -430,38 +430,6 @@ _HIRES_MEAN_TOKENS: Dict[str, float] = {
 400 rows per source and 600 for olmOCR; receipt
 ``/weka/oe-training-default/jasonr/mmsft-v4-data/probe-v4-hires/probe.json``)."""
 
-_HIRES_MEAN_LOSS_WEIGHTS: Dict[str, float] = {
-    "ai2_diagram_v2_mix_transparent": 5.3,
-    "chart_qa_weighted": 3.29,
-    "cosyn_chart_exp": 458.63,
-    "cosyn_chemical_exp": 281.32,
-    "cosyn_diagram_exp": 346.1,
-    "cosyn_document": 58.89,
-    "cosyn_music_exp": 269.09,
-    "cosyn_table_exp": 444.87,
-    "doc_qa": 6.58,
-    "dv_qa": 36.65,
-    "figure_qa": 39.57,
-    "info_qa": 4.81,
-    "nvidia_synth_en": 200.38,
-    "olmocr_books": 512.47,
-    "olmocr_documents": 684.23,
-    "olmocr_loc_transcripts": 250.15,
-    "olmocr_national_archives": 276.45,
-    "plot_qa": 836.08,
-    "st_qa": 4.73,
-    "synth_receipts_en": 160.59,
-    "text_rich_chart": 185.72,
-    "text_rich_diagram": 211.4,
-    "text_rich_doc": 268.34,
-    "text_rich_graphic": 163.39,
-    "text_rich_table": 269.87,
-    "text_vqa": 4.69,
-    "textocr": 56.99,
-}
-"""Mean summed loss weight per example of :data:`DOC_OCR_HIGH_RES` under the ``hires`` variant,
-same probe as :data:`_HIRES_MEAN_TOKENS`."""
-
 
 def _check_variant(variant: str) -> None:
     if variant not in VARIANTS:
@@ -482,13 +450,13 @@ def mean_tokens(variant: str = "base") -> Dict[str, float]:
 
 
 def mean_loss_weights(variant: str = "base") -> Dict[str, float]:
-    """Measured mean summed loss weight per example under ``variant`` (see :func:`mean_tokens`)."""
+    """Mean summed loss weight per example under ``variant``: :data:`MEAN_LOSS_WEIGHTS` for every
+    variant. A high-res draw changes an example's image crops, not its answer text, so the loss
+    weight per example is unchanged (the ``hires`` probe reproduces the OCR sources' weights
+    exactly; its readings of the academic sources differ from the 128-row v1 probe by sampling
+    noise only, and are not used so that only the crop draw differs between the variants)."""
     _check_variant(variant)
-    if variant == "base":
-        return dict(MEAN_LOSS_WEIGHTS)
-    out = {n: v for n, v in MEAN_LOSS_WEIGHTS.items() if n not in DOC_OCR_HIGH_RES}
-    out.update(_HIRES_MEAN_LOSS_WEIGHTS)
-    return out
+    return dict(MEAN_LOSS_WEIGHTS)
 
 
 def missing_mean_tokens(mean_tokens: Optional[Mapping[str, float]] = None) -> Tuple[str, ...]:
