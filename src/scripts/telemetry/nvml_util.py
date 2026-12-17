@@ -18,6 +18,11 @@ FIELD_POWER_AVERAGE = ("power_average_mw", N.NVML_FI_DEV_POWER_AVERAGE, POWER_SC
 FIELD_POWER_AVERAGE_MEM = ("power_average_memory_mw", N.NVML_FI_DEV_POWER_AVERAGE, POWER_SCOPE_MEMORY)
 FIELD_ENERGY = ("energy_mj", N.NVML_FI_DEV_TOTAL_ENERGY_CONSUMPTION, 0)
 FIELD_ENERGY_ALT = ("energy_191_mj", getattr(N, "NVML_FI_DEV_ENERGY", 191), 0)
+FIELD_POWER_SMOOTHING_ENABLED = (
+    "power_smoothing_enabled",
+    getattr(N, "NVML_FI_PWR_SMOOTHING_ENABLED", 251),
+    0,
+)
 
 # Accumulated time (ns) during which clocks were held back by each policy. Differencing these
 # gives the exact fraction of an interval spent throttled, with no sampling gaps.
@@ -47,14 +52,12 @@ THROTTLE_FIELDS = [
     ),
 ]
 
+# Slowly changing per-GPU gauges queried in the 2 Hz slow loop.
+# Note: static caps/smoothing flags live in metadata.json, and NVLink/PCIe throughput are read
+# via GPM (removing NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_{TX,RX} with scope=0xFFFFFFFF cuts B300
+# slow-loop NVML lock time from ~100 ms down to ~5 ms).
 SLOW_FIELDS = [
     ("mem_temp_c", N.NVML_FI_DEV_MEMORY_TEMP, 0),
-    ("power_smoothing_enabled", getattr(N, "NVML_FI_PWR_SMOOTHING_ENABLED", 251), 0),
-    ("power_current_limit_mw", N.NVML_FI_DEV_POWER_CURRENT_LIMIT, 0),
-    ("pcie_tx_bytes", N.NVML_FI_DEV_PCIE_COUNT_TX_BYTES, 0),
-    ("pcie_rx_bytes", N.NVML_FI_DEV_PCIE_COUNT_RX_BYTES, 0),
-    ("nvlink_tx_kib", N.NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX, 0xFFFFFFFF),
-    ("nvlink_rx_kib", N.NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX, 0xFFFFFFFF),
     ("pcie_replay_counter", getattr(N, "NVML_FI_DEV_PCIE_REPLAY_COUNTER", 94), 0),
     ("edpp_multiplier", getattr(N, "NVML_FI_DEV_EDPP_MULTIPLIER", 274), 0),
     ("temp_slowdown_tlimit_c", getattr(N, "NVML_FI_DEV_TEMPERATURE_SLOWDOWN_TLIMIT", 194), 0),

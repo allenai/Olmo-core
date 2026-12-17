@@ -32,6 +32,7 @@ finishes), or on SIGTERM, after which a ``DONE`` file is written.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import json
 import multiprocessing as mp
@@ -60,8 +61,11 @@ import nvml_util as U
 # power ('power_average_memory_mw') in 'mid', default fast loop to 10 Hz;
 # 5: add expanded GPM precision/pipe breakdown, pstate/PCIe link/HW power-brake/thermal counters,
 # active-port IB congestion ('port_xmit_wait') + IB error/packet counters + CPU freq + topology,
-# plus Tier 1/2 in-training markers & NCCL Flight Recorder collectives table.
-SCHEMA_VERSION = 5
+# plus Tier 1/2 in-training markers & NCCL Flight Recorder collectives table;
+# 6: split dedicated GPM loop ('gpm-gN', 5-10 Hz) from slimmed 'slow-gN' (drops redundant 100 ms
+# NVLink/PCIe field queries on B300), bump 'mid-gN' to 20 Hz, parallelize IB port reads in 'host'
+# for 50 Hz cadence, and split dedicated 'host_io' (10 Hz Weka procio) from 1 Hz 'host_slow'.
+SCHEMA_VERSION = 6
 
 
 def log(msg: str):
@@ -184,7 +188,7 @@ def _loop_name(kind: str, gpus: list[int]) -> str:
     return f"{kind}-g{gpus[0]}" if len(gpus) == 1 else kind
 
 
-def _run_loop(name: str, hz: float, out_dir: Path, flush_s: float, stop, setup, sample):
+def _run_loop(name: str, hz: float, out_dir: Path, flush_s: float, stop, setup, sample, teardown=None):
     """Generic fixed-rate loop: ``sample(state, writer, t_mono, t_wall)`` is called each tick."""
     period_ns = int(1e9 / hz)
     writer = ChunkWriter(out_dir, name, flush_s)
@@ -214,6 +218,11 @@ def _run_loop(name: str, hz: float, out_dir: Path, flush_s: float, stop, setup, 
             else:
                 next_t = time.monotonic_ns()  # fell behind; don't try to catch up
     finally:
+        if teardown is not None:
+            try:
+                teardown(state)
+            except Exception:  # noqa: BLE001
+                pass
         stats_writer.add(stats.row(name, writer))
         writer.close()
         stats_writer.close()
@@ -382,7 +391,58 @@ def mid_loop(gpus: list[int], hz: float, out_dir: str, flush_s: float, stop):
 
 
 # ----------------------------------------------------------------------------------------------
-# slow loop: GPM activity, utilization, memory, temperatures, byte counters, other throttling
+# gpm loop: dedicated GPU Performance Monitoring (SM/tensor/precision/DRAM-BW/NVLink/PCIe)
+# ----------------------------------------------------------------------------------------------
+
+
+def gpm_loop(gpus: list[int], hz: float, out_dir: str, flush_s: float, stop):
+    import pynvml as N
+
+    def setup():
+        N.nvmlInit()
+        handles = {g: N.nvmlDeviceGetHandleByIndex(g) for g in gpus}
+        gpm = {}
+        for g, h in handles.items():
+            try:
+                gpm[g] = U.GpmReader(h)
+            except N.NVMLError as e:
+                log(f"gpm-g{g}: GPM unavailable ({e}); idling")
+                gpm[g] = None
+        return {"handles": handles, "gpm": gpm}
+
+    def sample(state, writer, t_mono, t_wall):
+        for gpu in state["handles"]:
+            reader = state["gpm"][gpu]
+            if reader is None:
+                continue
+            t = time.monotonic_ns()
+            t0 = t
+            vals = None
+            try:
+                vals = reader.sample()
+            except N.NVMLError:
+                vals = None
+            t1 = time.monotonic_ns()
+            row = {
+                "t_mono_ns": t,
+                "t_wall_ns": t_wall + (t - t_mono),
+                "gpu": gpu,
+                "gpm_calls_ms": (t1 - t0) / 1e6,
+            }
+            for i, (name, _) in enumerate(U.GPM_METRICS):
+                row[name] = None if vals is None else vals[i]
+            writer.add(row)
+
+    def teardown(state):
+        for reader in state["gpm"].values():
+            if reader is not None:
+                reader.close()
+
+    _run_loop(_loop_name("gpm", gpus), hz, Path(out_dir), flush_s, stop, setup, sample, teardown=teardown)
+
+
+# ----------------------------------------------------------------------------------------------
+# slow loop: temperatures, VRAM, mem clock, utilization, EDPp, T_limit, PCIe link/replays
 # ----------------------------------------------------------------------------------------------
 
 
@@ -393,21 +453,12 @@ def slow_loop(gpus: list[int], hz: float, out_dir: str, flush_s: float, stop):
 
     def setup():
         N.nvmlInit()
-        handles = {g: N.nvmlDeviceGetHandleByIndex(g) for g in gpus}
-        gpm = {}
-        for g, h in handles.items():
-            try:
-                gpm[g] = U.GpmReader(h)
-            except N.NVMLError as e:
-                log(f"slow: GPM unavailable on GPU {g}: {e}")
-                gpm[g] = None
-        return {"handles": handles, "gpm": gpm}
+        return {"handles": {g: N.nvmlDeviceGetHandleByIndex(g) for g in gpus}}
 
     def sample(state, writer, t_mono, t_wall):
         for gpu, h in state["handles"].items():
             t = time.monotonic_ns()
             row = {"t_mono_ns": t, "t_wall_ns": t_wall + (t - t_mono), "gpu": gpu}
-            # Per-group call durations, to see which NVML queries are slow under load.
             t0 = time.monotonic_ns()
             for (name, _, _), fv in zip(SLOW_FIELDS, N.nvmlDeviceGetFieldValues(h, ids)):
                 row[name] = U.decode(fv)
@@ -422,19 +473,8 @@ def slow_loop(gpus: list[int], hz: float, out_dir: str, flush_s: float, stop):
             row["pcie_link_gen"] = _safe(N, N.nvmlDeviceGetCurrPcieLinkGeneration, h)
             row["pcie_link_width"] = _safe(N, N.nvmlDeviceGetCurrPcieLinkWidth, h)
             t2 = time.monotonic_ns()
-            reader = state["gpm"][gpu]
-            vals = None
-            if reader is not None:
-                try:
-                    vals = reader.sample()
-                except N.NVMLError:
-                    vals = None
-            for i, (name, _) in enumerate(U.GPM_METRICS):
-                row[name] = None if vals is None else vals[i]
-            t3 = time.monotonic_ns()
             row["fields_call_ms"] = (t1 - t0) / 1e6
             row["device_calls_ms"] = (t2 - t1) / 1e6
-            row["gpm_calls_ms"] = (t3 - t2) / 1e6
             writer.add(row)
 
     _run_loop(_loop_name("slow", gpus), hz, Path(out_dir), flush_s, stop, setup, sample)
@@ -630,34 +670,67 @@ def _masked_sys_mounts() -> list[str]:
         return [line.strip() for line in f if " /sys/" in line and "tmpfs" in line]
 
 
+def _read_sysfs_group(items: list[tuple[str, str]]) -> list[tuple[str, int, int]]:
+    out = []
+    for key, path in items:
+        try:
+            with open(path) as f:
+                val = int(f.read().strip())
+            out.append((key, time.monotonic_ns(), val))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
 def host_loop(hz: float, out_dir: str, flush_s: float, stop):
     """
-    Fast host counters: InfiniBand/RAPL sysfs counters (read first), CPU jiffies, memory,
-    network and disk. Each row carries its own read time (``t_read_mono_ns``) for computing rates.
+    Fast host counters (default 50 Hz): active-port InfiniBand counters read in parallel across
+    ports (so 8 ports finish in ~3-4 ms instead of ~25 ms), RAPL when visible, plus CPU jiffies,
+    memory, network and disk. Each row carries its own read time (``t_read_mono_ns``).
     """
     mem_keys = {"MemTotal", "MemAvailable", "Cached", "Dirty", "Writeback", "Shmem"}
 
     def setup():
-        return {"sysfs": _host_sources()}
+        sysfs = _host_sources()
+        ib_groups_map: dict[str, list[tuple[str, str]]] = {}
+        other_sysfs: list[tuple[str, str]] = []
+        for k, p in sysfs.items():
+            if k.startswith("ib:"):
+                parts = k.split(":")
+                port_key = f"{parts[1]}:{parts[2]}" if len(parts) >= 3 else k
+                ib_groups_map.setdefault(port_key, []).append((k, p))
+            else:
+                other_sysfs.append((k, p))
+        ib_groups = list(ib_groups_map.values())
+        pool = ThreadPoolExecutor(max_workers=min(8, len(ib_groups))) if len(ib_groups) > 1 else None
+        return {"ib_groups": ib_groups, "other_sysfs": other_sysfs, "pool": pool}
 
     def sample(state, writer, t_mono, t_wall):
-        def add(key, value):
+        def add(key, value, t_read: int | None = None):
             writer.add(
                 {
                     "t_mono_ns": t_mono,
                     "t_wall_ns": t_wall,
-                    "t_read_mono_ns": time.monotonic_ns(),
+                    "t_read_mono_ns": time.monotonic_ns() if t_read is None else t_read,
                     "key": key,
                     "value": int(value),
                 }
             )
 
-        for key, path in state["sysfs"].items():
-            try:
-                with open(path) as f:
-                    add(key, f.read().strip())
-            except (OSError, ValueError):
-                pass
+        pool = state["pool"]
+        ib_groups = state["ib_groups"]
+        if pool is not None:
+            futs = [pool.submit(_read_sysfs_group, grp) for grp in ib_groups]
+            for fut in futs:
+                for key, t_r, val in fut.result():
+                    add(key, val, t_r)
+        else:
+            for grp in ib_groups:
+                for key, t_r, val in _read_sysfs_group(grp):
+                    add(key, val, t_r)
+
+        for key, t_r, val in _read_sysfs_group(state["other_sysfs"]):
+            add(key, val, t_r)
         with open("/proc/stat") as f:
             first = f.readline().split()[1:9]
             for name, v in zip(
@@ -694,20 +767,23 @@ def host_loop(hz: float, out_dir: str, flush_s: float, stop):
                 add(f"disk:{dev}:sectors_read", cols[5])
                 add(f"disk:{dev}:sectors_written", cols[9])
 
-    _run_loop("host", hz, Path(out_dir), flush_s, stop, setup, sample)
+    def teardown(state):
+        if state["pool"] is not None:
+            state["pool"].shutdown(wait=False)
+
+    _run_loop("host", hz, Path(out_dir), flush_s, stop, setup, sample, teardown=teardown)
 
 
-def host_slow_loop(hz: float, out_dir: str, flush_s: float, stop):
+def host_io_loop(hz: float, out_dir: str, flush_s: float, stop):
     """
-    Slower host sources, kept out of the fast loop so they can't delay it: summed
-    ``/proc/<pid>/io`` of the training processes (every tick) and hwmon temperatures (every
-    ``hz`` ticks, i.e. 1 Hz).
+    Dedicated training-process Weka/storage I/O loop (default 10 Hz): summed ``/proc/<pid>/io``
+    kept isolated from 1 Hz hwmon/IB-slow sysfs reads so I/O bursts are never stalled.
     """
     io_keys = ("rchar", "wchar", "read_bytes", "write_bytes")
-    temp_every, pid_refresh_every = max(1, int(hz)), max(1, 2 * int(hz))
+    pid_refresh_every = max(1, int(round(2.0 * hz)))
 
     def setup():
-        return {"temps": _temp_sources(), "ib_slow": _ib_slow_sources(), "pids": [], "tick": 0}
+        return {"pids": [], "tick": 0}
 
     def sample(state, writer, t_mono, t_wall):
         def add(key, value):
@@ -725,9 +801,6 @@ def host_slow_loop(hz: float, out_dir: str, flush_s: float, stop):
         state["tick"] += 1
         if tick % pid_refresh_every == 0:
             state["pids"] = _workload_pids()
-        # Cumulative I/O of the training processes, including checkpoint writes to network
-        # filesystems that the container's net/disk counters don't see. Processes that exit drop
-        # out of the sum; take per-interval deltas with that in mind.
         totals = dict.fromkeys(io_keys, 0)
         for pid in state["pids"]:
             try:
@@ -741,23 +814,46 @@ def host_slow_loop(hz: float, out_dir: str, flush_s: float, stop):
         for k, v in totals.items():
             add(f"procio:{k}", v)
         add("procio:num_pids", len(state["pids"]))
-        if tick % temp_every == 0:
-            for key, path in state["temps"].items():
-                try:
-                    with open(path) as f:
-                        add(key, f.read().strip())
-                except (OSError, ValueError):
-                    pass
-            for key, path in state["ib_slow"].items():
-                try:
-                    with open(path) as f:
-                        add(key, f.read().strip())
-                except (OSError, ValueError):
-                    pass
-            freqs = _read_cpufreq_khz()
-            if freqs is not None:
-                add("cpufreq:median_khz", freqs[0])
-                add("cpufreq:max_khz", freqs[1])
+
+    _run_loop("host_io", hz, Path(out_dir), flush_s, stop, setup, sample)
+
+
+def host_slow_loop(hz: float, out_dir: str, flush_s: float, stop):
+    """
+    1 Hz host thermal, IB error/ECN/packet, and CPU frequency counters.
+    """
+
+    def setup():
+        return {"temps": _temp_sources(), "ib_slow": _ib_slow_sources()}
+
+    def sample(state, writer, t_mono, t_wall):
+        def add(key, value):
+            writer.add(
+                {
+                    "t_mono_ns": t_mono,
+                    "t_wall_ns": t_wall,
+                    "t_read_mono_ns": time.monotonic_ns(),
+                    "key": key,
+                    "value": int(value),
+                }
+            )
+
+        for key, path in state["temps"].items():
+            try:
+                with open(path) as f:
+                    add(key, f.read().strip())
+            except (OSError, ValueError):
+                pass
+        for key, path in state["ib_slow"].items():
+            try:
+                with open(path) as f:
+                    add(key, f.read().strip())
+            except (OSError, ValueError):
+                pass
+        freqs = _read_cpufreq_khz()
+        if freqs is not None:
+            add("cpufreq:median_khz", freqs[0])
+            add("cpufreq:max_khz", freqs[1])
 
     _run_loop("host_slow", hz, Path(out_dir), flush_s, stop, setup, sample)
 
@@ -798,7 +894,7 @@ def write_metadata(out_dir: Path, args: argparse.Namespace):
         except N.NVMLError as e:
             g["pci_bus_id"] = f"ERROR: {e}"
         try:
-            g["power_smoothing_enabled"] = U.read_fields(h, [U.SLOW_FIELDS[1]])[0]
+            g["power_smoothing_enabled"] = U.read_fields(h, [U.FIELD_POWER_SMOOTHING_ENABLED])[0]
         except N.NVMLError as e:
             g["power_smoothing_enabled"] = f"ERROR: {e}"
         gpus.append(g)
@@ -832,16 +928,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--stop-file", type=Path, default=None)
-    # NVML calls on B300 cost ~3-5 ms of CPU each and block per GPU, so GPU loops run in one
-    # process per GPU. ``samples`` drains the 50 Hz (20 ms) driver power ring buffer at 2 Hz;
-    # ``fast`` tracks the 100 ms energy counter + 1 s average/instant power at 10 Hz with low
-    # driver lock contention.
+    # NVML calls on B300 block per GPU, so GPU loops run in one process per GPU.
+    # ``samples`` drains the 50 Hz (20 ms) driver power ring buffer at 2 Hz; ``fast`` tracks the
+    # 100 ms energy counter at 10 Hz; ``mid`` tracks SM clocks/throttling/HBM at 20 Hz; ``gpm``
+    # reads dedicated GPM compute/NVLink/DRAM-BW at 5 Hz (10 Hz on H100); ``slow`` tracks 2 Hz
+    # temps/VRAM/EDPp; ``host`` reads parallel IB + /proc at 50 Hz; ``host_io`` reads Weka procio
+    # at 10 Hz; ``host_slow`` reads 1 Hz hwmon temps + IB errors/ECN + cpufreq.
     parser.add_argument("--samples-hz", type=float, default=2.0)
     parser.add_argument("--fast-hz", type=float, default=10.0)
-    parser.add_argument("--mid-hz", type=float, default=10.0)
+    parser.add_argument("--mid-hz", type=float, default=20.0)
+    parser.add_argument("--gpm-hz", type=float, default=5.0)
     parser.add_argument("--slow-hz", type=float, default=2.0)
-    parser.add_argument("--host-hz", type=float, default=20.0)
-    parser.add_argument("--host-slow-hz", type=float, default=4.0)
+    parser.add_argument("--host-hz", type=float, default=50.0)
+    parser.add_argument("--host-io-hz", type=float, default=10.0)
+    parser.add_argument("--host-slow-hz", type=float, default=1.0)
     parser.add_argument("--flush-s", type=float, default=10.0)
     parser.add_argument("--cooldown-s", type=float, default=30.0)
     parser.add_argument("--max-hours", type=float, default=8.0)
@@ -867,17 +967,20 @@ def main():
     N.nvmlInit()
     num_gpus = N.nvmlDeviceGetCount()
     N.nvmlShutdown()
-    procs = [
-        ctx.Process(target=host_loop, args=(args.host_hz, str(out_dir), args.flush_s, stop)),
-        ctx.Process(
-            target=host_slow_loop, args=(args.host_slow_hz, str(out_dir), args.flush_s, stop)
-        ),
-    ]
+    procs = []
+    for target, hz in (
+        (host_loop, args.host_hz),
+        (host_io_loop, args.host_io_hz),
+        (host_slow_loop, args.host_slow_hz),
+    ):
+        if hz > 0:
+            procs.append(ctx.Process(target=target, args=(hz, str(out_dir), args.flush_s, stop)))
     for g in range(num_gpus):
         for target, hz in (
             (samples_loop, args.samples_hz),
             (fast_loop, args.fast_hz),
             (mid_loop, args.mid_hz),
+            (gpm_loop, args.gpm_hz),
             (slow_loop, args.slow_hz),
         ):
             if hz > 0:

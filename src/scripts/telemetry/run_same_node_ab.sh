@@ -7,7 +7,7 @@
 #   bash src/scripts/telemetry/run_same_node_ab.sh kernels  <RUN_PREFIX> [MAX_STEPS]
 set -euo pipefail
 
-SUITE="${1:?expected suite: overhead | kernels}"
+SUITE="${1:?expected suite: overhead | kernels | hires}"
 PREFIX="${2:?expected run prefix}"
 MAX_STEPS="${3:-45}"
 
@@ -25,21 +25,23 @@ run_phase() {
     local loss_impl="$3"
     local dp_type="$4"
     local profiler="$5"
+    local sampler_args="${6:-}"
     local run_id="${PREFIX}-${name}"
     local tel_dir="${OUTPUT_ROOT}/runs/${run_id}/telemetry"
     local host_dir="${tel_dir}/${NODE}"
     local sampler_pid=""
 
     echo "================================================================"
-    echo "[AB] Starting phase=${name} run_id=${run_id} mode=${mode} loss=${loss_impl} dp=${dp_type} steps=${MAX_STEPS} node=${NODE}"
+    echo "[AB] Starting phase=${name} run_id=${run_id} mode=${mode} loss=${loss_impl} dp=${dp_type} steps=${MAX_STEPS} node=${NODE} sampler_args='${sampler_args}'"
     echo "================================================================"
 
     rm -rf "${OUTPUT_ROOT}/runs/${run_id}"
     mkdir -p "${host_dir}"
 
     if [[ "${mode}" != "off" ]]; then
+        # shellcheck disable=SC2086
         nohup setsid python src/scripts/telemetry/power_sampler.py \
-            --out-dir "${host_dir}" --cooldown-s 10 \
+            --out-dir "${host_dir}" --cooldown-s 10 ${sampler_args} \
             > "${host_dir}/sampler.log" 2>&1 &
         sampler_pid=$!
         sleep 6
@@ -105,6 +107,13 @@ elif [[ "${SUITE}" == "kernels" ]]; then
     run_phase "default-hsdp" "full" "default"      "hsdp" "1"
     run_phase "fused-hsdp"   "full" "fused_linear" "hsdp" "1"
     run_phase "fused-ddp"    "full" "fused_linear" "ddp"  "1"
+elif [[ "${SUITE}" == "hires" ]]; then
+    # Same-node A/B comparing off vs Schema 6 balanced (mid=20Hz, gpm=5Hz, host=50Hz, io=10Hz)
+    # vs Schema 6 aggressive (mid=25Hz, gpm=10Hz, host=50Hz, io=20Hz) vs second off control.
+    run_phase "off"             "off"   "default" "hsdp" "0" ""
+    run_phase "mid20-gpm5"      "tier1" "default" "hsdp" "0" "--mid-hz 20 --gpm-hz 5 --slow-hz 2 --host-hz 50 --host-io-hz 10 --host-slow-hz 1"
+    run_phase "mid25-gpm10"     "tier1" "default" "hsdp" "0" "--mid-hz 25 --gpm-hz 10 --slow-hz 2 --host-hz 50 --host-io-hz 20 --host-slow-hz 1"
+    run_phase "off2"            "off"   "default" "hsdp" "0" ""
 else
     echo "Unknown suite: ${SUITE}" >&2
     exit 1

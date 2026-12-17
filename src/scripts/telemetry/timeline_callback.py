@@ -55,6 +55,7 @@ log = logging.getLogger(__name__)
 TELEMETRY_DIR_ENV = "POWER_TELEMETRY_DIR"
 TELEMETRY_MODE_ENV = "POWER_TELEMETRY_MODE"
 SIDECAR_ENV = "POWER_POC_SIDECAR"
+SAMPLER_EXTRA_ARGS_ENV = "POWER_SAMPLER_EXTRA_ARGS"
 FR_INTERVAL_ENV = "POWER_TELEMETRY_FR_INTERVAL"
 FR_RANKS_ENV = "POWER_TELEMETRY_FR_RANKS"
 FR_BUFFER_SIZE_ENV = "POWER_TELEMETRY_FR_BUFFER_SIZE"
@@ -1470,17 +1471,22 @@ class PowerTimelineCallback(Callback):
 # ----------------------------------------------------------------------
 
 
-def sampler_post_setup_cmd(telemetry_dir: str, extra_post_setup: Optional[str] = None) -> str:
+def sampler_post_setup_cmd(
+    telemetry_dir: str,
+    extra_post_setup: Optional[str] = None,
+    sampler_extra_args: str = "",
+) -> str:
     """
     Return a shell command for Beaker ``post_setup`` that installs ``nvidia-ml-py`` and launches
     ``power_sampler.py`` in the background before ``torchrun`` starts.
     """
     host_dir = f"{telemetry_dir}/${{BEAKER_NODE_HOSTNAME:-$(hostname)}}"
+    extra_flag = f" {sampler_extra_args.strip()}" if sampler_extra_args.strip() else ""
     sampler = (
         "pip install -q -U nvidia-ml-py && "
         f'mkdir -p "{host_dir}" && '
         "(nohup setsid python src/scripts/telemetry/power_sampler.py "
-        f'--out-dir "{host_dir}" > "{host_dir}/sampler.log" 2>&1 &) && '
+        f'--out-dir "{host_dir}"{extra_flag} > "{host_dir}/sampler.log" 2>&1 &) && '
         f'sleep 10 && tail -n 5 "{host_dir}/sampler.log"'
     )
     if extra_post_setup:
@@ -1531,4 +1537,5 @@ def configure_launch_telemetry(
         env.pop("TORCH_NCCL_ENABLE_TIMING", None)
     launch.env_vars = list(env.values())
     if sidecar:
-        launch.post_setup = sampler_post_setup_cmd(telemetry_dir, launch.post_setup)
+        extra_args = os.environ.get(SAMPLER_EXTRA_ARGS_ENV, "")
+        launch.post_setup = sampler_post_setup_cmd(telemetry_dir, launch.post_setup, extra_args)
