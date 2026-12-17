@@ -59,8 +59,10 @@ SAMPLER_EXTRA_ARGS_ENV = "POWER_SAMPLER_EXTRA_ARGS"
 FR_INTERVAL_ENV = "POWER_TELEMETRY_FR_INTERVAL"
 FR_RANKS_ENV = "POWER_TELEMETRY_FR_RANKS"
 FR_BUFFER_SIZE_ENV = "POWER_TELEMETRY_FR_BUFFER_SIZE"
+FAULT_STEP_ENV = "POWER_TELEMETRY_FAULT_STEP"
+FAULT_RANK_ENV = "POWER_TELEMETRY_FAULT_RANK"
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _DTYPE_BYTES = {
     "Bool": 1,
@@ -602,6 +604,8 @@ class PowerTimelineCallback(Callback):
     _fr_writer = None
     _fr_enabled = False
     _active = True
+    _fault_step = 0
+    _fault_rank = 8
 
     def _host_dir(self) -> Optional[Path]:
         base = os.environ.get(TELEMETRY_DIR_ENV)
@@ -640,6 +644,30 @@ class PowerTimelineCallback(Callback):
                 ev.record()
                 self._pending.append((row, ev, self._anchor, self._anchor_mono_ns))
             self._rows.append(row)
+        if (
+            self._fault_step > 0
+            and self.step == self._fault_step
+            and event == "mb_bwd_start"
+            and extra.get("mb") == 1
+            and get_rank() == self._fault_rank
+        ):
+            # Controlled mid-step worker fault injection for emergency load-shed testing.
+            self._resolve(block=False)
+            self._flush()
+            if self._path is not None:
+                fault_row = {
+                    "step": self.step,
+                    "event": "fault_injected",
+                    "label": "sigkill_simulated",
+                    "rank": get_rank(),
+                    "host_mono_ns": time.monotonic_ns(),
+                    "host_wall_ns": time.time_ns(),
+                }
+                with open(self._path, "a") as f:
+                    f.write(json.dumps(fault_row) + "\n")
+                    f.flush()
+                    os.fsync(f.fileno())
+            os._exit(137)
 
     def _resolve(self, block: bool = False):
         if self._pending is None:
@@ -1305,6 +1333,8 @@ class PowerTimelineCallback(Callback):
         self._in_train_mb = None
         self._in_direct_ckpt = False
         self._in_reshuffle = False
+        self._fault_step = int(os.environ.get(FAULT_STEP_ENV, "0"))
+        self._fault_rank = int(os.environ.get(FAULT_RANK_ENV, "8"))
         fr_buf = os.environ.get("TORCH_FR_BUFFER_SIZE") or os.environ.get(
             "TORCH_NCCL_TRACE_BUFFER_SIZE", "0"
         )

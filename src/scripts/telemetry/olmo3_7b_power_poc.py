@@ -111,6 +111,9 @@ BEAKER_IMAGE_ENV = "POWER_POC_BEAKER_IMAGE"
 PROFILER_ENV = "POWER_POC_PROFILER"
 WANDB_ENV = "POWER_POC_WANDB"
 RANK_MB_SEQS_ENV = "POWER_POC_RANK_MB_SEQS"
+GLOBAL_BATCH_SEQS_ENV = "POWER_POC_GLOBAL_BATCH_SEQS"
+RESUME_ENV = "POWER_POC_RESUME"
+LOAD_CHECKPOINT_ENV = "POWER_POC_LOAD_CHECKPOINT"
 
 NUM_NODES = int(os.environ.get(NUM_NODES_ENV, "1"))
 SAVE_ASYNC = os.environ.get(SAVE_ASYNC_ENV, "0") == "1"
@@ -124,10 +127,12 @@ DP_TYPE = os.environ.get(DP_TYPE_ENV, "hsdp").strip().lower()
 ATTN_BACKEND = os.environ.get(ATTN_BACKEND_ENV, "flash_4").strip().lower()
 PROFILER_ENABLED = os.environ.get(PROFILER_ENV, "1") != "0"
 WANDB_ENABLED = os.environ.get(WANDB_ENV, "1") != "0"
+RESUME_RUN = os.environ.get(RESUME_ENV, "0") == "1"
 
 SEQUENCE_LENGTH = 8192
-# 16 sequences per GPU per step (128 sequences, ~1M tokens, per 8-GPU node).
-GLOBAL_BATCH_SIZE = 128 * NUM_NODES * SEQUENCE_LENGTH
+# 16 sequences per GPU per step (128 sequences, ~1M tokens, per 8-GPU node) unless overridden.
+GLOBAL_BATCH_SEQS = int(os.environ.get(GLOBAL_BATCH_SEQS_ENV, str(128 * NUM_NODES)))
+GLOBAL_BATCH_SIZE = GLOBAL_BATCH_SEQS * SEQUENCE_LENGTH
 # 4 sequences per microbatch -> 4 microbatches per step on B300 (override to 2 on H100 if needed).
 RANK_MICROBATCH_SEQUENCES = int(os.environ.get(RANK_MB_SEQS_ENV, "4"))
 LR = 1e-4
@@ -231,8 +236,16 @@ def build_data_components(common: CommonComponents) -> DataComponents:
 def build_trainer_config(common: CommonComponents) -> TrainerConfig:
     cancel_check_interval = 10
     run_dir = f"{OUTPUT_ROOT}/runs/{common.run_name}"
-    load_path = None if os.environ.get("POWER_POC_LOAD_CHECKPOINT", "1") == "0" else LOAD_PATH
-    load_strategy = LoadStrategy.never if load_path is None else LoadStrategy.always
+    if RESUME_RUN:
+        load_path = None
+        load_strategy = LoadStrategy.if_available
+        load_trainer_state = True
+        load_optim_state = True
+    else:
+        load_path = None if os.environ.get(LOAD_CHECKPOINT_ENV, "1") == "0" else LOAD_PATH
+        load_strategy = LoadStrategy.never if load_path is None else LoadStrategy.always
+        load_trainer_state = False
+        load_optim_state = False
 
     trainer = (
         TrainerConfig(
@@ -241,8 +254,8 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             save_overwrite=True,
             load_path=load_path,
             load_strategy=load_strategy,
-            load_trainer_state=False,
-            load_optim_state=False,
+            load_trainer_state=load_trainer_state,
+            load_optim_state=load_optim_state,
             no_checkpoints=False,
             metrics_collect_interval=10,
             cancel_check_interval=cancel_check_interval,
@@ -369,6 +382,9 @@ def finalize_config(config: ExperimentConfig):
         (PROFILER_ENV, "1" if PROFILER_ENABLED else "0"),
         (WANDB_ENV, "1" if WANDB_ENABLED else "0"),
         (RANK_MB_SEQS_ENV, str(RANK_MICROBATCH_SEQUENCES)),
+        (GLOBAL_BATCH_SEQS_ENV, str(GLOBAL_BATCH_SEQS)),
+        (RESUME_ENV, "1" if RESUME_RUN else "0"),
+        (LOAD_CHECKPOINT_ENV, os.environ.get(LOAD_CHECKPOINT_ENV, "1")),
     ):
         env[k] = BeakerEnvVar(name=k, value=v)
     config.launch.env_vars = list(env.values())
