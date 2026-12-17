@@ -149,6 +149,58 @@ def test_melt_and_truncate_batch_with_doc_lens(op: str, target_sequence_length: 
     assert new_batch["doc_lens"].dtype == batch["doc_lens"].dtype
 
 
+def test_melt_and_truncate_batch_with_padded_doc_lens():
+    # The collator right-pads shorter instances without adding the padding to `doc_lens`, so
+    # those tokens must not be turned into documents.
+    batch = DataCollator(pad_token_id=0)(
+        [
+            {"input_ids": torch.arange(1, 9), "doc_lens": torch.tensor([3, 3, 2])},
+            {"input_ids": torch.arange(1, 5), "doc_lens": torch.tensor([3, 1])},
+        ]
+    )
+    assert batch["doc_lens"].tolist() == [[3, 3, 2], [3, 1, 0]]
+
+    melted = melt_batch(batch, 4)
+    assert melted["doc_lens"].tolist() == [[3, 1], [2, 2], [3, 1], [0, 0]]
+    assert melted["max_doc_lens"] == [3, 2, 3, 0]
+
+    truncated = truncate_batch(batch, 6)
+    assert truncated["doc_lens"].tolist() == [[3, 3], [3, 1]]
+    assert truncated["max_doc_lens"] == [3, 3]
+
+    no_docs = {
+        "input_ids": torch.zeros(1, 4, dtype=torch.long),
+        "doc_lens": torch.zeros(1, 2, dtype=torch.long),
+    }
+    assert melt_batch(no_docs, 2)["doc_lens"].shape == (2, 0)
+    assert truncate_batch(no_docs, 2)["doc_lens"].shape == (1, 0)
+
+
+@pytest.mark.parametrize("op", [melt_batch, truncate_batch])
+def test_melt_and_truncate_empty_batch_with_doc_lens(op):
+    batch = {
+        "input_ids": torch.zeros(0, 4, dtype=torch.long),
+        "doc_lens": torch.zeros(0, 2, dtype=torch.int32),
+        "max_doc_lens": [],
+    }
+    new_batch = op(batch, 2)
+    assert new_batch["input_ids"].shape == (0, 2)
+    assert new_batch["doc_lens"].shape[0] == 0
+    assert new_batch["max_doc_lens"] == []
+
+
+@pytest.mark.parametrize("op", [melt_batch, truncate_batch])
+def test_melt_and_truncate_batch_keeps_max_doc_lens_none(op):
+    batch = {
+        "input_ids": torch.arange(8).reshape(2, 4),
+        "doc_lens": torch.tensor([[2, 2], [4, 0]]),
+        "max_doc_lens": None,
+    }
+    new_batch = op(batch, 2)
+    assert new_batch["max_doc_lens"] is None
+    assert "max_doc_lens" not in op({k: v for k, v in batch.items() if k != "max_doc_lens"}, 2)
+
+
 def test_get_document_lengths():
     eos_token_id = 50279
 
