@@ -21,6 +21,7 @@ class SlicedInstanceSource(InstanceSource):
         *,
         seed: Optional[int] = None,
         work_dir: PathOrStr,
+        fingerprint_version: int = 1,
     ):
         super().__init__(
             work_dir=work_dir,
@@ -31,6 +32,7 @@ class SlicedInstanceSource(InstanceSource):
         self._source = source
         self._slice = source_slice
         self._seed = resolve_seed(seed)
+        self._fingerprint_version = fingerprint_version
         self._sliced_indices = build_global_indices(
             len(source),
             sequence_length=self.sequence_length,
@@ -75,6 +77,9 @@ class SlicedInstanceSource(InstanceSource):
                 f"source={self.source.fingerprint},"
             ).encode()
         )
+        if self._fingerprint_version != 1:
+            # Only hashed when set so that existing fingerprints stay the same.
+            sha256_hash.update(f"fingerprint_version={self._fingerprint_version},".encode())
         return sha256_hash.hexdigest()
 
     def __len__(self) -> int:

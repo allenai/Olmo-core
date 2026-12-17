@@ -337,13 +337,29 @@ class SplitInstanceSourceConfig(InstanceSourceConfig):
         from .sliced_instance_source import SlicedInstanceSource
 
         source = self.source.build(work_dir)
-        split_idx = int(self.ratio * len(source))
+        # Split on a multiple of the chunk size (``max_sequence_length // sequence_length``), like
+        # :meth:`InstanceSource.split()`, so that both splits contain whole chunks and select the
+        # same tokens regardless of ``sequence_length`` when ``max_sequence_length`` is fixed.
+        chunk_size = source.max_sequence_length // source.sequence_length
+        num_chunks = len(source) // chunk_size
+        split_idx = int(self.ratio * num_chunks) * chunk_size
         seed = resolve_seed(self.seed)
         if self.idx == 0:
             return SlicedInstanceSource(source, slice(0, split_idx), seed=seed, work_dir=work_dir)
         elif self.idx == 1:
+            # Before splits were chunk-aligned the second split started at ``int(ratio * len(source))``,
+            # which falls inside a chunk when ``ratio * num_chunks`` isn't a whole number (and
+            # ``sequence_length < max_sequence_length``). The second split then held different
+            # instances under the same fingerprint, since the fingerprint floors the slice start to
+            # whole chunks. Version the fingerprint in that case so checkpoints from the old split
+            # can't resume on the new one. This doesn't depend on ``sequence_length``, so the
+            # fingerprint still stays the same across sequence lengths.
             return SlicedInstanceSource(
-                source, slice(split_idx, None), seed=seed, work_dir=work_dir
+                source,
+                slice(split_idx, None),
+                seed=seed,
+                work_dir=work_dir,
+                fingerprint_version=1 if self.ratio * num_chunks == split_idx // chunk_size else 2,
             )
         else:
             raise ValueError(f"Invalid split index: {self.idx}")
