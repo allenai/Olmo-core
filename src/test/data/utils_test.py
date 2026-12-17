@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import torch
 
+from olmo_core.data.collator import DataCollator
 from olmo_core.data.utils import (
     InstancePacker,
     SegmentTree,
@@ -17,6 +18,7 @@ from olmo_core.data.utils import (
     melt_batch,
     pack_documents_into_instances,
     segment_documents_into_instances,
+    truncate_batch,
     write_document_indices,
 )
 
@@ -95,6 +97,108 @@ def test_melt_batch():
     assert new_batch["input_ids"].shape == (6, 4)
     assert new_batch["index"].tolist() == [0, 0, 0, 1, 1, 1]
     assert new_batch["metadata"] == [{"path": "x"}] * 3 + [{"path": "y"}] * 3
+
+
+def _doc_masked_batch(rows, eos_token_id: int):
+    collator = DataCollator(pad_token_id=eos_token_id)
+    return collator(
+        [
+            {
+                "input_ids": torch.tensor(row),
+                "doc_lens": get_document_lengths(torch.tensor(row), eos_token_id),
+                "index": i,
+            }
+            for i, row in enumerate(rows)
+        ]
+    )
+
+
+def _expected_doc_lens(input_ids: torch.Tensor, eos_token_id: int):
+    return [
+        [n for n in get_document_lengths(row, eos_token_id).tolist() if n > 0] for row in input_ids
+    ]
+
+
+@pytest.mark.parametrize("target_sequence_length", [2, 4, 6])
+@pytest.mark.parametrize("op", ["melt", "truncate"])
+def test_melt_and_truncate_batch_with_doc_lens(op: str, target_sequence_length: int):
+    eos = 0
+    rows = [
+        [1, 2, 3, 0, 4, 5, 6, 7, 8, 9, 0, 1],
+        [1, 0, 2, 0, 3, 4, 0, 5, 6, 7, 8, 0],
+    ]
+    batch = _doc_masked_batch(rows, eos)
+    assert batch["doc_lens"].shape[1] != 12
+
+    if op == "melt":
+        new_batch = melt_batch(batch, target_sequence_length)
+    else:
+        new_batch = truncate_batch(batch, target_sequence_length)
+
+    input_ids = new_batch["input_ids"]
+    assert input_ids.shape[1] == target_sequence_length
+    num_instances = input_ids.shape[0]
+    assert new_batch["doc_lens"].shape[0] == num_instances
+
+    # The new document lengths must describe the new instances exactly, as if they'd been
+    # computed from the new instances directly.
+    actual = [[n for n in row if n > 0] for row in new_batch["doc_lens"].tolist()]
+    assert actual == _expected_doc_lens(input_ids, eos)
+    assert all(sum(row) == target_sequence_length for row in actual)
+    assert new_batch["max_doc_lens"] == [max(row) for row in actual]
+    assert new_batch["doc_lens"].dtype == batch["doc_lens"].dtype
+
+
+def test_melt_and_truncate_batch_with_padded_doc_lens():
+    # The collator right-pads shorter instances without adding the padding to `doc_lens`, so
+    # those tokens must not be turned into documents.
+    batch = DataCollator(pad_token_id=0)(
+        [
+            {"input_ids": torch.arange(1, 9), "doc_lens": torch.tensor([3, 3, 2])},
+            {"input_ids": torch.arange(1, 5), "doc_lens": torch.tensor([3, 1])},
+        ]
+    )
+    assert batch["doc_lens"].tolist() == [[3, 3, 2], [3, 1, 0]]
+
+    melted = melt_batch(batch, 4)
+    assert melted["doc_lens"].tolist() == [[3, 1], [2, 2], [3, 1], [0, 0]]
+    assert melted["max_doc_lens"] == [3, 2, 3, 0]
+
+    truncated = truncate_batch(batch, 6)
+    assert truncated["doc_lens"].tolist() == [[3, 3], [3, 1]]
+    assert truncated["max_doc_lens"] == [3, 3]
+
+    no_docs = {
+        "input_ids": torch.zeros(1, 4, dtype=torch.long),
+        "doc_lens": torch.zeros(1, 2, dtype=torch.long),
+    }
+    assert melt_batch(no_docs, 2)["doc_lens"].shape == (2, 0)
+    assert truncate_batch(no_docs, 2)["doc_lens"].shape == (1, 0)
+
+
+@pytest.mark.parametrize("op", [melt_batch, truncate_batch])
+def test_melt_and_truncate_empty_batch_with_doc_lens(op):
+    batch = {
+        "input_ids": torch.zeros(0, 4, dtype=torch.long),
+        "doc_lens": torch.zeros(0, 2, dtype=torch.int32),
+        "max_doc_lens": [],
+    }
+    new_batch = op(batch, 2)
+    assert new_batch["input_ids"].shape == (0, 2)
+    assert new_batch["doc_lens"].shape[0] == 0
+    assert new_batch["max_doc_lens"] == []
+
+
+@pytest.mark.parametrize("op", [melt_batch, truncate_batch])
+def test_melt_and_truncate_batch_keeps_max_doc_lens_none(op):
+    batch = {
+        "input_ids": torch.arange(8).reshape(2, 4),
+        "doc_lens": torch.tensor([[2, 2], [4, 0]]),
+        "max_doc_lens": None,
+    }
+    new_batch = op(batch, 2)
+    assert new_batch["max_doc_lens"] is None
+    assert "max_doc_lens" not in op({k: v for k, v in batch.items() if k != "max_doc_lens"}, 2)
 
 
 def test_get_document_lengths():
