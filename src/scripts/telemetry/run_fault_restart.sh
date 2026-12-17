@@ -31,7 +31,7 @@ export POWER_POC_SIDECAR="0"
 export POWER_POC_NUM_NODES="2"
 export POWER_POC_LOAD_CHECKPOINT="0"
 export POWER_POC_GLOBAL_BATCH_SEQS="128"
-export POWER_POC_RANK_MB_SEQS="2"
+export POWER_POC_RANK_MB_SEQS="1"
 export POWER_POC_ATTN_BACKEND="${POWER_POC_ATTN_BACKEND:-flash_2}"
 export POWER_POC_LOSS_IMPL="${POWER_POC_LOSS_IMPL:-fused_linear}"
 export POWER_POC_PROFILER="0"
@@ -66,10 +66,11 @@ HOST_DIR="${HOST_DIR}" P1_RC="${P1_RC}" python -c '
 import json, os, time
 rank = int(os.environ.get("BEAKER_REPLICA_RANK", "0")) * 8
 path = os.path.join(os.environ["HOST_DIR"], "timeline", f"rank{rank}.jsonl")
+rc = os.environ.get("P1_RC", "?")
 row = {
     "step": 14,
     "event": "fault_idle_start",
-    "label": f"phase1_exit_rc_{os.environ.get(\"P1_RC\", \"?\")}",
+    "label": f"phase1_exit_rc_{rc}",
     "host_mono_ns": time.monotonic_ns(),
     "host_wall_ns": time.time_ns(),
 }

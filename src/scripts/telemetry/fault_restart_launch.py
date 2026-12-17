@@ -18,7 +18,8 @@ if _SCRIPT_DIR not in sys.path:
 
 from timeline_callback import configure_launch_telemetry
 
-from olmo_core.launch.beaker import BeakerEnvVar, BeakerLaunchConfig, BeakerWekaBucket
+from olmo_core.internal.common import get_beaker_username
+from olmo_core.launch.beaker import BeakerEnvSecret, BeakerEnvVar, BeakerLaunchConfig, BeakerWekaBucket
 
 OUTPUT_ROOT = "/weka/oe-adapt-default/jacobm/olmo-energy-data"
 WORKSPACE = "ai2/olmo3p5-training"
@@ -62,6 +63,13 @@ def main():
             BeakerEnvVar(name="OMP_NUM_THREADS", value="8"),
             BeakerEnvVar(name="POWER_POC_ATTN_BACKEND", value="flash_2" if is_jupiter else "flash_4"),
             BeakerEnvVar(name="POWER_POC_LOSS_IMPL", value="fused_linear" if is_jupiter else "default"),
+        ],
+        env_secrets=[
+            BeakerEnvSecret(
+                name="BEAKER_TOKEN",
+                secret=f"{(get_beaker_username() or 'jacobm').lower()}_BEAKER_TOKEN",
+                required=True,
+            ),
         ],
     )
     configure_launch_telemetry(launch, telemetry_dir, mode="tier1")
