@@ -391,7 +391,10 @@ class TorchAttentionBackend(AttentionBackend):
                 base = torch.ones(q.shape[1], k.shape[1], device=q.device, dtype=torch.bool).tril()
             attn_mask = base & and_mask.to(device=q.device, dtype=torch.bool)
 
-        if any(
+        # An `and_mask` already isolates the documents (hybrid recurrent + attention LMs pass
+        # it together with the `cu_doc_lens` their recurrent layers need), so the document
+        # lengths are then redundant here; without one they are unsupported.
+        if and_mask is None and any(
             opt is not None
             for opt in (
                 cu_doc_lens,
@@ -643,6 +646,7 @@ class FlexAttentionBackend(AttentionBackend):
         subsegment_ids: Optional[torch.Tensor],
         seg_code: Optional[torch.Tensor],
         example_id: Optional[torch.Tensor],
+        image_span_id: Optional[torch.Tensor] = None,
     ):
         ws_left, ws_right = self.window_size
         has_window = self.window_size != (-1, -1)
@@ -661,6 +665,12 @@ class FlexAttentionBackend(AttentionBackend):
             # `(causal | or_mask) & and_mask` from TorchAttentionBackend.
             if is_image is not None:
                 allow = allow | (is_image[b, q_idx] & is_image[b, kv_idx])
+            if image_span_id is not None:
+                # Bidirectional within each image span only (span id 0 = text).
+                allow = allow | (
+                    (image_span_id[b, q_idx] > 0)
+                    & (image_span_id[b, q_idx] == image_span_id[b, kv_idx])
+                )
             if subsegment_ids is not None:
                 allow = allow & (subsegment_ids[b, q_idx] <= subsegment_ids[b, kv_idx])
             elif seg_code is not None:
@@ -681,19 +691,26 @@ class FlexAttentionBackend(AttentionBackend):
         subsegment_ids: Optional[torch.Tensor] = None,
         example_id: Optional[torch.Tensor] = None,
         window_size: Tuple[int, int] = (-1, -1),
+        image_span_id: Optional[torch.Tensor] = None,
     ):
         """Build a :class:`~torch.nn.attention.flex_attention.BlockMask` from O(S) vectors.
 
         Call once per forward (before the vision encoder) and reuse across all attention
         layers — matching mm_olmo's ``build_block_mask`` timing and avoiding a peak when
         ViT activations are already resident.
+
+        ``is_image`` makes every image token of a row attend to every other; ``image_span_id``
+        (``(B, S)``, ``0`` for text, ``1, 2, ...`` per image span) makes image tokens attend
+        bidirectionally only within their own span.
         """
         from torch.nn.attention.flex_attention import create_block_mask
 
         helper = FlexAttentionBackend(
             head_dim=1, n_heads=1, n_kv_heads=1, scale=1.0, window_size=window_size
         )
-        mask_mod = helper._build_mask_mod(is_image, subsegment_ids, None, example_id)
+        mask_mod = helper._build_mask_mod(
+            is_image, subsegment_ids, None, example_id, image_span_id=image_span_id
+        )
         return create_block_mask(mask_mod, B=B, H=None, Q_LEN=S, KV_LEN=S, device=device)
 
     def forward(

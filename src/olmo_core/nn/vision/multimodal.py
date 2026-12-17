@@ -137,6 +137,25 @@ class MultimodalLMConfig(Config):
     an attention LM keeps the mask path.
     """
 
+    bidirectional_image_attention: bool = False
+    """
+    Let the tokens of each image attend to each other bidirectionally in the softmax-attention
+    layers: a query on an image token also sees the later tokens of its own image span (one
+    span = one contiguous run of non-zero ``token_type_ids`` within one packed example, see
+    :func:`image_span_ids_from_token_types`). Text tokens stay causal.
+
+    With document boundaries (hybrid LMs whose recurrent mixers, e.g. Kimi Delta Attention,
+    take ``doc_lens``), this gives the attention layers dense ``or_mask``/``and_mask`` masks
+    for batches that hold image tokens, while the recurrent layers keep their boundaries and
+    stay causal; it then needs the ``"torch"`` attention backend. Without document
+    boundaries, it replaces the legacy all-image-token mask (every image token of an example
+    sees every other) with per-image spans.
+
+    ``False`` (default) keeps the forward exactly as before: image tokens are causal in
+    document mode and use the legacy all-image-token mask otherwise. Recorded in checkpoint
+    configs so that evaluation can match the training attention pattern.
+    """
+
     loss_chunk_size: int = 4096
     """
     Tokens scored per chunk by the OLMoDDP model's weighted loss, so that a micro-batch's
@@ -446,7 +465,9 @@ class MultimodalLM(nn.Module):
         (``cu_doc_lens``), and the attention layers of such language models take the same
         boundaries through their variable-length kernels. When any LM block uses such a mixer,
         :meth:`forward` derives one document per packed example from ``example_ids`` and sends no
-        masks or positions. Image tokens are then causal like text.
+        masks or positions. Image tokens are then causal like text, unless
+        :attr:`MultimodalLMConfig.bidirectional_image_attention` is set, in which case the
+        attention layers (only) also get dense per-image-span masks.
         """
         if self._document_mode is None:
             self._document_mode = self.has_recurrent_mixers()
@@ -937,6 +958,18 @@ class MultimodalLM(nn.Module):
             # sequence is one causal stream, so nothing is masked, bounded or positioned.
             subsegment_ids = position_ids = example_ids = token_type_ids = None
 
+        # Per-image bidirectional spans (opt-in). In document mode only the attention layers
+        # get masks, and only for batches that hold image tokens, so text-only batches keep
+        # the plain document-boundary path.
+        image_span_ids: Optional[torch.Tensor] = None
+        if self.cfg.bidirectional_image_attention and token_type_ids is not None:
+            image_type_ids = token_type_ids.to(device)
+            if not document_mode or bool((image_type_ids != 0).any()):
+                image_span_ids = image_span_ids_from_token_types(
+                    image_type_ids, example_ids.to(device) if example_ids is not None else None
+                )
+        document_image_masks = document_mode and image_span_ids is not None
+
         # Choose the mask representation from the LM's actual attention backend (not the
         # environment), so a mismatched OLMO2_FLEX_ATTN can never silently drop the masks.
         from olmo_core.nn.attention.backend import FlexAttentionBackend
@@ -959,13 +992,32 @@ class MultimodalLM(nn.Module):
                 "mutually exclusive, so the non-flex blocks would silently lose packed-example "
                 "isolation and bidirectional image attention."
             )
+        if document_image_masks:
+            from olmo_core.nn.attention.backend import TorchAttentionBackend
+
+            if not backends or not all(isinstance(b, TorchAttentionBackend) for b in backends):
+                raise OLMoConfigurationError(
+                    "`bidirectional_image_attention` with document boundaries (recurrent-mixer "
+                    "LMs) needs the 'torch' attention backend in every attention layer, which "
+                    "takes the dense image-span masks alongside the recurrent layers' document "
+                    f"boundaries; got {sorted({type(b).__name__ for b in backends})}."
+                )
+            if any(b.window_size != (-1, -1) or b.cp_enabled for b in backends):
+                raise OLMoConfigurationError(
+                    "`bidirectional_image_attention` with document boundaries does not support "
+                    "sliding-window attention or context parallelism."
+                )
         or_mask: Optional[torch.Tensor] = None
         and_mask: Optional[torch.Tensor] = None
         flex_attn_block_mask = None
         flex_mask_kwargs: Optional[dict] = None
         if use_flex_attn:
             B, S = input_ids.shape
-            flex_is_image = token_type_ids.to(device) != 0 if token_type_ids is not None else None
+            flex_is_image = (
+                token_type_ids.to(device) != 0
+                if token_type_ids is not None and image_span_ids is None
+                else None
+            )
             flex_subseg = subsegment_ids.to(device) if subsegment_ids is not None else None
             flex_eid = example_ids.to(device) if example_ids is not None else None
             flex_mask_kwargs = dict(
@@ -976,6 +1028,8 @@ class MultimodalLM(nn.Module):
                 subsegment_ids=flex_subseg,
                 example_id=flex_eid,
             )
+            if image_span_ids is not None:
+                flex_mask_kwargs["image_span_id"] = image_span_ids
 
         # Compute LM token embeddings with any configured scale / norm. We embed here
         # (rather than inside ``self.lm``) so image features can be spliced in below.
@@ -1060,9 +1114,21 @@ class MultimodalLM(nn.Module):
                 **flex_mask_kwargs
             )
 
-        if not use_flex_attn and not document_mode:
+        if document_image_masks:
+            # Hybrid LM with per-image spans: the attention layers get `(causal | same span)
+            # & same document`, the documents being exactly the `doc_lens` the recurrent
+            # layers take (an `and_mask` makes the torch backend skip `cu_doc_lens`).
+            assert image_span_ids is not None
+            or_mask = image_span_attention_mask(image_span_ids)
+            documents = segment_ids_from_example_ids(
+                example_ids.to(device) if example_ids is not None else torch.zeros_like(input_ids)
+            )
+            and_mask = (documents[:, :, None] == documents[:, None, :]).unsqueeze(1)
+        elif not use_flex_attn and not document_mode:
             # Dense (B, S, S) masks for the torch SDPA backend only.
-            if token_type_ids is not None:
+            if image_span_ids is not None:
+                or_mask = image_span_attention_mask(image_span_ids)
+            elif token_type_ids is not None:
                 is_image = token_type_ids.to(device) != 0  # (B, S)
                 or_mask = (is_image[:, :, None] & is_image[:, None, :]).unsqueeze(1)
 
@@ -1129,6 +1195,46 @@ def _crop_counts(pooled_patches_idx: torch.Tensor, n_patches: int) -> List[int]:
     """
     max_idx = pooled_patches_idx.reshape(pooled_patches_idx.shape[0], -1).amax(dim=1)
     return torch.where(max_idx >= 0, max_idx // n_patches + 1, torch.zeros_like(max_idx)).tolist()
+
+
+def image_span_ids_from_token_types(
+    token_type_ids: torch.Tensor, example_ids: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """
+    Number each contiguous run of image tokens in a row ``1, 2, ...``; text tokens get ``0``.
+
+    A span is one contiguous run of non-zero ``token_type_ids`` (image start/end, low-res
+    start, patch and column tokens), broken additionally at packed-example boundaries, so the
+    global and local crops of one image laid out back to back form one span, while images
+    separated by text form separate spans.
+
+    :param token_type_ids: ``(B, S)`` tensor, non-zero on image tokens.
+    :param example_ids: Optional ``(B, S)`` per-token packed-example ids.
+
+    :returns: A ``long`` tensor of shape ``(B, S)``.
+    """
+    is_img = token_type_ids != 0
+    starts = is_img.clone()
+    if is_img.shape[1] > 1:
+        same_run = is_img[:, 1:] & is_img[:, :-1]
+        if example_ids is not None:
+            same_run = same_run & (example_ids[:, 1:] == example_ids[:, :-1])
+        starts[:, 1:] = is_img[:, 1:] & ~same_run
+    span_ids = starts.to(torch.long).cumsum(dim=1)
+    return torch.where(is_img, span_ids, torch.zeros_like(span_ids))
+
+
+def image_span_attention_mask(image_span_ids: torch.Tensor) -> torch.Tensor:
+    """
+    The dense bidirectional allow-mask (``or_mask``) of per-image spans.
+
+    :param image_span_ids: ``(B, S)`` span ids from :func:`image_span_ids_from_token_types`.
+
+    :returns: A ``(B, 1, S, S)`` bool tensor, ``True`` where query and key lie in the same
+        image span; OR'd onto the causal base by the ``"torch"`` attention backend.
+    """
+    same_span = image_span_ids[:, :, None] == image_span_ids[:, None, :]
+    return ((image_span_ids[:, :, None] > 0) & same_span).unsqueeze(1)
 
 
 def has_sibling_branches(
