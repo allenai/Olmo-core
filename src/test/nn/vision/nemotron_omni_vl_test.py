@@ -336,14 +336,20 @@ def test_nemotron_omni_real_checkpoint_matches_hf():
     # --- HF reference (bf16, its CUDA kernels), captured then freed ---
     hf = (
         AutoModel.from_pretrained(
-            MODEL_ID, trust_remote_code=True, torch_dtype=torch.bfloat16, attn_implementation="sdpa"
+            MODEL_ID,
+            trust_remote_code=True,
+            torch_dtype=torch.bfloat16,
+            attn_implementation="eager",
         )
         .to(device)
         .eval()
     )
     _patch_remote_code(type(hf))
-    # The config asks for flash_attention_2; use sdpa with the explicit mask instead.
+    # The config asks for flash_attention_2 and the top-level wrapper accepts only eager or
+    # flash: load eager (non-flash RADIO attention), then switch the LLM to sdpa with the shim's
+    # explicit mask.
     hf.config.llm_config._attn_implementation = "sdpa"
+    hf.language_model.config._attn_implementation = "sdpa"
     import sys
 
     mod = sys.modules[type(hf.language_model).__module__]
