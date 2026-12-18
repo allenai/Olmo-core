@@ -40,7 +40,10 @@ from olmo_core.data import (
     NumpyDataLoaderConfig,
     NumpyFSLDatasetConfig,
     NumpyPaddedFSLDatasetConfig,
+    NumpyVSLDatasetConfig,
     TokenizerName,
+    VSLCurriculumConfig,
+    VSLCurriculumType,
 )
 from olmo_core.distributed.parallel import DataParallelType
 from olmo_core.float8 import (
@@ -107,6 +110,15 @@ LOSS_IMPL_ENV = "POWER_32B_LOSS_IMPL"
 BEAKER_IMAGE_ENV = "POWER_32B_BEAKER_IMAGE"
 PROFILER_ENV = "POWER_32B_PROFILER"
 WANDB_ENV = "POWER_32B_WANDB"
+MODEL_ENV = "POWER_32B_MODEL"
+VARLEN_ENV = "POWER_32B_VARLEN"
+
+MODEL_NAME = os.environ.get(MODEL_ENV, "olmo3_32b").strip().lower()
+VARLEN_MODE = os.environ.get(VARLEN_ENV, "none").strip().lower()
+if VARLEN_MODE in ("1", "true"):
+    VARLEN_MODE = "vsl"
+elif VARLEN_MODE in ("0", "false", ""):
+    VARLEN_MODE = "none"
 
 NUM_NODES = int(os.environ.get(NUM_NODES_ENV, "4"))
 MAX_STEPS = int(os.environ.get(MAX_STEPS_ENV, "100"))
@@ -167,10 +179,18 @@ class Dolma3p5Mix(DataMixBase):
 
 
 def build_model_config(common: CommonComponents) -> TransformerConfig:
-    cfg = TransformerConfig.olmo3_32B(
-        vocab_size=common.tokenizer.padded_vocab_size(),
-        attn_backend=AttentionBackendName(ATTN_BACKEND),
-    )
+    vocab_size = common.tokenizer.padded_vocab_size()
+    attn_backend = AttentionBackendName(ATTN_BACKEND)
+    if MODEL_NAME == "olmo3_32b":
+        cfg = TransformerConfig.olmo3_32B(vocab_size=vocab_size, attn_backend=attn_backend)
+    elif MODEL_NAME == "qwen3_32b":
+        cfg = TransformerConfig.qwen3_32B(vocab_size=vocab_size, attn_backend=attn_backend)
+    elif MODEL_NAME == "qwen3_5_27b":
+        cfg = TransformerConfig.qwen3_5_27B(vocab_size=vocab_size, attn_backend=attn_backend)
+    else:
+        raise ValueError(
+            f"Unsupported {MODEL_ENV}={MODEL_NAME!r}; expected olmo3_32b|qwen3_32b|qwen3_5_27b"
+        )
     if SEQUENCE_LENGTH > 8192:
         cfg = cfg.with_rope_scaling(
             YaRNRoPEScalingConfig(
@@ -241,6 +261,7 @@ def build_train_module_config(common: CommonComponents) -> TransformerTrainModul
         ac_config=TransformerActivationCheckpointingConfig(
             mode=TransformerActivationCheckpointingMode.budget,
             activation_memory_budget=AC_BUDGET,
+            determinism_check="none" if MODEL_NAME == "qwen3_5_27b" else "default",
         ),
         float8_config=_build_float8_config(),
         z_loss_multiplier=1e-5,
@@ -250,14 +271,41 @@ def build_train_module_config(common: CommonComponents) -> TransformerTrainModul
 
 
 def build_data_components(common: CommonComponents) -> DataComponents:
-    dataset_config = NumpyFSLDatasetConfig.from_data_mix(
-        Dolma3p5Mix.dolma3p5_14t,
-        tokenizer=common.tokenizer,
-        mix_base_dir=DOLMA_3P5_ROOT,
-        work_dir=common.work_dir,
-        sequence_length=common.max_sequence_length,
-        max_target_sequence_length=max(8192, common.max_sequence_length),
-    )
+    if VARLEN_MODE == "vsl":
+        # Use a fast-to-index 8-shard subset of Dolma 3.5 (>10B tokens) so VSL bucket
+        # indexing finishes in seconds while still delivering shuffled step-to-step
+        # variable sequence lengths (512..8192) at constant global token budget.
+        all_paths, _ = Dolma3p5Mix.dolma3p5_14t.build(DOLMA_3P5_ROOT, TokenizerName.dolma2)
+        vsl_tok = common.tokenizer.replace(bos_token_id=None)
+        dataset_config = NumpyVSLDatasetConfig(
+            paths=all_paths[:8],
+            tokenizer=vsl_tok,
+            work_dir=common.work_dir,
+            min_sequence_length=512,
+            max_sequence_length=common.max_sequence_length,
+            vsl_curriculum=VSLCurriculumConfig(name=VSLCurriculumType.natural),
+        )
+    elif VARLEN_MODE == "docmask":
+        dataset_config = NumpyFSLDatasetConfig.from_data_mix(
+            Dolma3p5Mix.dolma3p5_14t,
+            tokenizer=common.tokenizer,
+            mix_base_dir=DOLMA_3P5_ROOT,
+            work_dir=common.work_dir,
+            sequence_length=common.max_sequence_length,
+            max_target_sequence_length=max(8192, common.max_sequence_length),
+            generate_doc_lengths=True,
+        )
+    elif VARLEN_MODE == "none":
+        dataset_config = NumpyFSLDatasetConfig.from_data_mix(
+            Dolma3p5Mix.dolma3p5_14t,
+            tokenizer=common.tokenizer,
+            mix_base_dir=DOLMA_3P5_ROOT,
+            work_dir=common.work_dir,
+            sequence_length=common.max_sequence_length,
+            max_target_sequence_length=max(8192, common.max_sequence_length),
+        )
+    else:
+        raise ValueError(f"Unsupported {VARLEN_ENV}={VARLEN_MODE!r}; expected none|vsl|docmask")
     data_loader_config = NumpyDataLoaderConfig(
         global_batch_size=common.global_batch_size, seed=DATA_SEED, num_workers=8
     )
@@ -334,13 +382,20 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
         )
 
     if telemetry_mode() != "off":
+        family_map = {
+            "olmo3_32b": "olmo3_32B",
+            "qwen3_32b": "qwen3_32B",
+            "qwen3_5_27b": "qwen3_5_27B",
+        }
         extra_meta = {
-            "model_family": "olmo3_32B",
+            "model_family": family_map[MODEL_NAME],
             "num_nodes": NUM_NODES,
             "fp8_mode": FP8_MODE,
             "optim_name": OPTIM_NAME,
             "cp_degree": CP_DEGREE,
             "ac_budget": AC_BUDGET,
+            "shard_degree": SHARD_DEGREE,
+            "varlen_mode": VARLEN_MODE,
             "eval_interval": EVAL_INTERVAL,
             "eval_batches": EVAL_BATCHES if EVAL_INTERVAL > 0 else 0,
             "no_checkpoints": NO_CHECKPOINTS,
@@ -394,6 +449,10 @@ def finalize_config(config: ExperimentConfig):
         extra_setup_cmds.append(
             'python -c "import torchao" 2>/dev/null || pip install -q --no-deps "torchao==0.15.0"'
         )
+    if MODEL_NAME == "qwen3_5_27b":
+        extra_setup_cmds.append(
+            'python -c "import fla" 2>/dev/null || pip install -q --no-deps "flash-linear-attention==0.5.2"'
+        )
     if extra_setup_cmds:
         joined = " && ".join(extra_setup_cmds)
         config.launch.post_setup = (
@@ -422,6 +481,8 @@ def finalize_config(config: ExperimentConfig):
         (BEAKER_IMAGE_ENV, BEAKER_IMAGE),
         (PROFILER_ENV, "1" if PROFILER_ENABLED else "0"),
         (WANDB_ENV, "1" if WANDB_ENABLED else "0"),
+        (MODEL_ENV, MODEL_NAME),
+        (VARLEN_ENV, VARLEN_MODE),
     ):
         env[k] = BeakerEnvVar(name=k, value=v)
     config.launch.env_vars = list(env.values())

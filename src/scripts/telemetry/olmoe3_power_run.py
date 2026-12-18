@@ -140,6 +140,12 @@ PROFILER_ENV = "POWER_MOE_PROFILER"
 WANDB_ENV = "POWER_MOE_WANDB"
 LOSS_IMPL_ENV = "POWER_MOE_LOSS_IMPL"
 RANDOM_ROUTING_ENV = "POWER_MOE_RANDOM_ROUTING"
+ATTN_BACKEND_ENV = "POWER_MOE_ATTN_BACKEND"
+EP_PATH_ENV = "POWER_MOE_EP_PATH"
+BEAKER_IMAGE_ENV = "POWER_MOE_BEAKER_IMAGE"
+MICRO_BSZ_ENV = "POWER_MOE_MICRO_BSZ"
+NUM_MB_ENV = "POWER_MOE_NUM_MB"
+RECOMPUTE_ENV = "POWER_MOE_RECOMPUTE"
 
 PRESETS = {
     "t002": dict(
@@ -150,6 +156,7 @@ PRESETS = {
         top_k=4,
         moe_hidden=2048,
         shared_hidden=2048,
+        dense_first_layer=True,
         ep_dim=8,
         pp_dim=1,
         split_points=None,
@@ -166,6 +173,7 @@ PRESETS = {
         top_k=4,
         moe_hidden=2048,
         shared_hidden=2048,
+        dense_first_layer=True,
         ep_dim=8,
         pp_dim=2,
         split_points=[4, 8, 12],
@@ -182,12 +190,31 @@ PRESETS = {
         top_k=4,
         moe_hidden=2560,
         shared_hidden=2560,
+        dense_first_layer=True,
         ep_dim=8,
         pp_dim=2,
         split_points=[8, 16, 24],
         micro_bsz=2,
         num_mb=8,
         default_nodes=2,
+        lr=1.8e-4,
+    ),
+    "qwen3-30b-a3b": dict(
+        d_model=2048,
+        d_attn=4096,
+        n_kv_heads=4,
+        n_layers=48,
+        num_experts=128,
+        top_k=8,
+        moe_hidden=768,
+        shared_hidden=0,
+        dense_first_layer=False,
+        ep_dim=8,
+        pp_dim=1,
+        split_points=None,
+        micro_bsz=2,
+        num_mb=8,
+        default_nodes=4,
         lr=1.8e-4,
     ),
 }
@@ -207,15 +234,22 @@ PROFILER_ENABLED = os.environ.get(PROFILER_ENV, "1") != "0"
 WANDB_ENABLED = os.environ.get(WANDB_ENV, "1") != "0"
 LOSS_IMPL = os.environ.get(LOSS_IMPL_ENV, "default").strip().lower()
 RANDOM_ROUTING = os.environ.get(RANDOM_ROUTING_ENV, "0") == "1"
+ATTN_BACKEND = os.environ.get(ATTN_BACKEND_ENV, "flash_4").strip().lower()
+EP_PATH = os.environ.get(EP_PATH_ENV, "rowwise_nvshmem").strip().lower()
+MICRO_BSZ = int(os.environ.get(MICRO_BSZ_ENV, str(CFG["micro_bsz"])))
+NUM_MB = int(os.environ.get(NUM_MB_ENV, str(CFG["num_mb"])))
+RECOMPUTE_EACH_BLOCK = os.environ.get(RECOMPUTE_ENV, "0") == "1"
 
 SEQUENCE_LENGTH = 8192
 DP_WORLD_SIZE = (NUM_NODES * 8) // CFG["pp_dim"]
-GLOBAL_BATCH_SIZE = DP_WORLD_SIZE * CFG["micro_bsz"] * CFG["num_mb"] * SEQUENCE_LENGTH
+GLOBAL_BATCH_SIZE = DP_WORLD_SIZE * MICRO_BSZ * NUM_MB * SEQUENCE_LENGTH
 
 OUTPUT_ROOT = "/weka/oe-adapt-default/jacobm/olmo-energy-data"
 DATA_SEED = 928_543_231
 DOLMA_3P5_ROOT = "/weka/dolma-3p5/ai2-llm"
-BEAKER_IMAGE = "akshitab/olmo-core-tch2130cu130-fa4-rma-2026-09-11"
+BEAKER_IMAGE = os.environ.get(
+    BEAKER_IMAGE_ENV, "akshitab/olmo-core-tch2130cu130-fa4-rma-2026-09-11"
+)
 WORKSPACE = "ai2/olmo3p5-training"
 
 
@@ -243,7 +277,7 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
     d_attn = CFG["d_attn"]
     head_dim = 128
     n_heads = d_attn // head_dim
-    n_kv_heads = n_heads // 4
+    n_kv_heads = CFG.get("n_kv_heads", n_heads // 4)
     dtype = DType.float32
     layer_norm = LayerNormConfig(name=LayerNormType.rms, eps=1e-6, bias=False, dtype=dtype)
     dense_mlp = CFG["top_k"] * CFG["moe_hidden"] + CFG["shared_hidden"]
@@ -256,7 +290,7 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
         bias=False,
         rope=RoPEConfig(name=RoPEType.default, theta=500_000, scaling=None, full_precision=True),
         qk_norm=layer_norm,
-        backend=AttentionBackendName.flash_4,
+        backend=AttentionBackendName(ATTN_BACKEND),
         use_head_qk_norm=True,
         dtype=dtype,
         mxfp8_qkv_projection=False,
@@ -265,11 +299,15 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
         use_recompute_qkv_prep=False,
     )
 
-    moe_block = OLMoDDPTransformerBlockConfig(
-        name=TransformerBlockType.moe_fused_v2,
-        use_peri_norm=True,
-        ep=ExpertParallelConfig(
-            path=ExpertParallelPath.rowwise_nvshmem,
+    ep_path_enum = ExpertParallelPath(EP_PATH)
+    ep_cfg = (
+        ExpertParallelConfig(
+            path=ep_path_enum,
+            schedule=ExpertParallelSchedule.normal,
+        )
+        if ep_path_enum == ExpertParallelPath.sync_1d
+        else ExpertParallelConfig(
+            path=ep_path_enum,
             schedule=ExpertParallelSchedule.normal,
             share_combine_out=False,
             share_dispatch_out=False,
@@ -278,7 +316,25 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
             rowwise_put_nblocks=256,
             rowwise_weighted_put_nblocks=128,
             capacity_factor=1.1875,
-        ),
+        )
+    )
+
+    shared_experts_cfg = (
+        SharedExpertsConfig(
+            d_model=d_model,
+            hidden_size=CFG["shared_hidden"],
+            num_experts=1,
+            bias=False,
+            dtype=dtype,
+        )
+        if CFG["shared_hidden"] > 0
+        else None
+    )
+
+    moe_block = OLMoDDPTransformerBlockConfig(
+        name=TransformerBlockType.moe_fused_v2,
+        use_peri_norm=True,
+        ep=ep_cfg,
         checkpoint_permute_moe_unpermute=False,
         checkpoint_attn=False,
         checkpoint_second_unpermute=False,
@@ -307,46 +363,43 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
             restore_weight_scale=True,
             use_recompute_fp32_cast=False,
         ),
-        shared_experts=SharedExpertsConfig(
-            d_model=d_model,
-            hidden_size=CFG["shared_hidden"],
-            num_experts=1,
-            bias=False,
-            dtype=dtype,
-        ),
+        shared_experts=shared_experts_cfg,
         shared_experts_router=None,
     )
 
-    dense_block = OLMoDDPTransformerBlockConfig(
-        name=TransformerBlockType.moe_fused_v2,
-        use_peri_norm=True,
-        rowwise_fp8=MoERowwiseFP8Config(enabled=False, fused_autograd_recompute_swiglu=False),
-        sequence_mixer=deepcopy(attn_cfg),
-        routed_experts=None,
-        routed_experts_router=None,
-        shared_experts=SharedExpertsConfig(
-            d_model=d_model,
-            hidden_size=dense_mlp,
-            num_experts=1,
-            bias=False,
-            dtype=dtype,
-        ),
-        shared_experts_router=None,
-        layer_norm=layer_norm,
-    )
+    block_overrides = None
+    if CFG.get("dense_first_layer", True):
+        dense_block = OLMoDDPTransformerBlockConfig(
+            name=TransformerBlockType.moe_fused_v2,
+            use_peri_norm=True,
+            rowwise_fp8=MoERowwiseFP8Config(enabled=False, fused_autograd_recompute_swiglu=False),
+            sequence_mixer=deepcopy(attn_cfg),
+            routed_experts=None,
+            routed_experts_router=None,
+            shared_experts=SharedExpertsConfig(
+                d_model=d_model,
+                hidden_size=dense_mlp,
+                num_experts=1,
+                bias=False,
+                dtype=dtype,
+            ),
+            shared_experts_router=None,
+            layer_norm=layer_norm,
+        )
+        block_overrides = {0: dense_block}
 
     cfg = OLMoDDPModelConfig(
         init_seed=2026,
         d_model=d_model,
         two_batch_overlap=False,
-        recompute_each_block=False,
+        recompute_each_block=RECOMPUTE_EACH_BLOCK,
         recompute_all_blocks_by_chunk=False,
         vocab_size=common.tokenizer.padded_vocab_size(),
         n_layers=CFG["n_layers"],
         embed_scale=math.sqrt(d_model),
         embedding_norm=layer_norm,
         block=moe_block,
-        block_overrides={0: dense_block},
+        block_overrides=block_overrides,
         lm_head=LMHeadConfig(
             layer_norm=layer_norm,
             bias=False,
@@ -374,7 +427,7 @@ def build_train_module_config(common: CommonComponents) -> OLMoDDPTrainModuleCon
         else None
     )
     return OLMoDDPTrainModuleConfig(
-        rank_microbatch_size=CFG["micro_bsz"] * common.max_sequence_length,
+        rank_microbatch_size=MICRO_BSZ * common.max_sequence_length,
         max_sequence_length=common.max_sequence_length,
         optim=OLMoDDPOptimizerConfig(
             lr=CFG["lr"],
@@ -486,12 +539,18 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
         )
 
     if telemetry_mode() != "off":
+        model_family = (
+            "qwen3_30b_a3b" if PRESET_NAME == "qwen3-30b-a3b" else f"olmoe3_{PRESET_NAME}"
+        )
         extra_meta = {
-            "model_family": f"olmoe3_{PRESET_NAME}",
+            "model_family": model_family,
             "num_nodes": NUM_NODES,
             "random_routing": RANDOM_ROUTING,
             "no_checkpoints": NO_CHECKPOINTS,
             "save_async": SAVE_ASYNC,
+            "ep_path": EP_PATH,
+            "attn_backend": ATTN_BACKEND,
+            "recompute_each_block": RECOMPUTE_EACH_BLOCK,
         }
         trainer = trainer.with_callback(
             "power_timeline",
@@ -534,12 +593,10 @@ def finalize_config(config: ExperimentConfig):
         if bucket not in config.launch.weka_buckets:
             config.launch.weka_buckets.append(bucket)
 
-    # Required olmo-ddp preset env + extension build before launching power_sampler.
+    # Required olmo-ddp preset env + optional symm-mem extension build before launching power_sampler.
     env = {e.name: e for e in config.launch.env_vars}
-    for k, v in (
+    env_pairs = [
         ("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
-        ("OLMO_SYMM_VDEV2D_AUTO_BUILD", "1"),
-        ("OLMO_USE_OWN_SYMM_MEM", "1"),
         (PRESET_ENV, PRESET_NAME),
         (NUM_NODES_ENV, str(NUM_NODES)),
         (MAX_STEPS_ENV, str(MAX_STEPS)),
@@ -551,15 +608,30 @@ def finalize_config(config: ExperimentConfig):
         (WANDB_ENV, "1" if WANDB_ENABLED else "0"),
         (LOSS_IMPL_ENV, LOSS_IMPL),
         (RANDOM_ROUTING_ENV, "1" if RANDOM_ROUTING else "0"),
-    ):
+        (ATTN_BACKEND_ENV, ATTN_BACKEND),
+        (EP_PATH_ENV, EP_PATH),
+        (BEAKER_IMAGE_ENV, BEAKER_IMAGE),
+        (MICRO_BSZ_ENV, str(MICRO_BSZ)),
+        (NUM_MB_ENV, str(NUM_MB)),
+        (RECOMPUTE_ENV, "1" if RECOMPUTE_EACH_BLOCK else "0"),
+    ]
+    if EP_PATH != "sync_1d":
+        env_pairs.extend(
+            [
+                ("OLMO_SYMM_VDEV2D_AUTO_BUILD", "1"),
+                ("OLMO_USE_OWN_SYMM_MEM", "1"),
+            ]
+        )
+    for k, v in env_pairs:
         env[k] = BeakerEnvVar(name=k, value=v)
     config.launch.env_vars = list(env.values())
-    config.launch.post_setup = (
-        "python -m olmo_core.kernels.build_symm_mem_vdev2d_ext --inplace --backend cmake && "
-        "python -c \"import glob, pathlib, shutil, olmo_core.kernels as k; "
-        "d = pathlib.Path(k.__file__).parent; "
-        "[shutil.copy2(f, d) for f in glob.glob('src/olmo_core/kernels/_symm_mem_vdev2d_ext_gpu*.so')]\""
-    )
+    if EP_PATH != "sync_1d":
+        config.launch.post_setup = (
+            "python -m olmo_core.kernels.build_symm_mem_vdev2d_ext --inplace --backend cmake && "
+            "python -c \"import glob, pathlib, shutil, olmo_core.kernels as k; "
+            "d = pathlib.Path(k.__file__).parent; "
+            "[shutil.copy2(f, d) for f in glob.glob('src/olmo_core/kernels/_symm_mem_vdev2d_ext_gpu*.so')]\""
+        )
     configure_launch_telemetry(config.launch, telemetry_dir)
 
 

@@ -33,6 +33,7 @@ Environment toggles (forwarded to the job automatically in :func:`finalize_confi
 * ``POWER_POC_BEAKER_IMAGE``: override Beaker image (defaults to cu130 FA4 image)
 * ``POWER_POC_PROFILER``: ``1`` (default, final 2 active steps) | ``0``
 * ``POWER_POC_WANDB``: ``1`` (default) | ``0``
+* ``POWER_POC_COMPILE``: ``1`` (default) | ``0`` (disable ``torch.compile``)
 """
 
 from __future__ import annotations
@@ -114,6 +115,7 @@ RANK_MB_SEQS_ENV = "POWER_POC_RANK_MB_SEQS"
 GLOBAL_BATCH_SEQS_ENV = "POWER_POC_GLOBAL_BATCH_SEQS"
 RESUME_ENV = "POWER_POC_RESUME"
 LOAD_CHECKPOINT_ENV = "POWER_POC_LOAD_CHECKPOINT"
+COMPILE_ENV = "POWER_POC_COMPILE"
 
 NUM_NODES = int(os.environ.get(NUM_NODES_ENV, "1"))
 SAVE_ASYNC = os.environ.get(SAVE_ASYNC_ENV, "0") == "1"
@@ -128,6 +130,7 @@ ATTN_BACKEND = os.environ.get(ATTN_BACKEND_ENV, "flash_4").strip().lower()
 PROFILER_ENABLED = os.environ.get(PROFILER_ENV, "1") != "0"
 WANDB_ENABLED = os.environ.get(WANDB_ENV, "1") != "0"
 RESUME_RUN = os.environ.get(RESUME_ENV, "0") == "1"
+COMPILE_MODEL = os.environ.get(COMPILE_ENV, "1") != "0"
 
 SEQUENCE_LENGTH = 8192
 # 16 sequences per GPU per step (128 sequences, ~1M tokens, per 8-GPU node) unless overridden.
@@ -209,7 +212,7 @@ def build_train_module_config(common: CommonComponents) -> TransformerTrainModul
                 OptimGroupOverride(params=["embeddings.weight"], opts=dict(weight_decay=0.0))
             ],
         ),
-        compile_model=True,
+        compile_model=COMPILE_MODEL,
         dp_config=dp_config,
         float8_config=Float8Config(enabled=False),
         z_loss_multiplier=1e-5,
@@ -324,6 +327,8 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             "eval_interval": EVAL_INTERVAL,
             "eval_batches": EVAL_BATCHES if EVAL_INTERVAL > 0 else 0,
             "no_checkpoints": NO_CHECKPOINTS,
+            "compile_model": COMPILE_MODEL,
+            "loss_impl": LOSS_IMPL,
         }
         trainer = trainer.with_callback(
             "power_timeline",
@@ -385,6 +390,7 @@ def finalize_config(config: ExperimentConfig):
         (GLOBAL_BATCH_SEQS_ENV, str(GLOBAL_BATCH_SEQS)),
         (RESUME_ENV, "1" if RESUME_RUN else "0"),
         (LOAD_CHECKPOINT_ENV, os.environ.get(LOAD_CHECKPOINT_ENV, "1")),
+        (COMPILE_ENV, "1" if COMPILE_MODEL else "0"),
     ):
         env[k] = BeakerEnvVar(name=k, value=v)
     config.launch.env_vars = list(env.values())
