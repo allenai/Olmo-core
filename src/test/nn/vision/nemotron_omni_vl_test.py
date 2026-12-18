@@ -9,7 +9,9 @@ Parity tests for native **Nemotron-3 Nano Omni** (:mod:`olmo_core.nn.vision.nemo
 2. On the same tiny model: cached greedy == uncached greedy, and batched == single-prompt.
 3. ``nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16`` (GPU, bf16, if in the local HF cache)
    vs HF (its torch Mamba2 path with the dt clamp made inert, matching its kernel path): vision
-   features, next-token logits, 40-token greedy; plus bf16 decode throughput at batch 8 / 32.
+   features, next-token logits, 40-token greedy, in bf16 and fp32; plus bf16 decode throughput at
+   batch 8 / 32. A third check runs HF's own CUDA-kernel Mamba2 path unpatched when ``mamba_ssm``
+   (triton ops) and ``causal_conv1d`` are installed.
 
 The HF reference needs the checkpoint's remote code and the C-RADIOv4-H code in the HF cache, and
 ``timm``; tests skip otherwise.
@@ -347,52 +349,79 @@ def _inputs(processor, image, question: str):
     return processor(text=[text], images=[image], return_tensors="pt")
 
 
-@requires_gpu
-def test_nemotron_omni_real_checkpoint_matches_hf():
-    if not _hf_cache_has_weights():
-        pytest.skip(f"{MODEL_ID} weights not in the HF cache")
-    from transformers import AutoModel, AutoProcessor
+def _use_installed_mamba_kernels() -> None:
+    """
+    Point transformers' kernel loader at the installed ``mamba_ssm`` / ``causal_conv1d`` packages.
 
-    from olmo_core.nn.vision.nemotron_omni_vl import load_nemotron_omni_vl_from_hf
+    transformers 5.22's ``lazy_load_kernel`` only knows hub kernels and has no entry for these two,
+    so HF's remote code never takes its CUDA-kernel Mamba2 path on its own. Only mamba_ssm's
+    triton ops are needed: its package ``__init__`` (which imports the compiled selective-scan
+    extension) is bypassed, so mamba_ssm can be installed with ``MAMBA_SKIP_CUDA_BUILD=TRUE``.
+    """
+    import importlib
+    import importlib.util
+    import sys
+    import types
 
-    device = torch.device("cuda")
-    processor = AutoProcessor.from_pretrained(MODEL_ID, trust_remote_code=True)
-    inputs = _inputs(processor, _example_image(), "Describe this image in detail.")
-    ids = inputs["input_ids"].to(device)
-    pv = inputs["pixel_values"].to(device, torch.bfloat16)
-    n_new = 40
+    try:
+        import causal_conv1d
+        from causal_conv1d import causal_conv1d_fn, causal_conv1d_update  # noqa: F401
 
-    # --- HF reference (bf16, its CUDA kernels), captured then freed ---
+        spec = importlib.util.find_spec("mamba_ssm")
+        assert spec is not None and spec.submodule_search_locations
+        if "mamba_ssm" not in sys.modules:
+            stub = types.ModuleType("mamba_ssm")
+            stub.__path__ = list(spec.submodule_search_locations)
+            sys.modules["mamba_ssm"] = stub
+        mamba_ssm = sys.modules["mamba_ssm"]
+        importlib.import_module("mamba_ssm.ops.triton.selective_state_update")
+        importlib.import_module("mamba_ssm.ops.triton.ssd_combined")
+    except Exception as e:  # noqa: BLE001
+        pytest.skip(f"mamba_ssm / causal_conv1d kernels unavailable: {e}")
+    from transformers.integrations import hub_kernels
+
+    hub_kernels._KERNEL_MODULE_MAPPING["causal-conv1d"] = causal_conv1d
+    hub_kernels._KERNEL_MODULE_MAPPING["mamba-ssm"] = mamba_ssm
+
+
+def _real_hf_reference(ids, pv, n_new: int, dtype: torch.dtype, kernel_path: bool = False):
+    """
+    HF's vision features, prompt logits and ``n_new``-token greedy continuation (model freed after).
+
+    With ``kernel_path`` HF runs its CUDA-kernel Mamba2 path unpatched. Otherwise it runs its torch
+    Mamba2 path, which clamps dt at ``time_step_min`` (0.001) where the kernel path (and ours) uses
+    ``time_step_limit`` = (0, 1e30), i.e. no clamp; that clamp is made inert.
+    """
+    import sys
+
+    from transformers import AutoModel
+
+    if kernel_path:
+        _use_installed_mamba_kernels()
     hf = (
         AutoModel.from_pretrained(
-            MODEL_ID,
-            trust_remote_code=True,
-            torch_dtype=torch.bfloat16,
-            attn_implementation="eager",
+            MODEL_ID, trust_remote_code=True, torch_dtype=dtype, attn_implementation="eager"
         )
-        .to(device)
+        .to("cuda")
         .eval()
     )
     _patch_remote_code(type(hf))
     _restore_init_buffers(hf)
-    # transformers 5.22 has no hub mapping for causal-conv1d / mamba-ssm, so HF runs its torch
-    # Mamba2 path, which clamps dt at ``time_step_min`` (0.001); its CUDA-kernel path (which ours
-    # follows) uses ``time_step_limit`` = (0, 1e30), i.e. no clamp. Make the clamp inert.
-    n_mixers = 0
-    for m in hf.language_model.modules():
-        if hasattr(m, "time_step_min") and hasattr(m, "time_step_limit"):
-            m.time_step_min = 0.0
-            n_mixers += 1
-    assert n_mixers > 0
+    if not kernel_path:
+        n_mixers = 0
+        for m in hf.language_model.modules():
+            if hasattr(m, "time_step_min") and hasattr(m, "time_step_limit"):
+                m.time_step_min = 0.0
+                n_mixers += 1
+        assert n_mixers > 0
     # The config asks for flash_attention_2 and the top-level wrapper accepts only eager or
     # flash: load eager (non-flash RADIO attention), then switch the LLM to sdpa with the shim's
     # explicit mask.
     hf.config.llm_config._attn_implementation = "sdpa"
     hf.language_model.config._attn_implementation = "sdpa"
-    import sys
-
-    mod = sys.modules[type(hf.language_model).__module__]
-    print("HF mamba fast path:", getattr(mod, "is_fast_path_available", None))
+    fast = getattr(sys.modules[type(hf.language_model).__module__], "is_fast_path_available", None)
+    print(f"HF {dtype}, mamba fast path: {fast}")
+    assert bool(fast) == kernel_path
     with torch.no_grad():
         ref_vis = hf.extract_feature(pv).float().cpu()
         ref_logits = (
@@ -413,11 +442,27 @@ def test_nemotron_omni_real_checkpoint_matches_hf():
         ref_gen = ref_gen[ids.shape[1] :]
     del hf
     torch.cuda.empty_cache()
+    return ref_vis, ref_logits, ref_gen
 
-    # --- Ours ---
+
+def _compare_real_checkpoint(dtype: torch.dtype, kernel_path: bool = False, n_new: int = 40):
+    """Run HF then ours on the checkpoint's example image; print and check parity; return ours."""
+    if not _hf_cache_has_weights():
+        pytest.skip(f"{MODEL_ID} weights not in the HF cache")
+    from transformers import AutoProcessor
+
+    from olmo_core.nn.vision.nemotron_omni_vl import load_nemotron_omni_vl_from_hf
+
+    device = torch.device("cuda")
+    processor = AutoProcessor.from_pretrained(MODEL_ID, trust_remote_code=True)
+    inputs = _inputs(processor, _example_image(), "Describe this image in detail.")
+    ids = inputs["input_ids"].to(device)
+    pv = inputs["pixel_values"].to(device, dtype)
+    ref_vis, ref_logits, ref_gen = _real_hf_reference(ids, pv, n_new, dtype, kernel_path)
+
     t0 = time.time()
     model, _ = load_nemotron_omni_vl_from_hf(
-        MODEL_ID, device="cuda", dtype=torch.bfloat16, load_processor=False
+        MODEL_ID, device="cuda", dtype=dtype, load_processor=False
     )
     print(f"load: {time.time() - t0:.0f}s, {torch.cuda.memory_allocated() / 2**30:.1f} GiB")
     with torch.no_grad():
@@ -428,16 +473,17 @@ def test_nemotron_omni_real_checkpoint_matches_hf():
         tf_logits = model(tf_ids, pv)[0, ids.shape[1] - 1 : -1].float().cpu()
     gen = model.generate(ids, pv, max_new_tokens=n_new)
 
+    tag = f"[{dtype}{', HF kernel path' if kernel_path else ''}]"
     vis_rel = ((vis - ref_vis).norm() / ref_vis.norm()).item()
-    print(f"vision: rel diff {vis_rel:.3e}, max abs {(vis - ref_vis).abs().max().item():.3e}")
+    print(f"{tag} vision: rel diff {vis_rel:.3e}, max abs {(vis - ref_vis).abs().max().item():.3e}")
     last = (logits[-1] - ref_logits[-1]).abs()
-    print(f"last-token logits: max abs diff {last.max().item():.3f}")
+    print(f"{tag} last-token logits: max abs diff {last.max().item():.4f}")
     agree = (logits.argmax(-1) == ref_logits.argmax(-1)).float().mean().item()
-    print(f"prompt argmax agreement {agree:.4f} over {logits.shape[0]} positions")
+    print(f"{tag} prompt argmax agreement {agree:.4f} over {logits.shape[0]} positions")
     tf_agree = (tf_logits.argmax(-1) == torch.tensor(ref_gen)).float().mean().item()
-    print(f"teacher-forced argmax agreement with HF greedy: {tf_agree:.4f}")
-    print("HF  :", processor.tokenizer.decode(ref_gen))
-    print("ours:", processor.tokenizer.decode(gen))
+    print(f"{tag} teacher-forced argmax agreement with HF greedy: {tf_agree:.4f}")
+    print(f"{tag} HF  :", processor.tokenizer.decode(ref_gen))
+    print(f"{tag} ours:", processor.tokenizer.decode(gen))
 
     assert vis_rel < 2e-2
     assert logits[-1].argmax() == ref_logits[-1].argmax()
@@ -445,8 +491,14 @@ def test_nemotron_omni_real_checkpoint_matches_hf():
         k = next(i for i, (a, b) in enumerate(zip(gen, ref_gen)) if a != b)
         row = tf_logits[k]
         gap = (row[gen[k]] - row[ref_gen[k]]).abs().item()
-        print(f"greedy split at {k}: ours {gen[k]} vs HF {ref_gen[k]}, our logit gap {gap:.3f}")
+        print(f"{tag} greedy split at {k}: ours {gen[k]} vs HF {ref_gen[k]}, logit gap {gap:.3f}")
         assert gap < NEAR_TIE
+    return model, ids, pv
+
+
+@requires_gpu
+def test_nemotron_omni_real_checkpoint_matches_hf():
+    model, ids, pv = _compare_real_checkpoint(torch.bfloat16)
 
     # --- Throughput (bf16) ---
     for bs in (8, 32):
@@ -461,3 +513,15 @@ def test_nemotron_omni_real_checkpoint_matches_hf():
             f"throughput bs={bs}: {n_tok / dt:.1f} tok/s ({n_tok} tokens, {dt:.1f}s incl. prefill)"
         )
         assert all(o == outs[0] for o in outs)
+
+
+@requires_gpu
+def test_nemotron_omni_real_checkpoint_matches_hf_fp32():
+    """fp32 on both sides: separates bf16 rounding from real mismatches."""
+    _compare_real_checkpoint(torch.float32)
+
+
+@requires_gpu
+def test_nemotron_omni_real_checkpoint_matches_hf_kernel_path():
+    """bf16 vs HF's own CUDA-kernel Mamba2 path, unpatched (needs mamba_ssm + causal_conv1d)."""
+    _compare_real_checkpoint(torch.bfloat16, kernel_path=True)
