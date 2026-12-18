@@ -1,3 +1,5 @@
+import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -8,6 +10,7 @@ from olmo_core.data.composable import InstanceSource, InstanceSourceConfig
 from olmo_core.data.multimodal.pretraining_replay import (
     ComposableTextReplayConfig,
     ComposableTextReplayDataset,
+    cap_segments,
 )
 from olmo_core.exceptions import OLMoConfigurationError
 
@@ -238,6 +241,46 @@ def test_document_masking_caps_segments_as_the_text_stage(tmp_path, max_segments
         assert len(np.bincount(ids)) <= max_segments
     np.testing.assert_array_equal(np.bincount(ids), expected)
     assert len(ids) == len(tokens)
+
+
+def _masked_replay(tmp_path, tokens, **kwargs):
+    return ComposableTextReplayConfig(
+        source=_ListSourceConfig(instances=[{"input_ids": tokens}], sequence_length=len(tokens)),
+        work_dir=str(tmp_path),
+        pad_token_id=PAD,
+        eos_token_id=EOS,
+        document_masking=True,
+        **kwargs,
+    ).build()
+
+
+def test_fingerprint_covers_the_segment_cap_only_when_it_changes_the_documents(tmp_path):
+    tokens = np.array([1, 2, EOS, 3, 4, EOS, 5, 6])
+    caps = [1, 3, 5, None]
+    prints = [
+        _masked_replay(tmp_path, tokens, max_document_segments=cap).fingerprint for cap in caps
+    ]
+    assert len(set(prints)) == len(caps)  # each cap draws different attention / EMo boundaries
+    # The default cap keeps the fingerprint of runs that started before the cap was recorded.
+    default = _masked_replay(tmp_path, tokens)
+    settings = [default.source.fingerprint, PAD, EOS, default.denominator_extra_key]
+    settings += ["document_masking", None, None]
+    assert default.fingerprint == hashlib.sha256(json.dumps(settings).encode()).hexdigest()
+    # Without document masking the cap does nothing and is not part of the fingerprint.
+    plain = [
+        _replay(tmp_path, {"input_ids": tokens}, max_document_segments=cap).fingerprint
+        for cap in (1, None)
+    ]
+    assert plain[0] == plain[1]
+
+
+@pytest.mark.parametrize("cap", [0, -1, -8000])
+def test_nonpositive_segment_cap_is_rejected(tmp_path, cap):
+    tokens = np.array([1, 2, EOS, 3, 4, EOS, 5, 6])
+    with pytest.raises(OLMoConfigurationError, match="at least 1"):
+        _masked_replay(tmp_path, tokens, max_document_segments=cap)
+    with pytest.raises(ValueError, match="at least 1"):
+        cap_segments(np.array([2, 3, 3]), cap)
 
 
 def test_document_masking_is_off_by_default(tmp_path):

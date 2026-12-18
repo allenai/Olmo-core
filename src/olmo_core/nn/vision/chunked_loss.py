@@ -10,15 +10,26 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 
+from olmo_core.nn.fp32_linear import FP32OutputLinear
 from olmo_core.nn.functional import weighted_cross_entropy_loss
 
 __all__ = ["chunked_weighted_cross_entropy_loss"]
 
 
 def _project(
-    hidden: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    fp32_output: bool = False,
 ) -> torch.Tensor:
-    """One chunk's logits, as the LM head's output projection computes them."""
+    """
+    One chunk's logits, as the LM head's output projection computes them. With ``fp32_output``
+    (:class:`~olmo_core.nn.fp32_linear.FP32OutputLinear`) the GEMM result stays float32, not
+    rounded to the operand dtype.
+    """
+    if fp32_output:
+        logits = _mm_fp32(hidden, weight.t())
+        return logits if bias is None else logits + bias.float()
     return F.linear(hidden, weight, bias)
 
 
@@ -45,13 +56,14 @@ def _forward_chunk(
     ignore_index: int,
     compute_z_loss: bool,
     z_loss_multiplier: float,
+    fp32_output: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """
     One chunk's partial sums of the weighted cross entropy and z-loss: its logits in float32,
     their log-sum-exp, the negative log-likelihood of the labels, each weighted and summed over
     the chunk's valid rows.
     """
-    logits = _project(hidden, weight, bias).float()
+    logits = _project(hidden, weight, bias, fp32_output).float()
     valid = labels != ignore_index
     w = loss_weights.float()
     lse = torch.logsumexp(logits, dim=-1)
@@ -73,13 +85,15 @@ def _backward_chunk(
     ignore_index: int,
     compute_z_loss: bool,
     z_loss_multiplier: float,
+    fp32_output: bool = False,
 ) -> torch.Tensor:
     """
-    The gradient of the losses with respect to one chunk's logits, in the logits' dtype: the
+    The gradient of the losses with respect to one chunk's logits, in the logits' dtype (the
+    operand dtype with ``fp32_output``, as ``FP32OutputLinear``'s backward rounds it): the
     logits recomputed, their softmax in float32, scaled per row by the loss weights and the
     incoming gradients, minus the one-hot term at each valid row's label.
     """
-    logits = _project(hidden, weight, bias)
+    logits = _project(hidden, weight, bias, fp32_output)
     logits_f = logits.float()
     valid = labels != ignore_index
     w = loss_weights.float()
@@ -97,7 +111,7 @@ def _backward_chunk(
     # scatter so nothing here waits on the device.
     onehot = torch.where(valid, -(w * grad_ce), w.new_zeros(())).unsqueeze(1)
     grad_logits.scatter_add_(1, labels.clamp(min=0).unsqueeze(1), onehot)
-    return grad_logits.to(logits.dtype)
+    return grad_logits.to(hidden.dtype if fp32_output else logits.dtype)
 
 
 _COMPILED: Dict[str, Callable[..., Any]] = {}
@@ -169,6 +183,7 @@ class _ChunkedWeightedCrossEntropy(torch.autograd.Function):
         z_loss_multiplier: float,
         chunk_size: int,
         compile: bool,
+        fp32_output: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         forward_chunk = _chunk_fn(_forward_chunk, compile)
         # Detached operands: nothing here is tracked, and a compiled graph is guarded on
@@ -182,7 +197,15 @@ class _ChunkedWeightedCrossEntropy(torch.autograd.Function):
             if compile:
                 h, y, w = _pad_chunk(h, y, w, chunk_size, ignore_index)
             ce, z = forward_chunk(
-                h, weight_, bias_, y, w, ignore_index, compute_z_loss, z_loss_multiplier
+                h,
+                weight_,
+                bias_,
+                y,
+                w,
+                ignore_index,
+                compute_z_loss,
+                z_loss_multiplier,
+                fp32_output,
             )
             ce_loss = ce_loss + ce
             if z is not None:
@@ -193,6 +216,7 @@ class _ChunkedWeightedCrossEntropy(torch.autograd.Function):
         ctx.z_loss_multiplier = z_loss_multiplier
         ctx.chunk_size = chunk_size
         ctx.compile = compile
+        ctx.fp32_output = fp32_output
         return ce_loss, z_loss
 
     @staticmethod
@@ -224,6 +248,7 @@ class _ChunkedWeightedCrossEntropy(torch.autograd.Function):
                 ctx.ignore_index,
                 ctx.compute_z_loss,
                 ctx.z_loss_multiplier,
+                ctx.fp32_output,
             )
             if grad_logits.shape[0] != rows:
                 grad_logits, h = grad_logits[:rows], h[:rows]
@@ -238,6 +263,7 @@ class _ChunkedWeightedCrossEntropy(torch.autograd.Function):
             grad_hidden,
             None if grad_weight is None else grad_weight.to(weight.dtype),
             None if grad_bias is None else grad_bias.to(bias.dtype),
+            None,
             None,
             None,
             None,
@@ -311,5 +337,6 @@ def chunked_weighted_cross_entropy_loss(
         z_loss_multiplier,
         chunk_size,
         compile,
+        isinstance(w_out, FP32OutputLinear),
     )
     return ce_loss, z_loss if compute_z_loss else None

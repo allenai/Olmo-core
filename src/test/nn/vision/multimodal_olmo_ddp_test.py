@@ -313,9 +313,9 @@ def _record_projected_rows(model: MultimodalOLMoDDPModel, monkeypatch) -> list:
     w_out.forward = forward  # type: ignore[method-assign]
     project = chunked_loss._project
 
-    def recording_project(hidden, weight, bias):
+    def recording_project(hidden, weight, bias, *args):
         rows.append(int(hidden.shape[0]))
-        return project(hidden, weight, bias)
+        return project(hidden, weight, bias, *args)
 
     monkeypatch.setattr(chunked_loss, "_project", recording_project)
     return rows

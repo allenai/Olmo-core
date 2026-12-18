@@ -28,6 +28,8 @@ from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 
 THREAD_NAME = "mixture-batch-prefetch"
+EPOCH_MODE_INSTANCES = 240
+"""A short epoch for the epoch-mode test: every batch of a child process costs a handoff."""
 
 
 class _Dataset:
@@ -74,6 +76,7 @@ def _loader(
     process=False,
     compact=False,
     example_processes=False,
+    epoch_instances=2400,
 ):
     collator = MultimodalCollator(pad_token_id=0, pad_sequence_length=64, batch_metadata=True)
     if compact:
@@ -91,7 +94,7 @@ def _loader(
         work_dir=path,
         global_batch_size=8 * 64,
         seed=31,
-        epoch_instances=2400,
+        epoch_instances=epoch_instances,
         pack=True,
         pack_max_crops=8,
         pack_buffer_size=4,
@@ -373,11 +376,17 @@ def test_closing_the_iterator_shuts_the_thread_down_and_depth_zero_uses_no_threa
 def test_epoch_mode_sequence_and_exhaustion_match(tmp_path, depth, process):
     """The non-continuous (epoch-shuffled) mode ends its epoch on the producer: the consumer
     sees the same batches and then ``StopIteration``."""
-    sync = _loader(tmp_path, continuous=False)
+    sync = _loader(tmp_path, continuous=False, epoch_instances=EPOCH_MODE_INSTANCES)
     sync.reshuffle(epoch=1)
     expected = list(sync)
     assert 0 < len(expected) == sync.total_batches
-    loader = _loader(tmp_path, depth=depth, continuous=False, process=process)
+    loader = _loader(
+        tmp_path,
+        depth=depth,
+        continuous=False,
+        process=process,
+        epoch_instances=EPOCH_MODE_INSTANCES,
+    )
     loader.reshuffle(epoch=1)
     # Compare as the batches arrive: a child process hands each tensor over through a file
     # descriptor, so holding the whole epoch's batches would exhaust a low open-files limit.

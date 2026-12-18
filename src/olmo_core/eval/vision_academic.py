@@ -31,6 +31,7 @@ from PIL import Image
 from olmo_core.data.multimodal.academic import registry as academic_registry
 from olmo_core.data.multimodal.document_layout import document_prompt_ids, response_ids
 from olmo_core.distributed.utils import get_rank
+from olmo_core.eval.vision_fast_text import _sha256 as _streaming_sha256
 from olmo_core.nn.vision.molmo2_image_processor import (
     _select_tiling,
     preprocess_image_molmo2,
@@ -1122,8 +1123,7 @@ def _evaluate_manifest(
 
 
 def _file_sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+    return _streaming_sha256(path)
 
 
 def _read_json(path: Path) -> dict[str, Any]:

@@ -39,7 +39,9 @@ def saved(tmp_path, monkeypatch):
     model = SimpleNamespace(
         lm=SimpleNamespace(vocab_size=100352, block=blocks[0], block_overrides={1: blocks[1]})
     )
-    model.as_config_dict = lambda: {"capacity": [b.ep.capacity_factor for b in blocks]}
+    model.as_config_dict = lambda: {
+        "capacity": [b.ep.capacity_factor if b.ep is not None else None for b in blocks]
+    }
     module = SimpleNamespace(
         max_sequence_length=8192,
         rank_microbatch_size=8192,
@@ -101,6 +103,26 @@ def test_checkpoint_adapter_preserves_weights_architecture_and_freeze_surface(sa
     assert all(block.routed_experts_router.lb_loss_weight == 0.015 for block in saved.blocks)
     assert json.loads((saved.checkpoint / "config.json").read_text()) == metadata
     assert manifest["execution_overrides"]["destination_capacity_factor"] == 8
+
+
+def test_routed_data_parallel_only_checkpoint_has_no_expert_parallel_override(saved):
+    """A routed MoE checkpoint trained without expert parallelism has ``block.ep=None``."""
+    saved.module.ep_config = None
+    for block in saved.blocks:
+        block.ep = None
+    model, module, manifest = runner.checkpoint_configs(
+        saved.checkpoint, saved.evaluator, saved.panel, 16
+    )
+    assert model is saved.model
+    assert all(block.ep is None for block in saved.blocks)
+    assert module.rank_microbatch_size == 10240 and module.max_sequence_length == 2560
+    assert manifest["execution_overrides"]["destination_capacity_factor"] is None
+
+
+def test_expert_parallel_checkpoint_without_routing_config_is_rejected(saved):
+    saved.blocks[0].ep = None
+    with pytest.raises(ValueError, match="expert-parallel routing configuration"):
+        runner.checkpoint_configs(saved.checkpoint, saved.evaluator, saved.panel, 16)
 
 
 @pytest.mark.parametrize("saved_split, expected", [(None, False), (False, False), (True, True)])

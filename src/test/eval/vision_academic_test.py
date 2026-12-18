@@ -684,3 +684,14 @@ def test_saved_reference_prompt_tokens(academic):
                         ).strip()
                         == prediction["prediction"]
                     )
+
+
+def test_file_hashes_do_not_need_python_3_11(tmp_path, monkeypatch):
+    """``hashlib.file_digest`` is Python 3.11+; the project supports 3.10."""
+    import hashlib
+
+    path = tmp_path / "blob.bin"
+    payload = bytes(range(256)) * 9000  # more than one read chunk
+    path.write_bytes(payload)
+    monkeypatch.delattr(hashlib, "file_digest", raising=False)
+    assert vision_academic._file_sha256(path) == hashlib.sha256(payload).hexdigest()

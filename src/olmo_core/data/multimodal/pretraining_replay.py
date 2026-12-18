@@ -354,6 +354,8 @@ def cap_segments(lengths: np.ndarray, max_segments: int) -> np.ndarray:
     unchanged; a row over it loses exactly ``len(lengths) - max_segments`` boundaries, each pass
     merging disjoint adjacent pairs in order of their combined length (shortest first).
     """
+    if max_segments < 1:
+        raise ValueError(f"max_segments must be at least 1, got {max_segments}")
     if len(lengths) <= max_segments:
         return lengths
     values = lengths.tolist()
@@ -476,6 +478,11 @@ class ComposableTextReplayDataset:
         self.chunked_source = chunked_source
         self.chunk_length = chunk_length
         self.max_document_segments = max_document_segments
+        if max_document_segments is not None and max_document_segments < 1:
+            raise OLMoConfigurationError(
+                f"max_document_segments must be at least 1 (None keeps every segment), "
+                f"got {max_document_segments}"
+            )
         if document_masking and chunked_source is not None and not hasattr(source, "locate"):
             raise OLMoConfigurationError(
                 "chunked_source needs an interleaved source that can locate its instances"
@@ -492,6 +499,10 @@ class ComposableTextReplayDataset:
         ]
         if self.document_masking:
             settings += ["document_masking", self.chunked_source, self.chunk_length]
+            # The cap changes the attention and EMo boundaries. The default is left out so the
+            # fingerprints of runs started before the cap was recorded still match on resume.
+            if self.max_document_segments != MAX_DOCUMENT_SEGMENTS:
+                settings += ["max_document_segments", self.max_document_segments]
         return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
 
     def __len__(self) -> int:

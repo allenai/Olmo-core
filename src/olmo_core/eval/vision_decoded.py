@@ -86,12 +86,14 @@ def checkpoint_configs(checkpoint, evaluator, panel_checkpoint, world_size):
         raise ValueError("Evaluation world size must be divisible by the expert-parallel degree")
     if evaluator.examples_per_source % (evaluator.rank_batch_size * world_size):
         raise ValueError("Each panel must divide into complete distributed evaluation batches")
-    for block in [model.lm.block, *(model.lm.block_overrides or {}).values()]:
-        if getattr(block, "routed_experts_router", None) is not None:
-            ep = getattr(block, "ep", None)
-            if ep is None:
-                raise ValueError("Expected expert-parallel routing configuration")
-            ep.capacity_factor = float(degree)
+    if module.ep_config is not None:
+        # A DP-only routed checkpoint has no expert-parallel block config to override.
+        for block in [model.lm.block, *(model.lm.block_overrides or {}).values()]:
+            if getattr(block, "routed_experts_router", None) is not None:
+                ep = getattr(block, "ep", None)
+                if ep is None:
+                    raise ValueError("Expected expert-parallel routing configuration")
+                ep.capacity_factor = float(degree)
     module.rank_microbatch_size = evaluator.rank_batch_size * evaluator.sequence_length
     module.max_sequence_length = evaluator.sequence_length
     module.response_logits_only = True
@@ -109,7 +111,7 @@ def checkpoint_configs(checkpoint, evaluator, panel_checkpoint, world_size):
             "execution_overrides": {
                 "rank_microbatch_size": module.rank_microbatch_size,
                 "sequence_length": module.max_sequence_length,
-                "destination_capacity_factor": degree,
+                "destination_capacity_factor": degree if module.ep_config is not None else None,
                 "decoding": "greedy_full_vocabulary_eager_grad_enabled_no_kv_cache",
             },
         },
