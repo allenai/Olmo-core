@@ -16,7 +16,6 @@ Usage::
 
 import argparse
 
-import torch
 from PIL import Image
 
 from olmo_core.nn.vision.nemotron_omni_vl import load_nemotron_omni_vl_from_hf
