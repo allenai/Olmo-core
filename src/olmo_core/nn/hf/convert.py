@@ -916,6 +916,116 @@ def convert_qwen4_moe_state_from_hf(
     return state, mixer_state
 
 
+def convert_gemma4_state_from_hf(
+    config: Mapping[str, Any],
+    hf_state: Mapping[str, Any],
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    """
+    Convert an HF Gemma 4 checkpoint (``model_type: gemma4``, e.g.
+    ``google/gemma-4-26B-A4B-it``) to :class:`~olmo_core.nn.vision.gemma4_vl.Gemma4VL`'s parts.
+
+    - Gemma 4's RMSNorm multiplies by its weight directly (no ``1 + weight`` as in Gemma 3), so
+      norm weights copy unchanged.
+    - The MoE expert weights are transposed for grouped GEMMs: ``gate_up_proj`` ``(E, 2I, D)``
+      (gate rows first) becomes ``w_gate_up`` ``(E, D, 2I)`` and ``down_proj`` ``(E, D, I)``
+      becomes ``w_down`` ``(E, I, D)``.
+    - The tied ``lm_head.weight`` is dropped (the LM head reads the embedding).
+    - Audio-tower and audio-embedder weights are skipped; any other unused key raises.
+
+    :param config: The checkpoint's ``config.json`` mapping.
+    :param hf_state: Checkpoint tensors (``model.language_model.*``, ``model.vision_tower.*``,
+        ``model.embed_vision.*``).
+
+    :returns: ``(lm_state, vision_state, embedder_state)``.
+    """
+    tc = config["text_config"]
+    used: set[str] = set()
+    state = {
+        k: v for k, v in hf_state.items() if "audio_tower." not in k and "embed_audio." not in k
+    }
+    tied = config.get("tie_word_embeddings", tc.get("tie_word_embeddings", True))
+    if "lm_head.weight" in state and tied:
+        used.add("lm_head.weight")
+
+    lm: Dict[str, Any] = {}
+    p = "model.language_model."
+    lm["embeddings.weight"] = _take(state, used, f"{p}embed_tokens.weight")
+    lm["norm.weight"] = _take(state, used, f"{p}norm.weight")
+    if not tied:
+        lm["w_out.weight"] = _take(state, used, "lm_head.weight")
+    norms = {
+        "input_layernorm": "attention_norm",
+        "post_attention_layernorm": "post_attention_norm",
+        "pre_feedforward_layernorm": "feed_forward_norm",
+        "post_feedforward_layernorm": "post_feed_forward_norm",
+        "post_feedforward_layernorm_1": "post_feed_forward_norm_1",
+        "pre_feedforward_layernorm_2": "moe_norm",
+        "post_feedforward_layernorm_2": "post_moe_norm",
+    }
+    linears = {
+        "self_attn.q_proj": "attention.w_q",
+        "self_attn.k_proj": "attention.w_k",
+        "self_attn.v_proj": "attention.w_v",
+        "self_attn.o_proj": "attention.w_out",
+        "self_attn.q_norm": "attention.q_norm",
+        "self_attn.k_norm": "attention.k_norm",
+        "mlp.gate_proj": "feed_forward.w1",
+        "mlp.down_proj": "feed_forward.w2",
+        "mlp.up_proj": "feed_forward.w3",
+        "router.proj": "moe.router",
+        **norms,
+    }
+    for i in range(tc["num_hidden_layers"]):
+        hp, op = f"{p}layers.{i}.", f"blocks.{i}."
+        for hf_name, olmo_name in linears.items():
+            key = f"{hp}{hf_name}.weight"
+            if key in state:
+                lm[f"{op}{olmo_name}.weight"] = _take(state, used, key)
+        lm[f"{op}layer_scalar"] = _take(state, used, f"{hp}layer_scalar")
+        if f"{hp}router.scale" in state:
+            lm[f"{op}moe.router_scale"] = _take(state, used, f"{hp}router.scale")
+            lm[f"{op}moe.per_expert_scale"] = _take(state, used, f"{hp}router.per_expert_scale")
+            gate_up = _take(state, used, f"{hp}experts.gate_up_proj")
+            lm[f"{op}moe.w_gate_up"] = gate_up.transpose(1, 2).contiguous()
+            down = _take(state, used, f"{hp}experts.down_proj")
+            lm[f"{op}moe.w_down"] = down.transpose(1, 2).contiguous()
+
+    vision: Dict[str, Any] = {}
+    vp = "model.vision_tower."
+    vision["input_proj.weight"] = _take(state, used, f"{vp}patch_embedder.input_proj.weight")
+    vision["position_embedding_table"] = _take(
+        state, used, f"{vp}patch_embedder.position_embedding_table"
+    )
+    for name in ("std_bias", "std_scale"):
+        if f"{vp}{name}" in state:
+            vision[name] = _take(state, used, f"{vp}{name}")
+    vlinears = {
+        "self_attn.q_proj.linear": "attention.w_q",
+        "self_attn.k_proj.linear": "attention.w_k",
+        "self_attn.v_proj.linear": "attention.w_v",
+        "self_attn.o_proj.linear": "attention.w_out",
+        "self_attn.q_norm": "attention.q_norm",
+        "self_attn.k_norm": "attention.k_norm",
+        "mlp.gate_proj.linear": "feed_forward.w1",
+        "mlp.down_proj.linear": "feed_forward.w2",
+        "mlp.up_proj.linear": "feed_forward.w3",
+        "input_layernorm": "attention_norm",
+        "post_attention_layernorm": "post_attention_norm",
+        "pre_feedforward_layernorm": "feed_forward_norm",
+        "post_feedforward_layernorm": "post_feed_forward_norm",
+    }
+    for i in range(config["vision_config"]["num_hidden_layers"]):
+        hp = f"{vp}encoder.layers.{i}."
+        for hf_name, olmo_name in vlinears.items():
+            vision[f"blocks.{i}.{olmo_name}.weight"] = _take(state, used, f"{hp}{hf_name}.weight")
+
+    embedder = {
+        "projection.weight": _take(state, used, "model.embed_vision.embedding_projection.weight")
+    }
+    _require_exact_state_keys(state, used, state_name="Gemma 4 checkpoint")
+    return lm, vision, embedder
+
+
 # ---------------------------------------------------------------------------
 # olmo3moe (MoE-v2) conversion.
 #
