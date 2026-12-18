@@ -50,8 +50,32 @@ torchrun \
     --rdzv_backend=c10d \
     --rdzv_endpoint="${LEADER}:29400" \
     --rdzv_id="fault32b_p1_${EXP_TAG}" \
-    src/scripts/telemetry/olmo3_32b_power_run.py train "${RUN_NAME}" "${CLUSTER}"
+    src/scripts/telemetry/olmo3_32b_power_run.py train "${RUN_NAME}" "${CLUSTER}" &
+TR_PID=$!
+
+# Watcher: once the faulted replica crashes & touches .p1_done_r*, hold surviving
+# replicas in realistic NCCL hang for 30s, then force-reap their local torchrun
+# tree so all 8 nodes enter the synchronized 90s cluster-wide idle cliff cleanly.
+(
+    while kill -0 "${TR_PID}" 2>/dev/null; do
+        if ls "${TELEM_DIR}"/.p1_done_r* >/dev/null 2>&1; then
+            echo "[fault_32b] replica=${REPLICA_RANK} saw peer fault; holding 30s NCCL hang before cluster teardown..."
+            sleep 30
+            if kill -0 "${TR_PID}" 2>/dev/null; then
+                pkill -9 -P "${TR_PID}" 2>/dev/null || true
+                kill -9 "${TR_PID}" 2>/dev/null || true
+            fi
+            break
+        fi
+        sleep 2
+    done
+) &
+WATCHER_PID=$!
+
+wait "${TR_PID}"
 P1_RC=$?
+kill "${WATCHER_PID}" 2>/dev/null || true
+wait "${WATCHER_PID}" 2>/dev/null || true
 set -e
 
 echo "[fault_32b] replica=${REPLICA_RANK} Phase 1 exited with rc=${P1_RC}"
