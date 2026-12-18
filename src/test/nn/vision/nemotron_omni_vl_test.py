@@ -75,6 +75,35 @@ def _patch_remote_code(model_cls) -> None:
     mod.create_causal_mask = create_causal_mask
 
 
+def _restore_init_buffers(hf) -> None:
+    """
+    Re-create the HF vision tower's buffers that the checkpoint does not store.
+
+    ``from_pretrained`` in transformers 5 builds the model on the meta device, so buffers that
+    RADIO fills in ``__init__`` and that are absent from the checkpoint (e.g.
+    ``radio_model.summary_idxs``) come out uninitialized and index out of range on GPU. Build the
+    vision tower once on CPU with its normal init and copy those buffers over.
+    """
+    from huggingface_hub import hf_hub_download
+    from transformers import AutoModel
+
+    with open(hf_hub_download(MODEL_ID, "model.safetensors.index.json")) as f:
+        stored = set(json.load(f)["weight_map"])
+    with torch.device("cpu"):
+        fresh = AutoModel.from_config(hf.config.vision_config, trust_remote_code=True)
+    fresh.radio_model.make_preprocessor_external()
+    fresh_bufs = dict(fresh.named_buffers())
+    for name, buf in list(hf.vision_model.named_buffers()):
+        if f"vision_model.{name}" in stored or name not in fresh_bufs:
+            continue
+        module_name, _, attr = name.rpartition(".")
+        module = hf.vision_model.get_submodule(module_name)
+        src = fresh_bufs[name]
+        dtype = buf.dtype if buf.is_floating_point() and src.is_floating_point() else src.dtype
+        setattr(module, attr, src.to(device=buf.device, dtype=dtype))
+    del fresh
+
+
 def _remote_classes():
     """The checkpoint's remote-code config and model classes (HF cache only, no download)."""
     pytest.importorskip("timm")
@@ -345,6 +374,7 @@ def test_nemotron_omni_real_checkpoint_matches_hf():
         .eval()
     )
     _patch_remote_code(type(hf))
+    _restore_init_buffers(hf)
     # The config asks for flash_attention_2 and the top-level wrapper accepts only eager or
     # flash: load eager (non-flash RADIO attention), then switch the LLM to sdpa with the shim's
     # explicit mask.
