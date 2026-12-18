@@ -507,8 +507,12 @@ def _build_lm_config(text_cfg, total_vocab_size: int, n_extra_vocab: int = 0) ->
     if hidden_size == 4096 and n_layers == 32:
         # Olmo3-7B layout (per-channel qk_norm). Molmo2-O-7B applies YaRN only to the layers
         # listed in `rope_scaling_layers`; `_apply_hf_rope_scaling` mirrors that per layer.
+        # No sliding window: OLMo3's [4096, 4096, 4096, -1] pattern is dropped because
+        # neither HF Molmo2 (`text_config.sliding_window` is None, plain causal mask) nor
+        # mm_olmo, which trained Molmo2-O-7B, ever applies one.
         lm_cfg = TransformerConfig.olmo3_7B(
             vocab_size=total_vocab_size,
+            sliding_window=None,
             n_extra_vocab=n_extra_vocab,
             rope_theta=rope_theta,
             # mm_olmo's Molmo2 llm configs all set `rope_full_precision: true`.
@@ -527,9 +531,10 @@ def _apply_hf_rope_scaling(lm_cfg: TransformerConfig, text_cfg) -> TransformerCo
     """Apply an HF Molmo2 ``text_config.rope_scaling`` to ``lm_cfg``.
 
     HF Molmo2 keeps two rotary embeddings when ``rope_scaling_layers`` is set: the scaled
-    one for the listed layers and the unscaled default for the rest (Molmo2-O-7B scales its
-    24 sliding-window layers and leaves the 8 full-attention layers unscaled, the reverse of
-    :meth:`TransformerConfig.with_rope_scaling`'s default). Those layers get a
+    one for the listed layers and the unscaled default for the rest (Molmo2-O-7B scales
+    three of every four layers, the ones OLMo3 runs with a sliding window, and leaves every
+    fourth layer unscaled: the reverse of :meth:`TransformerConfig.with_rope_scaling`'s
+    default). Those layers get a
     ``block_overrides`` entry whose RoPE carries the scaling; with no
     ``rope_scaling_layers`` every layer is scaled.
 

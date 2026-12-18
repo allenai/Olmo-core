@@ -59,6 +59,8 @@ def _tiny_hf_config():
         n_layers=_N_LAYERS,
         n_heads=_N_HEADS,
         head_dim=_HEAD_DIM,
+        # Like the loader's O-7B config: HF Molmo2 has no sliding window.
+        sliding_window=None,
         rope_full_precision=True,
         attn_backend=AttentionBackendName.torch,
     )
@@ -246,3 +248,24 @@ def test_o_style_parity_needs_the_per_layer_yarn():
         hf_logits = hf(input_ids=input_ids, use_cache=False).logits.float()
         our_logits = ours(input_ids=input_ids).float()[..., : hf_logits.shape[-1]]
     assert (hf_logits - our_logits).abs().max().item() > 1e-2
+
+
+def test_o7b_config_has_full_attention_and_yarn_on_listed_layers():
+    """The real O-7B config: no sliding window on any layer (HF Molmo2 applies none), YaRN
+    exactly on ``rope_scaling_layers``."""
+    from transformers import AutoConfig
+
+    from olmo_core.nn.vision.molmo2_loader import molmo2_config_from_hf_config
+
+    if not _hf_cache_has(_MODEL_ID):
+        pytest.skip(f"{_MODEL_ID} config not in HF cache")
+    ensure_default_rope_registered()
+    hf_config = AutoConfig.from_pretrained(_MODEL_ID, trust_remote_code=True, local_files_only=True)
+    assert getattr(hf_config.text_config, "sliding_window", None) is None
+    lm = molmo2_config_from_hf_config(hf_config).lm.build(init_device="meta")
+    windows = {block.attention.backend.window_size for block in lm.blocks.values()}
+    assert windows == {(-1, -1)}, f"O-7B must not use a sliding window, got {windows}"
+    scaled = [
+        int(idx) for idx, block in lm.blocks.items() if block.attention.rope.scaling is not None
+    ]
+    assert scaled == hf_config.text_config.rope_scaling_layers
