@@ -905,19 +905,35 @@ def _cached_gdn_forward(gdn: nn.Module, slot: _Slot):
     return forward
 
 
+def _cached_mamba2_forward(mixer: nn.Module, slot: _Slot):
+    """A ``NemotronMamba2Mixer.forward`` that continues from (and updates) the SSM state and the
+    short-convolution tail in ``slot.cache`` (``state`` and ``conv[0]``)."""
+
+    def forward(x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        del kwargs
+        cache = slot.cache
+        conv = None if cache.conv is None else cache.conv[0]
+        out, conv, cache.state = mixer.forward_with_state(x, conv, cache.state)  # type: ignore[operator]
+        cache.conv = [conv]
+        return out
+
+    return forward
+
+
 @contextmanager
 def _decode_cache(lm: nn.Module) -> Iterator[List[_Slot]]:
     """Give every block's sequence mixer decode state for the duration of the context.
 
-    Softmax-attention mixers get a caching ``sdpa``; Gated DeltaNet mixers a state-keeping
-    ``forward``. Both are instance attributes, removed on exit, so the module is unchanged
-    afterwards. Yields one :class:`_Slot` per block, in block order; assigning a slot's
+    Softmax-attention mixers get a caching ``sdpa``; Gated DeltaNet and Nemotron Mamba2 mixers a
+    state-keeping ``forward``; Nemotron MoE mixers (stateless) are left alone. The patches are
+    instance attributes, removed on exit, so the module is unchanged afterwards. Yields one :class:`_Slot` per block, in block order; assigning a slot's
     ``cache`` switches which state that block uses. A block with a ``bind_decode_slot`` method
     (e.g. :class:`~olmo_core.nn.moe.v2.qwen4.Qwen4TransformerBlock`) is handed its slot too, and
     ``None`` on exit, so it can keep its own state in ``slot.cache.aux``.
     """
     from olmo_core.nn.attention import Attention
-    from olmo_core.nn.attention.recurrent import GatedDeltaNet
+    from olmo_core.nn.attention.recurrent import GatedDeltaNet, NemotronMamba2Mixer
+    from olmo_core.nn.moe.v2.nemotron import NemotronMoE
 
     patched: List[Tuple[nn.Module, str]] = []
     slots: List[_Slot] = []
@@ -932,6 +948,11 @@ def _decode_cache(lm: nn.Module) -> Iterator[List[_Slot]]:
             elif isinstance(mixer, Attention):
                 mixer.sdpa = _cached_sdpa(mixer, slot)  # type: ignore[method-assign]
                 patched.append((mixer, "sdpa"))
+            elif isinstance(mixer, NemotronMamba2Mixer):
+                mixer.forward = _cached_mamba2_forward(mixer, slot)  # type: ignore[method-assign]
+                patched.append((mixer, "forward"))
+            elif isinstance(mixer, NemotronMoE):
+                pass  # per-token, no state
             else:
                 raise NotImplementedError(
                     f"cached decoding does not support {type(mixer).__name__} blocks"

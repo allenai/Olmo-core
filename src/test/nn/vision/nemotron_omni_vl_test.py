@@ -1,0 +1,418 @@
+"""
+Parity tests for native **Nemotron-3 Nano Omni** (:mod:`olmo_core.nn.vision.nemotron_omni_vl`).
+
+1. A tiny random HF ``NemotronH_Nano_Omni_Reasoning_V3`` (the checkpoint's own remote code: a
+   2-block RADIO ViT, the pixel-shuffle projector and a 6-layer hybrid Mamba2 / MoE / attention LM
+   with several Mamba2 chunks per prompt) loaded through
+   :func:`~olmo_core.nn.vision.nemotron_omni_vl.load_nemotron_omni_vl_from_hf`: logits must match
+   HF's (CPU, fp32).
+2. On the same tiny model: cached greedy == uncached greedy, and batched == single-prompt.
+3. ``nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16`` (GPU, bf16, if in the local HF cache)
+   vs HF with its CUDA kernels (``pip install kernels``): vision features, next-token logits,
+   40-token greedy; plus bf16 decode throughput at batch 8 / 32.
+
+The HF reference needs the checkpoint's remote code and the C-RADIOv4-H code in the HF cache, and
+``timm``; tests skip otherwise.
+"""
+
+import copy
+import json
+import os
+import tempfile
+import time
+
+import pytest
+import torch
+
+from olmo_core.testing.utils import requires_gpu
+
+transformers = pytest.importorskip("transformers")
+
+MODEL_ID = "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16"
+IMAGE_TOKEN, IMG_START, IMG_END = 18, 19, 20
+EOS = 11
+NEAR_TIE = 0.25  # bf16: largest logit gap at a greedy split that still counts as a tie
+
+
+def _patch_remote_code(model_cls) -> None:
+    """
+    The checkpoint's ``modeling_nemotron_h.py`` calls ``create_causal_mask(input_embeds=...,
+    cache_position=...)`` with a cache lacking the methods newer transformers expects, while also
+    importing helpers that only exist from transformers 5.2 on; no released transformers runs it
+    unmodified. Replace that call in the remote module (idempotently) with the explicit additive
+    causal + key-padding mask it is meant to produce (the attention layers have no RoPE, sliding
+    window or other masking).
+    """
+    import sys
+
+    lm_cls = sys.modules[model_cls.__module__].NemotronHForCausalLM
+    mod = sys.modules[lm_cls.__module__]
+    if getattr(mod.create_causal_mask, "_olmo_shim", False):
+        return
+
+    def create_causal_mask(
+        config=None,
+        input_embeds=None,
+        inputs_embeds=None,
+        attention_mask=None,
+        cache_position=None,
+        **kwargs,
+    ):
+        del config, kwargs
+        x = input_embeds if input_embeds is not None else inputs_embeds
+        bsz, q_len = x.shape[:2]
+        past = int(cache_position[0]) if cache_position is not None else 0
+        kv_len = past + q_len
+        rows = torch.arange(q_len, device=x.device)[:, None] + past
+        allowed = torch.arange(kv_len, device=x.device)[None, :] <= rows
+        allowed = allowed[None, None].expand(bsz, 1, q_len, kv_len)
+        if attention_mask is not None and attention_mask.ndim == 2:
+            allowed = allowed & attention_mask[:, None, None, :kv_len].bool()
+        mask = torch.zeros(allowed.shape, dtype=x.dtype, device=x.device)
+        return mask.masked_fill(~allowed, torch.finfo(x.dtype).min)
+
+    create_causal_mask._olmo_shim = True  # type: ignore[attr-defined]
+    mod.create_causal_mask = create_causal_mask
+
+
+def _remote_classes():
+    """The checkpoint's remote-code config and model classes (HF cache only, no download)."""
+    pytest.importorskip("timm")
+    from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+    try:
+        cfg_cls = get_class_from_dynamic_module(
+            "configuration.NemotronH_Nano_Omni_Reasoning_V3_Config", MODEL_ID
+        )
+        model_cls = get_class_from_dynamic_module(
+            "modeling.NemotronH_Nano_Omni_Reasoning_V3", MODEL_ID
+        )
+    except Exception as e:  # noqa: BLE001
+        pytest.skip(f"remote code for {MODEL_ID} unavailable: {e}")
+    _patch_remote_code(model_cls)
+    return cfg_cls, model_cls
+
+
+def _real_config() -> dict:
+    from huggingface_hub import hf_hub_download
+
+    try:
+        path = hf_hub_download(MODEL_ID, "config.json")
+    except Exception as e:  # noqa: BLE001
+        pytest.skip(f"{MODEL_ID} config unavailable: {e}")
+    with open(path) as f:
+        return json.load(f)
+
+
+def _tiny_config() -> dict:
+    cfg = _real_config()
+    cfg = copy.deepcopy(cfg)
+    cfg["sound_config"] = None
+    cfg["projector_hidden_size"] = 64
+    cfg["vit_hidden_size"] = 32
+    cfg["torch_dtype"] = "float32"
+    llm = cfg["llm_config"]
+    llm.update(
+        vocab_size=256,
+        hidden_size=64,
+        hybrid_override_pattern="MEM*EM",
+        num_hidden_layers=6,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        mamba_num_heads=4,
+        mamba_head_dim=16,
+        n_groups=2,
+        ssm_state_size=8,
+        chunk_size=8,
+        intermediate_size=32,
+        moe_intermediate_size=32,
+        moe_shared_expert_intermediate_size=48,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        # HF's CPU (torch) path clamps dt at time_step_min; keep that clamp inert so it matches the
+        # kernel path (``time_step_limit``) that ours follows.
+        time_step_min=1e-6,
+        torch_dtype="float32",
+    )
+    vis = cfg["vision_config"]
+    vis["torch_dtype"] = "float32"
+    args = vis["args"]
+    args.update(
+        model="vit_tiny_patch16_224",
+        model_kwargs={"embed_dim": 32, "depth": 2, "num_heads": 2},
+        cpe_max_size=128,
+        register_multiple=4,
+        dtype="float32",
+        teachers=[
+            {"name": "a", "use_summary": True, "type": "x", "model": "x"},
+            {"name": "b", "use_summary": False, "type": "x", "model": "x"},
+        ],
+    )
+    return cfg
+
+
+def _tiny_hf_model(cfg: dict):
+    cfg_cls, model_cls = _remote_classes()
+    torch.manual_seed(0)
+    hf_cfg = cfg_cls(**{k: v for k, v in cfg.items() if k not in ("architectures", "auto_map")})
+    hf_cfg._attn_implementation = "eager"
+    hf_cfg.llm_config._attn_implementation = "eager"
+    model = model_cls(hf_cfg).float().eval()
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if name.endswith(("norm.weight", "norm1.weight", "norm2.weight", "mlp1.0.weight")):
+                p.add_(0.1 * torch.randn_like(p))
+            elif "pos_embed" in name or "cls_token" in name:
+                p.normal_(0, 0.5)
+        for mod in model.modules():
+            if hasattr(mod, "e_score_correction_bias"):
+                mod.e_score_correction_bias.normal_(0, 0.1)
+
+    # HF casts ViT features to bf16 before the projector; keep them fp32 for the CPU comparison.
+    def _extract(pixel_values):
+        vit = model.vision_model(pixel_values.float()).features
+        p = 16
+        B, _, H, W = pixel_values.shape
+        vit = vit.reshape(B, H // p, W // p, -1)
+        vit = model.pixel_shuffle(vit, scale_factor=model.downsample_ratio)
+        return model.mlp1(vit.reshape(B, -1, vit.shape[-1]))
+
+    model._extract_feature_single = _extract
+    return model
+
+
+def _ours_from_hf(cfg: dict, hf_model, dtype=torch.float32, device="cpu"):
+    from olmo_core.nn.vision.nemotron_omni_vl import load_nemotron_omni_vl_from_hf
+
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "config.json"), "w") as f:
+            json.dump(cfg, f)
+        model, _ = load_nemotron_omni_vl_from_hf(
+            d, device=device, dtype=dtype, hf_state=hf_model.state_dict(), load_processor=False
+        )
+    return model
+
+
+def _prompt(n_img_tokens: int, n_text: int, seed: int) -> torch.Tensor:
+    g = torch.Generator().manual_seed(seed)
+    text = torch.randint(30, 256, (n_text,), generator=g).tolist()
+    ids = text[:3] + [IMG_START] + [IMAGE_TOKEN] * n_img_tokens + [IMG_END] + text[3:]
+    return torch.tensor([ids])
+
+
+def _image(h: int, w: int, seed: int) -> torch.Tensor:
+    return torch.randn(1, 3, h, w, generator=torch.Generator().manual_seed(seed))
+
+
+def test_nemotron_omni_tiny_logits_match_hf():
+    cfg = _tiny_config()
+    hf = _tiny_hf_model(cfg)
+    ours = _ours_from_hf(cfg, hf)
+
+    pixel_values = _image(64, 96, 0)  # 4 x 6 patches -> 6 image tokens
+    ids = _prompt(6, 40, 1)  # 48 tokens: 6 Mamba2 chunks of 8
+    with torch.no_grad():
+        ref_vis = hf.extract_feature(pixel_values)
+        vis = ours.encode_images(pixel_values)
+        torch.testing.assert_close(
+            vis, ref_vis.reshape(-1, ref_vis.shape[-1]), atol=1e-5, rtol=1e-4
+        )
+
+        ref = hf(
+            pixel_values=pixel_values,
+            input_ids=ids,
+            image_flags=torch.ones(1, 1, dtype=torch.long),
+        ).logits
+        out = ours(ids, pixel_values)
+    diff = (out - ref).abs()
+    print(f"tiny logits: max abs diff {diff.max().item():.3e}, mean {diff.mean().item():.3e}")
+    assert diff.max().item() < 1e-4
+    assert torch.equal(out.argmax(-1), ref.argmax(-1))
+
+
+def test_nemotron_omni_tiny_cached_and_batched_match_uncached():
+    cfg = _tiny_config()
+    hf = _tiny_hf_model(cfg)
+    ours = _ours_from_hf(cfg, hf)
+
+    prompts = [
+        (_prompt(6, 40, 1), _image(64, 96, 0)),
+        (_prompt(4, 13, 2), _image(64, 64, 3)),
+        (_prompt(9, 21, 4), [_image(96, 96, 5)[0]]),
+    ]
+    budgets = [12, 5, 9]
+    uncached = [
+        ours.generate(ids, pv, max_new_tokens=b, use_cache=False)
+        for (ids, pv), b in zip(prompts, budgets)
+    ]
+    cached = [
+        ours.generate(ids, pv, max_new_tokens=b, use_cache=True)
+        for (ids, pv), b in zip(prompts, budgets)
+    ]
+    batched = ours.generate_batch(prompts, max_new_tokens=budgets)
+    as_dicts = ours.generate_batch(
+        [
+            {"input_ids": ids, "attention_mask": torch.ones_like(ids), "pixel_values": pv}
+            for ids, pv in prompts
+        ],
+        max_new_tokens=budgets,
+    )
+    assert cached == uncached
+    assert batched == uncached
+    assert as_dicts == uncached
+    assert [len(t) for t in uncached] == budgets
+
+
+def test_nemotron_omni_tiny_hf_greedy_matches():
+    """Our cached greedy decode against HF's own ``generate`` (with its hybrid cache)."""
+    cfg = _tiny_config()
+    hf = _tiny_hf_model(cfg)
+    ours = _ours_from_hf(cfg, hf)
+    ids, pv = _prompt(6, 40, 1), _image(64, 96, 0)
+    with torch.no_grad():
+        ref = hf.generate(
+            pixel_values=pv,
+            input_ids=ids,
+            attention_mask=torch.ones_like(ids),
+            max_new_tokens=16,
+            do_sample=False,
+            eos_token_id=None,
+            pad_token_id=0,
+        )
+    ref_new = ref[0].tolist()
+    if len(ref_new) > 16:  # some transformers versions return prompt + new tokens
+        ref_new = ref_new[ids.shape[1] :]
+    assert ours.generate(ids, pv, max_new_tokens=16) == ref_new
+
+
+# ---------------------------------------------------------------------------
+# Real checkpoint (GPU)
+# ---------------------------------------------------------------------------
+
+
+def _hf_cache_has_weights() -> bool:
+    from huggingface_hub import try_to_load_from_cache
+
+    p = try_to_load_from_cache(MODEL_ID, "model.safetensors.index.json")
+    return isinstance(p, str)
+
+
+def _example_image():
+    from huggingface_hub import hf_hub_download
+    from PIL import Image
+
+    return Image.open(hf_hub_download(MODEL_ID, "media/example1a.jpeg")).convert("RGB")
+
+
+def _inputs(processor, image, question: str):
+    chat = [
+        {
+            "role": "user",
+            "content": [{"type": "image"}, {"type": "text", "text": question}],
+        }
+    ]
+    text = processor.apply_chat_template(
+        chat, tokenize=False, add_generation_prompt=True, enable_thinking=False
+    )
+    return processor(text=[text], images=[image], return_tensors="pt")
+
+
+@requires_gpu
+def test_nemotron_omni_real_checkpoint_matches_hf():
+    if not _hf_cache_has_weights():
+        pytest.skip(f"{MODEL_ID} weights not in the HF cache")
+    from transformers import AutoModel, AutoProcessor
+
+    from olmo_core.nn.vision.nemotron_omni_vl import load_nemotron_omni_vl_from_hf
+
+    device = torch.device("cuda")
+    processor = AutoProcessor.from_pretrained(MODEL_ID, trust_remote_code=True)
+    inputs = _inputs(processor, _example_image(), "Describe this image in detail.")
+    ids = inputs["input_ids"].to(device)
+    pv = inputs["pixel_values"].to(device, torch.bfloat16)
+    n_new = 40
+
+    # --- HF reference (bf16, its CUDA kernels), captured then freed ---
+    hf = (
+        AutoModel.from_pretrained(
+            MODEL_ID, trust_remote_code=True, torch_dtype=torch.bfloat16, attn_implementation="sdpa"
+        )
+        .to(device)
+        .eval()
+    )
+    _patch_remote_code(type(hf))
+    # The config asks for flash_attention_2; use sdpa with the explicit mask instead.
+    hf.config.llm_config._attn_implementation = "sdpa"
+    import sys
+
+    mod = sys.modules[type(hf.language_model).__module__]
+    print("HF mamba fast path:", getattr(mod, "is_fast_path_available", None))
+    with torch.no_grad():
+        ref_vis = hf.extract_feature(pv).float().cpu()
+        ref_logits = (
+            hf(pixel_values=pv, input_ids=ids, image_flags=torch.ones(1, 1, dtype=torch.long))
+            .logits[0]
+            .float()
+            .cpu()
+        )
+        ref_gen = hf.generate(
+            pixel_values=pv,
+            input_ids=ids,
+            attention_mask=torch.ones_like(ids),
+            max_new_tokens=n_new,
+            do_sample=False,
+            eos_token_id=None,
+        )[0].tolist()
+    if len(ref_gen) > n_new:
+        ref_gen = ref_gen[ids.shape[1] :]
+    del hf
+    torch.cuda.empty_cache()
+
+    # --- Ours ---
+    t0 = time.time()
+    model, _ = load_nemotron_omni_vl_from_hf(
+        MODEL_ID, device="cuda", dtype=torch.bfloat16, load_processor=False
+    )
+    print(f"load: {time.time() - t0:.0f}s, {torch.cuda.memory_allocated() / 2**30:.1f} GiB")
+    with torch.no_grad():
+        vis = model.encode_images(pv).float().cpu()
+        logits = model(ids, pv)[0].float().cpu()
+        # Teacher-forced over HF's continuation.
+        tf_ids = torch.cat([ids, torch.tensor([ref_gen], device=device)], dim=1)
+        tf_logits = model(tf_ids, pv)[0, ids.shape[1] - 1 : -1].float().cpu()
+    gen = model.generate(ids, pv, max_new_tokens=n_new)
+
+    vis_rel = ((vis - ref_vis).norm() / ref_vis.norm()).item()
+    print(f"vision: rel diff {vis_rel:.3e}, max abs {(vis - ref_vis).abs().max().item():.3e}")
+    last = (logits[-1] - ref_logits[-1]).abs()
+    print(f"last-token logits: max abs diff {last.max().item():.3f}")
+    agree = (logits.argmax(-1) == ref_logits.argmax(-1)).float().mean().item()
+    print(f"prompt argmax agreement {agree:.4f} over {logits.shape[0]} positions")
+    tf_agree = (tf_logits.argmax(-1) == torch.tensor(ref_gen)).float().mean().item()
+    print(f"teacher-forced argmax agreement with HF greedy: {tf_agree:.4f}")
+    print("HF  :", processor.tokenizer.decode(ref_gen))
+    print("ours:", processor.tokenizer.decode(gen))
+
+    assert vis_rel < 2e-2
+    assert logits[-1].argmax() == ref_logits[-1].argmax()
+    if gen != ref_gen[: len(gen)]:
+        k = next(i for i, (a, b) in enumerate(zip(gen, ref_gen)) if a != b)
+        row = tf_logits[k]
+        gap = (row[gen[k]] - row[ref_gen[k]]).abs().item()
+        print(f"greedy split at {k}: ours {gen[k]} vs HF {ref_gen[k]}, our logit gap {gap:.3f}")
+        assert gap < NEAR_TIE
+
+    # --- Throughput (bf16) ---
+    for bs in (8, 32):
+        prompts = [(ids, pv)] * bs
+        torch.cuda.synchronize()
+        t0 = time.time()
+        outs = model.generate_batch(prompts, max_new_tokens=128)
+        torch.cuda.synchronize()
+        dt = time.time() - t0
+        n_tok = sum(len(o) for o in outs)
+        print(
+            f"throughput bs={bs}: {n_tok / dt:.1f} tok/s ({n_tok} tokens, {dt:.1f}s incl. prefill)"
+        )
+        assert all(o == outs[0] for o in outs)
