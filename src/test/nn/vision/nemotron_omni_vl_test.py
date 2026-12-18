@@ -257,9 +257,10 @@ def _tiny_hf_model(cfg: dict):
 def _hf_vision_in_fp32(model) -> None:
     """
     HF's ``_extract_feature_single`` casts the pixels to the vision config's dtype (bf16 in the
-    checkpoint) and the ViT features to bf16 before the projector; keep the vision path in fp32.
+    checkpoint) and the ViT features to bf16 before the projector, and the wrapper keeps the
+    vision tower and projector in bf16 even when loaded in fp32; run all of it in fp32.
     """
-    model.vision_model.float()
+    model.float()
     patch_size = model.vision_model.radio_model.model.patch_generator.patch_size
 
     def _extract(pixel_values):
@@ -584,6 +585,18 @@ def _compare_real_checkpoint(dtype: torch.dtype, kernel_path: bool = False, n_ne
     print(f"{tag} last-token logits: max abs diff {last.max().item():.4f}")
     agree = (logits.argmax(-1) == ref_logits.argmax(-1)).float().mean().item()
     print(f"{tag} prompt argmax agreement {agree:.4f} over {logits.shape[0]} positions")
+    # Positions whose input is an <image> placeholder predict nothing meaningful (flat logits).
+    text_pos = (ids[0] != IMAGE_TOKEN).cpu()
+    text_agree = (
+        (logits.argmax(-1)[text_pos] == ref_logits.argmax(-1)[text_pos]).float().mean().item()
+    )
+    rel_text = (
+        (logits[text_pos] - ref_logits[text_pos]).norm() / ref_logits[text_pos].norm()
+    ).item()
+    print(
+        f"{tag} text-position argmax agreement {text_agree:.4f} over {int(text_pos.sum())}"
+        f" positions, text-position logits rel diff {rel_text:.3e}"
+    )
     tf_agree = (tf_logits.argmax(-1) == torch.tensor(ref_gen)).float().mean().item()
     print(f"{tag} teacher-forced argmax agreement with HF greedy: {tf_agree:.4f}")
     print(f"{tag} HF  :", processor.tokenizer.decode(ref_gen))
