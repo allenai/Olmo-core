@@ -8,8 +8,8 @@ Parity tests for native **Nemotron-3 Nano Omni** (:mod:`olmo_core.nn.vision.nemo
    HF's (CPU, fp32).
 2. On the same tiny model: cached greedy == uncached greedy, and batched == single-prompt.
 3. ``nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16`` (GPU, bf16, if in the local HF cache)
-   vs HF with its CUDA kernels (``pip install kernels``): vision features, next-token logits,
-   40-token greedy; plus bf16 decode throughput at batch 8 / 32.
+   vs HF (its torch Mamba2 path with the dt clamp made inert, matching its kernel path): vision
+   features, next-token logits, 40-token greedy; plus bf16 decode throughput at batch 8 / 32.
 
 The HF reference needs the checkpoint's remote code and the C-RADIOv4-H code in the HF cache, and
 ``timm``; tests skip otherwise.
@@ -375,6 +375,15 @@ def test_nemotron_omni_real_checkpoint_matches_hf():
     )
     _patch_remote_code(type(hf))
     _restore_init_buffers(hf)
+    # transformers 5.22 has no hub mapping for causal-conv1d / mamba-ssm, so HF runs its torch
+    # Mamba2 path, which clamps dt at ``time_step_min`` (0.001); its CUDA-kernel path (which ours
+    # follows) uses ``time_step_limit`` = (0, 1e30), i.e. no clamp. Make the clamp inert.
+    n_mixers = 0
+    for m in hf.language_model.modules():
+        if hasattr(m, "time_step_min") and hasattr(m, "time_step_limit"):
+            m.time_step_min = 0.0
+            n_mixers += 1
+    assert n_mixers > 0
     # The config asks for flash_attention_2 and the top-level wrapper accepts only eager or
     # flash: load eager (non-flash RADIO attention), then switch the LLM to sdpa with the shim's
     # explicit mask.
