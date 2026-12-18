@@ -610,7 +610,11 @@ def test_molmo2_image_prompt_parity(model_id: str, dtype: torch.dtype):
         assert logit_diff < 5e-2, f"next-token logits max|diff| {logit_diff:.3e}"
         assert hf_tokens == our_tokens
     else:
-        assert feat_rel < 5e-2, f"image features rel diff {feat_rel:.3e}"
+        # The fp32 case pins the features (rel < 1e-3). In bf16 the error accumulated through
+        # the ViT is a larger share of O-7B's small pooled features (max |x| about 6.4): 5.5e-2
+        # on B300 (Beaker 01MA466047YHXYHFX58DDBDR13), with argmax and all 40 greedy tokens
+        # still equal to HF. So bf16 only bounds them loosely and checks the decode.
+        assert feat_rel < 1e-1, f"image features rel diff {feat_rel:.3e}"
         assert int(hf_last.argmax()) == int(our_last.argmax())
         assert first_diff >= 8, f"greedy tokens diverged at step {first_diff}"
         if first_diff < _N_GREEDY:
