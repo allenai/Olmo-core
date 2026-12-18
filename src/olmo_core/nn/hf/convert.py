@@ -1,6 +1,6 @@
 import logging
 import re
-from typing import Any, Dict, Iterator, List, Mapping
+from typing import Any, Dict, Iterator, List, Mapping, Tuple
 
 import torch
 from transformers import PretrainedConfig
@@ -442,7 +442,9 @@ def _apply_qwen3_5_norm_transform(state: Dict[str, Any]) -> Dict[str, Any]:
     Transform Qwen3.5 norm weights from HF format to OLMo format.
 
     HF Qwen3.5 uses zero-initialized RMSNorm weights with ``hidden_states * (1 + weight)``,
-    while OLMo uses ones-initialized weights with ``hidden_states * weight``.
+    while OLMo uses ones-initialized weights with ``hidden_states * weight``. The ``+ 1`` is done in
+    fp32: in a bf16 checkpoint's own dtype it would round the scales to 8 mantissa bits (HF adds the
+    1 in fp32 at run time).
     """
     norm_patterns = [
         "attention_norm.weight",
@@ -455,7 +457,7 @@ def _apply_qwen3_5_norm_transform(state: Dict[str, Any]) -> Dict[str, Any]:
     for key, value in state.items():
         if any(pattern in key for pattern in norm_patterns):
             if isinstance(value, torch.Tensor):
-                state[key] = value + 1.0
+                state[key] = value.float() + 1.0
 
     return state
 
@@ -527,6 +529,9 @@ def _convert_qwen3_5_gdn_layer(
     layer_idx: int,
     key_dim: int,
     value_dim: int,
+    *,
+    dense_mlp: bool = True,
+    pre_norms: bool = True,
 ) -> Dict[str, Any]:
     prefix = f"model.layers.{layer_idx}."
     olmo_prefix = f"blocks.{layer_idx}."
@@ -561,13 +566,15 @@ def _convert_qwen3_5_gdn_layer(
     state[f"{olmo_prefix}attention.A_log"] = hf_state[f"{prefix}linear_attn.A_log"]
     state[f"{olmo_prefix}attention.dt_bias"] = hf_state[f"{prefix}linear_attn.dt_bias"]
 
-    state[f"{olmo_prefix}attention_norm.weight"] = hf_state[f"{prefix}input_layernorm.weight"]
-    state[f"{olmo_prefix}feed_forward_norm.weight"] = hf_state[
-        f"{prefix}post_attention_layernorm.weight"
-    ]
-    state[f"{olmo_prefix}feed_forward.w1.weight"] = hf_state[f"{prefix}mlp.gate_proj.weight"]
-    state[f"{olmo_prefix}feed_forward.w2.weight"] = hf_state[f"{prefix}mlp.down_proj.weight"]
-    state[f"{olmo_prefix}feed_forward.w3.weight"] = hf_state[f"{prefix}mlp.up_proj.weight"]
+    if pre_norms:
+        state[f"{olmo_prefix}attention_norm.weight"] = hf_state[f"{prefix}input_layernorm.weight"]
+        state[f"{olmo_prefix}feed_forward_norm.weight"] = hf_state[
+            f"{prefix}post_attention_layernorm.weight"
+        ]
+    if dense_mlp:
+        state[f"{olmo_prefix}feed_forward.w1.weight"] = hf_state[f"{prefix}mlp.gate_proj.weight"]
+        state[f"{olmo_prefix}feed_forward.w2.weight"] = hf_state[f"{prefix}mlp.down_proj.weight"]
+        state[f"{olmo_prefix}feed_forward.w3.weight"] = hf_state[f"{prefix}mlp.up_proj.weight"]
 
     return state
 
@@ -593,6 +600,9 @@ def _convert_qwen3_5_attn_layer(
     layer_idx: int,
     n_heads: int,
     head_dim: int,
+    *,
+    dense_mlp: bool = True,
+    pre_norms: bool = True,
 ) -> Dict[str, Any]:
     prefix = f"model.layers.{layer_idx}."
     olmo_prefix = f"blocks.{layer_idx}."
@@ -609,13 +619,15 @@ def _convert_qwen3_5_attn_layer(
     state[f"{olmo_prefix}attention.q_norm.weight"] = hf_state[f"{prefix}self_attn.q_norm.weight"]
     state[f"{olmo_prefix}attention.k_norm.weight"] = hf_state[f"{prefix}self_attn.k_norm.weight"]
 
-    state[f"{olmo_prefix}attention_norm.weight"] = hf_state[f"{prefix}input_layernorm.weight"]
-    state[f"{olmo_prefix}feed_forward_norm.weight"] = hf_state[
-        f"{prefix}post_attention_layernorm.weight"
-    ]
-    state[f"{olmo_prefix}feed_forward.w1.weight"] = hf_state[f"{prefix}mlp.gate_proj.weight"]
-    state[f"{olmo_prefix}feed_forward.w2.weight"] = hf_state[f"{prefix}mlp.down_proj.weight"]
-    state[f"{olmo_prefix}feed_forward.w3.weight"] = hf_state[f"{prefix}mlp.up_proj.weight"]
+    if pre_norms:
+        state[f"{olmo_prefix}attention_norm.weight"] = hf_state[f"{prefix}input_layernorm.weight"]
+        state[f"{olmo_prefix}feed_forward_norm.weight"] = hf_state[
+            f"{prefix}post_attention_layernorm.weight"
+        ]
+    if dense_mlp:
+        state[f"{olmo_prefix}feed_forward.w1.weight"] = hf_state[f"{prefix}mlp.gate_proj.weight"]
+        state[f"{olmo_prefix}feed_forward.w2.weight"] = hf_state[f"{prefix}mlp.down_proj.weight"]
+        state[f"{olmo_prefix}feed_forward.w3.weight"] = hf_state[f"{prefix}mlp.up_proj.weight"]
 
     return state
 
@@ -667,6 +679,429 @@ def convert_qwen3_5_state_from_hf(
             raise ValueError(f"Unknown layer type {layer_types[layer_idx]!r} at layer {layer_idx}")
 
     return _apply_qwen3_5_norm_transform(olmo_state)
+
+
+def _convert_qwen3_5_moe_mlp(hf_state: Dict[str, Any], layer_idx: int) -> Dict[str, Any]:
+    """
+    Convert one Qwen3.5-MoE sparse MLP block to the MoE-v2 (OLMoDDP) layout.
+
+    HF stores the routed experts fused: ``experts.gate_up_proj`` of shape ``(E, 2I, D)``, whose
+    first ``I`` rows are the gate projection and the next ``I`` the up projection, and
+    ``experts.down_proj`` of shape ``(E, D, I)``. MoE-v2 keeps ``routed_experts.w_up_gate`` of shape
+    ``(E, 2I, D)`` with the *up* half first, and ``routed_experts.w_down`` of shape ``(E, I, D)``.
+    The shared expert is one column-packed ``(D, 2I)`` weight, ``[up | gate]``, and its sigmoid gate
+    and the router are flattened ``(E * D,)`` router weights.
+    """
+    prefix = f"model.layers.{layer_idx}.mlp."
+    olmo_prefix = f"blocks.{layer_idx}."
+    gate_up = hf_state[f"{prefix}experts.gate_up_proj"]
+    inter = gate_up.shape[1] // 2
+    gate, up = gate_up[:, :inter], gate_up[:, inter:]
+    shared = f"{prefix}shared_expert."
+    return {
+        f"{olmo_prefix}routed_experts.w_up_gate": torch.cat([up, gate], dim=1).contiguous(),
+        f"{olmo_prefix}routed_experts.w_down": hf_state[f"{prefix}experts.down_proj"]
+        .transpose(1, 2)
+        .contiguous(),
+        f"{olmo_prefix}routed_experts_router.weight": hf_state[f"{prefix}gate.weight"].reshape(-1),
+        f"{olmo_prefix}shared_experts.w_up_gate": torch.cat(
+            [hf_state[f"{shared}up_proj.weight"].T, hf_state[f"{shared}gate_proj.weight"].T], dim=1
+        ).contiguous(),
+        f"{olmo_prefix}shared_experts.w_down": hf_state[f"{shared}down_proj.weight"]
+        .T.unsqueeze(0)
+        .contiguous(),
+        f"{olmo_prefix}shared_experts_router.weight": hf_state[
+            f"{prefix}shared_expert_gate.weight"
+        ].reshape(-1),
+    }
+
+
+def convert_qwen3_5_moe_state_from_hf(
+    config: PretrainedConfig,
+    hf_state: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Convert a Hugging Face Qwen3.5-MoE text model state dict (``Qwen3.5-35B-A3B``,
+    ``Qwen3.6-35B-A3B``) to the MoE-v2 (OLMoDDP) layout built by
+    :func:`~olmo_core.nn.moe.v2.qwen.build_qwen3_moe_config_from_hf_config`.
+
+    Attention, Gated DeltaNet, norms, embeddings and the LM head convert as in
+    :func:`convert_qwen3_5_state_from_hf`; every layer's MLP is a sparse MoE block (routed experts,
+    a router, a shared expert and its sigmoid gate). Multi-token-prediction weights (``mtp.*``) are
+    not part of the model and are ignored.
+
+    :param config: The Hugging Face config (``Qwen3_5MoeConfig`` or its text config).
+    :param hf_state: A model state dict in HF format.
+    """
+    text_config = _get_qwen3_5_text_config(config)
+    hf_state = _normalize_qwen3_5_hf_state(hf_state)
+
+    layer_types: List[str] = list(text_config.layer_types)
+    key_dim = text_config.linear_num_key_heads * text_config.linear_key_head_dim
+    value_dim = text_config.linear_num_value_heads * text_config.linear_value_head_dim
+
+    olmo_state: Dict[str, Any] = {}
+    if "model.embed_tokens.weight" in hf_state:
+        olmo_state["embeddings.weight"] = hf_state["model.embed_tokens.weight"]
+    if "model.norm.weight" in hf_state:
+        olmo_state["lm_head.norm.weight"] = hf_state["model.norm.weight"]
+    if "lm_head.weight" in hf_state:
+        olmo_state["lm_head.w_out.weight"] = hf_state["lm_head.weight"]
+    elif (
+        getattr(text_config, "tie_word_embeddings", False)
+        and "model.embed_tokens.weight" in hf_state
+    ):
+        olmo_state["lm_head.w_out.weight"] = hf_state["model.embed_tokens.weight"]
+
+    for layer_idx in range(text_config.num_hidden_layers):
+        if layer_types[layer_idx] == "linear_attention":
+            olmo_state.update(
+                _convert_qwen3_5_gdn_layer(hf_state, layer_idx, key_dim, value_dim, dense_mlp=False)
+            )
+        elif layer_types[layer_idx] == "full_attention":
+            olmo_state.update(
+                _convert_qwen3_5_attn_layer(
+                    hf_state,
+                    layer_idx,
+                    text_config.num_attention_heads,
+                    text_config.head_dim,
+                    dense_mlp=False,
+                )
+            )
+        else:
+            raise ValueError(f"Unknown layer type {layer_types[layer_idx]!r} at layer {layer_idx}")
+        olmo_state.update(_convert_qwen3_5_moe_mlp(hf_state, layer_idx))
+
+    return _apply_qwen3_5_norm_transform(olmo_state)
+
+
+def _qwen4_hc_state(hf_state: Dict[str, Any], hf_prefix: str, olmo_prefix: str) -> Dict[str, Any]:
+    state = {
+        f"{olmo_prefix}hc_norm.weight": hf_state[f"{hf_prefix}hc_norm.weight"],
+        f"{olmo_prefix}w_mix_down.weight": hf_state[f"{hf_prefix}input_mix_weight_down.weight"],
+        f"{olmo_prefix}w_mix_up.weight": hf_state[f"{hf_prefix}input_mix_weight_up.weight"],
+    }
+    if f"{hf_prefix}block_inject_weight.weight" in hf_state:
+        state[f"{olmo_prefix}w_inject.weight"] = hf_state[f"{hf_prefix}block_inject_weight.weight"]
+    return state
+
+
+@beta_feature
+def convert_qwen4_moe_state_from_hf(
+    text_config: Mapping[str, Any],
+    hf_state: Dict[str, Any],
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Convert a Hugging Face Qwen4-MoE checkpoint's text weights (``Qwen/Qwen4-35B-A3B``) to the
+    layout built by :func:`~olmo_core.nn.moe.v2.qwen4.build_qwen4_moe_config_from_hf_config`.
+
+    The Gated DeltaNet, attention and MoE weights convert as for Qwen3.5-MoE (there are no
+    per-sub-layer pre-norms); each block also gets its two hyper-connections (``attn_hc``,
+    ``mlp_hc``), the QSA indexer of attention layers (``indexer``) and the PLE module of the
+    ``ple_layer_ids`` layers (``ple``; the checkpoint's ``ngram_embedding.shard_*`` slices are
+    concatenated in shard order). Qwen4's own norms (hyper-connection, indexer, PLE) keep HF's
+    ``1 + weight`` form; only the attention q/k norms (OLMo-core ``qwen_rms``) get ``+ 1``.
+    Multi-token-prediction weights (``mtp.*``) are ignored.
+
+    :param text_config: The HF ``text_config`` as a mapping.
+    :param hf_state: The checkpoint state dict (``model.language_model.*`` or ``model.*`` keys).
+
+    :returns: ``(lm_state, mixer_state)``: the LM's state dict and the final hyper-connection
+        mixer's (``hc_norm`` / ``w_mix_down`` / ``w_mix_up``).
+    """
+    from olmo_core.nn.moe.v2.qwen4 import Qwen4NGramEmbedding, Qwen4Options
+
+    raw = {k: v for k, v in hf_state.items() if not k.startswith("mtp.")}
+    mixer_prefix = next(
+        (k[: k.index("hyper_connection_mixer.")] for k in raw if "hyper_connection_mixer." in k),
+        None,
+    )
+    if mixer_prefix is None:
+        raise KeyError("no hyper_connection_mixer weights in the Qwen4 state dict")
+    mixer_state = _qwen4_hc_state(raw, f"{mixer_prefix}hyper_connection_mixer.", "")
+    hf = _normalize_qwen3_5_hf_state(raw)
+
+    layer_types = [
+        "full_attention" if t in ("full_attention", "indexed_attention") else t
+        for t in text_config["layer_types"]
+    ]
+    key_dim = text_config["linear_num_key_heads"] * text_config["linear_key_head_dim"]
+    value_dim = text_config["linear_num_value_heads"] * text_config["linear_value_head_dim"]
+    ple_layer_ids = sorted(set(text_config.get("ple_layer_ids") or []))
+
+    state: Dict[str, Any] = {"embeddings.weight": hf["model.embed_tokens.weight"]}
+    state["lm_head.w_out.weight"] = (
+        hf["lm_head.weight"] if "lm_head.weight" in hf else hf["model.embed_tokens.weight"]
+    )
+    for i, layer_type in enumerate(layer_types):
+        prefix, olmo = f"model.layers.{i}.", f"blocks.{i}."
+        if layer_type == "linear_attention":
+            state.update(
+                _convert_qwen3_5_gdn_layer(
+                    hf, i, key_dim, value_dim, dense_mlp=False, pre_norms=False
+                )
+            )
+        elif layer_type == "full_attention":
+            layer = _convert_qwen3_5_attn_layer(
+                hf,
+                i,
+                text_config["num_attention_heads"],
+                text_config["head_dim"],
+                dense_mlp=False,
+                pre_norms=False,
+            )
+            for name in ("q_norm", "k_norm"):
+                # In fp32: ``1 + w`` in the checkpoint's bf16 rounds to 8 mantissa bits (HF adds
+                # the 1 in fp32 at run time).
+                layer[f"{olmo}attention.{name}.weight"] = (
+                    layer[f"{olmo}attention.{name}.weight"].float() + 1.0
+                )
+            state.update(layer)
+            idx = f"{prefix}self_attn.indexer."
+            state[f"{olmo}indexer.w_qk.weight"] = hf[f"{idx}index_qk_proj.weight"]
+            state[f"{olmo}indexer.q_norm.weight"] = hf[f"{idx}q_layernorm.weight"]
+            state[f"{olmo}indexer.k_norm.weight"] = hf[f"{idx}k_layernorm.weight"]
+        else:
+            raise ValueError(f"Unknown Qwen4 layer type {layer_type!r} at layer {i}")
+        state.update(_convert_qwen3_5_moe_mlp(hf, i))
+        state.update(_qwen4_hc_state(hf, f"{prefix}attn_hyper_connection.", f"{olmo}attn_hc."))
+        state.update(_qwen4_hc_state(hf, f"{prefix}mlp_hyper_connection.", f"{olmo}mlp_hc."))
+
+        if i + 1 in ple_layer_ids:
+            ple = f"{prefix}ple."
+            state[f"{olmo}ple.w_key.weight"] = hf[f"{ple}key_proj.weight"]
+            state[f"{olmo}ple.w_value.weight"] = hf[f"{ple}value_proj.weight"]
+            state[f"{olmo}ple.key_norm.weight"] = hf[f"{ple}norm_key.weight"]
+            state[f"{olmo}ple.query_norm.weight"] = hf[f"{ple}norm_query.weight"]
+            state[f"{olmo}ple.conv_norm.weight"] = hf[f"{ple}norm_conv.weight"]
+            state[f"{olmo}ple.conv_weight"] = hf[f"{ple}conv1d.weight"].squeeze(1)
+            emb = f"{ple}ple_embedding.ngram_embedding."
+            if f"{emb}weight" in hf:
+                table = hf[f"{emb}weight"]
+            else:
+                n_shards = sum(1 for k in hf if k.startswith(f"{emb}shard_"))
+                table = torch.cat([hf[f"{emb}shard_{j}.weight"] for j in range(n_shards)], dim=0)
+            state[f"{olmo}ple.ngram.embedding.weight"] = table
+            # The hash multipliers, head sizes and offsets are recomputed from the config; check
+            # them against the checkpoint's copies.
+            opts = Qwen4Options(
+                vocab_size=text_config["vocab_size"],
+                ngram_size=text_config.get("ngram_size", 3),
+                heads_per_ngram=text_config.get("heads_per_ngram", 8),
+                ngram_vocab_size_base=text_config.get("ngram_vocab_size_base", 20_000_000),
+                make_ngram_vocab_size_divisible_by=text_config.get(
+                    "make_ngram_vocab_size_divisible_by", 128
+                ),
+                seed=text_config.get("seed", 1234),
+            )
+            ngram = Qwen4NGramEmbedding(
+                opts,
+                text_config.get("ple_embed_dim") or text_config["hidden_size"],
+                ple_layer_ids.index(i + 1),
+                init_device="meta",
+            )
+            for ours, theirs in (
+                ("multipliers", "layer_multipliers"),
+                ("head_sizes", "ngram_heads_vocab_sizes"),
+                ("head_offsets", "ngram_heads_offsets"),
+            ):
+                ref = hf.get(f"{ple}ple_embedding.{theirs}")
+                if ref is not None and not torch.equal(getattr(ngram, ours).cpu(), ref.cpu()):
+                    raise ValueError(f"Qwen4 PLE {theirs} at layer {i} differ from the config's")
+            if table.shape[0] != ngram.embedding.num_embeddings:
+                raise ValueError(
+                    f"Qwen4 PLE table at layer {i} has {table.shape[0]} rows, expected "
+                    f"{ngram.embedding.num_embeddings}"
+                )
+    return state, mixer_state
+
+
+def convert_gemma4_state_from_hf(
+    config: Mapping[str, Any],
+    hf_state: Mapping[str, Any],
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    """
+    Convert an HF Gemma 4 checkpoint (``model_type: gemma4``, e.g.
+    ``google/gemma-4-26B-A4B-it``) to :class:`~olmo_core.nn.vision.gemma4_vl.Gemma4VL`'s parts.
+
+    - Gemma 4's RMSNorm multiplies by its weight directly (no ``1 + weight`` as in Gemma 3), so
+      norm weights copy unchanged.
+    - The MoE expert weights are transposed for grouped GEMMs: ``gate_up_proj`` ``(E, 2I, D)``
+      (gate rows first) becomes ``w_gate_up`` ``(E, D, 2I)`` and ``down_proj`` ``(E, D, I)``
+      becomes ``w_down`` ``(E, I, D)``.
+    - The tied ``lm_head.weight`` is dropped (the LM head reads the embedding).
+    - Audio-tower and audio-embedder weights are skipped; any other unused key raises.
+
+    :param config: The checkpoint's ``config.json`` mapping.
+    :param hf_state: Checkpoint tensors (``model.language_model.*``, ``model.vision_tower.*``,
+        ``model.embed_vision.*``).
+
+    :returns: ``(lm_state, vision_state, embedder_state)``.
+    """
+    tc = config["text_config"]
+    used: set[str] = set()
+    state = {
+        k: v for k, v in hf_state.items() if "audio_tower." not in k and "embed_audio." not in k
+    }
+    tied = config.get("tie_word_embeddings", tc.get("tie_word_embeddings", True))
+    if "lm_head.weight" in state and tied:
+        used.add("lm_head.weight")
+
+    lm: Dict[str, Any] = {}
+    p = "model.language_model."
+    lm["embeddings.weight"] = _take(state, used, f"{p}embed_tokens.weight")
+    lm["norm.weight"] = _take(state, used, f"{p}norm.weight")
+    if not tied:
+        lm["w_out.weight"] = _take(state, used, "lm_head.weight")
+    norms = {
+        "input_layernorm": "attention_norm",
+        "post_attention_layernorm": "post_attention_norm",
+        "pre_feedforward_layernorm": "feed_forward_norm",
+        "post_feedforward_layernorm": "post_feed_forward_norm",
+        "post_feedforward_layernorm_1": "post_feed_forward_norm_1",
+        "pre_feedforward_layernorm_2": "moe_norm",
+        "post_feedforward_layernorm_2": "post_moe_norm",
+    }
+    linears = {
+        "self_attn.q_proj": "attention.w_q",
+        "self_attn.k_proj": "attention.w_k",
+        "self_attn.v_proj": "attention.w_v",
+        "self_attn.o_proj": "attention.w_out",
+        "self_attn.q_norm": "attention.q_norm",
+        "self_attn.k_norm": "attention.k_norm",
+        "mlp.gate_proj": "feed_forward.w1",
+        "mlp.down_proj": "feed_forward.w2",
+        "mlp.up_proj": "feed_forward.w3",
+        "router.proj": "moe.router",
+        **norms,
+    }
+    for i in range(tc["num_hidden_layers"]):
+        hp, op = f"{p}layers.{i}.", f"blocks.{i}."
+        for hf_name, olmo_name in linears.items():
+            key = f"{hp}{hf_name}.weight"
+            if key in state:
+                lm[f"{op}{olmo_name}.weight"] = _take(state, used, key)
+        lm[f"{op}layer_scalar"] = _take(state, used, f"{hp}layer_scalar")
+        if f"{hp}router.scale" in state:
+            lm[f"{op}moe.router_scale"] = _take(state, used, f"{hp}router.scale")
+            lm[f"{op}moe.per_expert_scale"] = _take(state, used, f"{hp}router.per_expert_scale")
+            gate_up = _take(state, used, f"{hp}experts.gate_up_proj")
+            lm[f"{op}moe.w_gate_up"] = gate_up.transpose(1, 2).contiguous()
+            down = _take(state, used, f"{hp}experts.down_proj")
+            lm[f"{op}moe.w_down"] = down.transpose(1, 2).contiguous()
+
+    vision: Dict[str, Any] = {}
+    vp = "model.vision_tower."
+    vision["input_proj.weight"] = _take(state, used, f"{vp}patch_embedder.input_proj.weight")
+    vision["position_embedding_table"] = _take(
+        state, used, f"{vp}patch_embedder.position_embedding_table"
+    )
+    for name in ("std_bias", "std_scale"):
+        if f"{vp}{name}" in state:
+            vision[name] = _take(state, used, f"{vp}{name}")
+    vlinears = {
+        "self_attn.q_proj.linear": "attention.w_q",
+        "self_attn.k_proj.linear": "attention.w_k",
+        "self_attn.v_proj.linear": "attention.w_v",
+        "self_attn.o_proj.linear": "attention.w_out",
+        "self_attn.q_norm": "attention.q_norm",
+        "self_attn.k_norm": "attention.k_norm",
+        "mlp.gate_proj.linear": "feed_forward.w1",
+        "mlp.down_proj.linear": "feed_forward.w2",
+        "mlp.up_proj.linear": "feed_forward.w3",
+        "input_layernorm": "attention_norm",
+        "post_attention_layernorm": "post_attention_norm",
+        "pre_feedforward_layernorm": "feed_forward_norm",
+        "post_feedforward_layernorm": "post_feed_forward_norm",
+    }
+    for i in range(config["vision_config"]["num_hidden_layers"]):
+        hp = f"{vp}encoder.layers.{i}."
+        for hf_name, olmo_name in vlinears.items():
+            vision[f"blocks.{i}.{olmo_name}.weight"] = _take(state, used, f"{hp}{hf_name}.weight")
+
+    embedder = {
+        "projection.weight": _take(state, used, "model.embed_vision.embedding_projection.weight")
+    }
+    _require_exact_state_keys(state, used, state_name="Gemma 4 checkpoint")
+    return lm, vision, embedder
+
+
+def convert_nemotron_h_state_from_hf(
+    config: Mapping[str, Any],
+    hf_state: Mapping[str, Any],
+    *,
+    prefix: str = "",
+) -> Dict[str, Any]:
+    """
+    Convert a Hugging Face Nemotron-H (Nemotron-3 Nano hybrid Mamba2 / attention / MoE) LM state
+    dict to the layout built by
+    :func:`~olmo_core.nn.moe.v2.nemotron.build_nemotron3_nano_config_from_hf_config`.
+
+    - Mamba2 mixers map 1:1 (``in_proj``, ``conv1d``, ``dt_bias``, ``A_log``, ``D``, the gated
+      ``norm`` and ``out_proj``).
+    - Attention ``q/k/v/o_proj`` become ``w_q/w_k/w_v/w_out`` (no RoPE, no q/k norm).
+    - MoE: the per-expert ``up_proj`` weights stack into ``routed_experts.w_up_gate``
+      ``(E, H, D)``, the ``down_proj`` weights are transposed into ``routed_experts.w_down``, the
+      router weight is flattened and ``e_score_correction_bias`` becomes the router's
+      ``score_bias`` (kept in fp32); the shared expert's projections are transposed.
+    - ``backbone.norm_f`` is the LM head's norm. Multi-token-prediction weights (``mtp.*``) are not
+      part of the model and are ignored.
+
+    :param config: The HF Nemotron-H config as a dict (``llm_config`` of the Omni VL checkpoints).
+    :param hf_state: The HF state dict.
+    :param prefix: Prefix of the LM keys in ``hf_state`` (``"language_model."`` for the Omni VL
+        checkpoints).
+
+    :raises KeyError: If a weight of the LM is missing from ``hf_state``.
+    """
+    from olmo_core.nn.moe.v2.nemotron import nemotron_h_layer_kinds
+
+    kinds = nemotron_h_layer_kinds(config)
+    bb = f"{prefix}backbone."
+    state: Dict[str, Any] = {
+        "embeddings.weight": hf_state[f"{bb}embeddings.weight"],
+        "lm_head.norm.weight": hf_state[f"{bb}norm_f.weight"],
+        "lm_head.w_out.weight": (
+            hf_state[f"{bb}embeddings.weight"]
+            if config.get("tie_word_embeddings", False)
+            else hf_state[f"{prefix}lm_head.weight"]
+        ),
+    }
+    for i, kind in enumerate(kinds):
+        src, dst = f"{bb}layers.{i}.", f"blocks.{i}."
+        state[f"{dst}norm.weight"] = hf_state[f"{src}norm.weight"]
+        mixer, att = f"{src}mixer.", f"{dst}attention."
+        if kind == "mamba":
+            for name in ("in_proj", "conv1d", "out_proj"):
+                for p in ("weight", "bias"):
+                    if f"{mixer}{name}.{p}" in hf_state:
+                        state[f"{att}{name}.{p}"] = hf_state[f"{mixer}{name}.{p}"]
+            for name in ("dt_bias", "A_log", "D", "norm.weight"):
+                state[f"{att}{name}"] = hf_state[f"{mixer}{name}"]
+        elif kind == "attention":
+            for hf_name, name in (("q_proj", "w_q"), ("k_proj", "w_k"), ("v_proj", "w_v")):
+                state[f"{att}{name}.weight"] = hf_state[f"{mixer}{hf_name}.weight"]
+            state[f"{att}w_out.weight"] = hf_state[f"{mixer}o_proj.weight"]
+        elif kind == "moe":
+            n_experts = int(config["n_routed_experts"])
+            state[f"{att}routed_experts_router.weight"] = hf_state[f"{mixer}gate.weight"].reshape(
+                -1
+            )
+            state[f"{att}routed_experts_router.score_bias"] = hf_state[
+                f"{mixer}gate.e_score_correction_bias"
+            ].float()
+            state[f"{att}routed_experts.w_up_gate"] = torch.stack(
+                [hf_state[f"{mixer}experts.{e}.up_proj.weight"] for e in range(n_experts)]
+            )
+            state[f"{att}routed_experts.w_down"] = torch.stack(
+                [hf_state[f"{mixer}experts.{e}.down_proj.weight"].t() for e in range(n_experts)]
+            )
+            shared = f"{mixer}shared_experts."
+            state[f"{att}shared_experts.w_up_gate"] = hf_state[f"{shared}up_proj.weight"].t()
+            state[f"{att}shared_experts.w_down"] = hf_state[f"{shared}down_proj.weight"].t()[None]
+        else:
+            raise ValueError(f"Unknown Nemotron-H layer kind {kind!r} at layer {i}")
+    return state
 
 
 # ---------------------------------------------------------------------------

@@ -34,14 +34,9 @@ from ..moe.v2.activation_debug import (
     EP_NO_SYNC_SAVED_ACTIVATIONS_DEBUG_ENABLED,
     maybe_dump_ep_no_sync_saved_activations,
 )
-from ..moe.v2.checkpointing import (
-    get_rowwise_checkpoint_state,
-    is_checkpoint_recomputing,
-)
+from ..moe.v2.checkpointing import get_rowwise_checkpoint_state, is_checkpoint_recomputing
 from ..moe.v2.ep_config import ExpertParallelConfig, ExpertParallelPath
-from ..moe.v2.ep_no_sync_1d import (
-    combined_forward_ep_no_sync_1d as _combined_forward_ep_no_sync_1d,
-)
+from ..moe.v2.ep_no_sync_1d import combined_forward_ep_no_sync_1d as _combined_forward_ep_no_sync_1d
 from ..moe.v2.ep_no_sync_buffers import (
     _NoSyncSymmSharedPool,
     resolve_ep_no_sync_rowwise_symm_options,
@@ -260,9 +255,14 @@ class OLMoDDPTransformerBlockConfig(TransformerBlockConfig):
         )
 
         if self.name == TransformerBlockType.moe_fused_v2:
-            return OLMoDDPTransformerBlock(**kwargs)
+            return self._build_block(**kwargs)
         else:
             raise NotImplementedError(self.name)
+
+    def _build_block(self, **kwargs) -> "OLMoDDPTransformerBlock":
+        """Construct the block from the resolved constructor kwargs; subclasses of this config
+        override it to build a subclass of :class:`OLMoDDPTransformerBlock`."""
+        return OLMoDDPTransformerBlock(**kwargs)
 
     def num_params(self, d_model: int) -> int:
         block_params = 0
