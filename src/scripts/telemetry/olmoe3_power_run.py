@@ -217,6 +217,57 @@ PRESETS = {
         default_nodes=4,
         lr=1.8e-4,
     ),
+    "m002-pp4": dict(
+        d_model=3072,
+        d_attn=4096,
+        n_layers=39,
+        num_experts=128,
+        top_k=4,
+        moe_hidden=3072,
+        shared_hidden=3072,
+        dense_first_layers=2,
+        ep_dim=8,
+        pp_dim=4,
+        split_points=[5, 10, 15, 20, 25, 30, 35],
+        micro_bsz=2,
+        num_mb=16,
+        default_nodes=8,
+        lr=1.8e-4,
+    ),
+    "l001-pp4": dict(
+        d_model=4096,
+        d_attn=5120,
+        n_layers=47,
+        num_experts=128,
+        top_k=4,
+        moe_hidden=4096,
+        shared_hidden=4096,
+        dense_first_layers=2,
+        ep_dim=8,
+        pp_dim=4,
+        split_points=[6, 12, 18, 24, 30, 36, 42],
+        micro_bsz=1,
+        num_mb=16,
+        default_nodes=8,
+        lr=1.2e-4,
+    ),
+    "l001-ep16-pp2": dict(
+        d_model=4096,
+        d_attn=5120,
+        n_layers=47,
+        num_experts=128,
+        top_k=4,
+        moe_hidden=4096,
+        shared_hidden=4096,
+        dense_first_layers=2,
+        ep_dim=16,
+        pp_dim=2,
+        split_points=[12, 24, 36],
+        micro_bsz=1,
+        num_mb=16,
+        default_nodes=8,
+        lr=1.2e-4,
+    ),
 }
 
 PRESET_NAME = os.environ.get(PRESET_ENV, "t002").strip().lower()
@@ -300,6 +351,7 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
     )
 
     ep_path_enum = ExpertParallelPath(EP_PATH)
+    rowwise_nblocks = 256 if CFG["ep_dim"] <= 8 else 64
     ep_cfg = (
         ExpertParallelConfig(
             path=ep_path_enum,
@@ -309,12 +361,12 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
         else ExpertParallelConfig(
             path=ep_path_enum,
             schedule=ExpertParallelSchedule.normal,
-            share_combine_out=False,
-            share_dispatch_out=False,
+            share_combine_out=RECOMPUTE_EACH_BLOCK,
+            share_dispatch_out=RECOMPUTE_EACH_BLOCK,
             shared_slots=1,
-            rowwise_get_nblocks=256,
-            rowwise_put_nblocks=256,
-            rowwise_weighted_put_nblocks=128,
+            rowwise_get_nblocks=rowwise_nblocks,
+            rowwise_put_nblocks=rowwise_nblocks,
+            rowwise_weighted_put_nblocks=min(rowwise_nblocks, 128),
             capacity_factor=1.1875,
         )
     )
@@ -368,7 +420,8 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
     )
 
     block_overrides = None
-    if CFG.get("dense_first_layer", True):
+    n_dense_first = CFG.get("dense_first_layers", 1 if CFG.get("dense_first_layer", True) else 0)
+    if n_dense_first > 0:
         dense_block = OLMoDDPTransformerBlockConfig(
             name=TransformerBlockType.moe_fused_v2,
             use_peri_norm=True,
@@ -386,7 +439,7 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
             shared_experts_router=None,
             layer_norm=layer_norm,
         )
-        block_overrides = {0: dense_block}
+        block_overrides = {i: deepcopy(dense_block) for i in range(n_dense_first)}
 
     cfg = OLMoDDPModelConfig(
         init_seed=2026,

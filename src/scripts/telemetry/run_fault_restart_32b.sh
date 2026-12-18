@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Controlled 8-node (64-GPU) OLMo3-32B worker fault drop + 90s idle cliff + checkpoint restart
+# under ONE continuous Schema 6 power_sampler sidecar (already started in Beaker post_setup).
+#
+# Phase 1: Train 8-node OLMo3-32B (tier1, HSDP shard=8), save async checkpoint at step 25,
+#          hard-kill rank 8 mid-backward at step 36 (os._exit(137) -> ~96 kW to ~30 kW load shed).
+# Gap:     Synchronize all 8 replicas via Weka, mark fault_idle_start, sleep 90s.
+# Phase 2: Resume automatically from checkpoints/step25 for steps 26..50, then touch STOP & wait DONE.
+
+set -euo pipefail
+
+RUN_NAME="${1:?usage: run_fault_restart_32b.sh RUN_NAME CLUSTER}"
+CLUSTER="${2:?usage: run_fault_restart_32b.sh RUN_NAME CLUSTER}"
+
+NUM_NODES="${POWER_32B_NUM_NODES:-8}"
+OUTPUT_ROOT="/weka/oe-adapt-default/jacobm/olmo-energy-data"
+RUN_DIR="${OUTPUT_ROOT}/runs/${RUN_NAME}"
+TELEM_DIR="${POWER_TELEMETRY_DIR:-${RUN_DIR}/telemetry}"
+NODE="${BEAKER_NODE_HOSTNAME:-$(hostname)}"
+HOST_DIR="${TELEM_DIR}/${NODE}"
+REPLICA_RANK="${BEAKER_REPLICA_RANK:-0}"
+LEADER="${BEAKER_LEADER_REPLICA_HOSTNAME:-localhost}"
+EXP_TAG="${BEAKER_EXPERIMENT_ID:-local}"
+
+mkdir -p "${HOST_DIR}/timeline"
+
+export POWER_TELEMETRY_DIR="${TELEM_DIR}"
+export POWER_TELEMETRY_MODE="tier1"
+export POWER_32B_SIDECAR="0"
+export POWER_32B_NUM_NODES="${NUM_NODES}"
+export POWER_32B_SHARD_DEGREE="${POWER_32B_SHARD_DEGREE:-8}"
+export POWER_32B_PROFILER="0"
+export POWER_32B_WANDB="0"
+export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC="30"
+export TORCH_NCCL_ASYNC_ERROR_HANDLING="1"
+
+echo "[fault_32b] replica=${REPLICA_RANK}/${NUM_NODES} node=${NODE} leader=${LEADER} -> starting Phase 1 (ckpt@25, fault@36 rank 8)"
+
+set +e
+POWER_32B_RESUME=0 \
+POWER_32B_MAX_STEPS=45 \
+POWER_32B_SAVE_INTERVAL=25 \
+POWER_32B_SAVE_ASYNC=1 \
+POWER_TELEMETRY_FAULT_STEP=36 \
+POWER_TELEMETRY_FAULT_RANK=8 \
+torchrun \
+    --nnodes="${NUM_NODES}" \
+    --nproc_per_node=8 \
+    --node_rank="${REPLICA_RANK}" \
+    --rdzv_backend=c10d \
+    --rdzv_endpoint="${LEADER}:29400" \
+    --rdzv_id="fault32b_p1_${EXP_TAG}" \
+    src/scripts/telemetry/olmo3_32b_power_run.py train "${RUN_NAME}" "${CLUSTER}"
+P1_RC=$?
+set -e
+
+echo "[fault_32b] replica=${REPLICA_RANK} Phase 1 exited with rc=${P1_RC}"
+
+HOST_DIR="${HOST_DIR}" P1_RC="${P1_RC}" python -c '
+import json, os, time
+rank = int(os.environ.get("BEAKER_REPLICA_RANK", "0")) * 8
+path = os.path.join(os.environ["HOST_DIR"], "timeline", f"rank{rank}.jsonl")
+rc = os.environ.get("P1_RC", "?")
+row = {
+    "step": 36,
+    "event": "fault_idle_start",
+    "label": f"phase1_exit_rc_{rc}",
+    "host_mono_ns": time.monotonic_ns(),
+    "host_wall_ns": time.time_ns(),
+}
+with open(path, "a") as f:
+    f.write(json.dumps(row) + "\n")
+'
+
+touch "${TELEM_DIR}/.p1_done_r${REPLICA_RANK}"
+for _ in $(seq 1 240); do
+    DONE_CNT=$(ls "${TELEM_DIR}"/.p1_done_r* 2>/dev/null | wc -l)
+    if [[ "${DONE_CNT}" -ge "${NUM_NODES}" ]]; then
+        break
+    fi
+    sleep 1
+done
+
+echo "[fault_32b] replica=${REPLICA_RANK} sleeping 90s to capture 8-node load-shed cliff & fan spin-down..."
+sleep 90
+
+HOST_DIR="${HOST_DIR}" python -c '
+import json, os, time
+rank = int(os.environ.get("BEAKER_REPLICA_RANK", "0")) * 8
+path = os.path.join(os.environ["HOST_DIR"], "timeline", f"rank{rank}.jsonl")
+row = {
+    "step": 25,
+    "event": "fault_restart_start",
+    "label": "resume_from_step25",
+    "host_mono_ns": time.monotonic_ns(),
+    "host_wall_ns": time.time_ns(),
+}
+with open(path, "a") as f:
+    f.write(json.dumps(row) + "\n")
+'
+
+echo "[fault_32b] replica=${REPLICA_RANK} starting Phase 2 (resume from checkpoints/step25 -> step 50)"
+POWER_32B_RESUME=1 \
+POWER_32B_MAX_STEPS=50 \
+POWER_32B_SAVE_INTERVAL=100 \
+POWER_32B_SAVE_ASYNC=1 \
+POWER_TELEMETRY_FAULT_STEP=0 \
+torchrun \
+    --nnodes="${NUM_NODES}" \
+    --nproc_per_node=8 \
+    --node_rank="${REPLICA_RANK}" \
+    --rdzv_backend=c10d \
+    --rdzv_endpoint="${LEADER}:29401" \
+    --rdzv_id="fault32b_p2_${EXP_TAG}" \
+    src/scripts/telemetry/olmo3_32b_power_run.py train "${RUN_NAME}" "${CLUSTER}"
+
+echo "[fault_32b] replica=${REPLICA_RANK} Phase 2 finished cleanly; signalling power_sampler STOP"
+date +%s%N > "${HOST_DIR}/STOP"
+for _ in $(seq 1 120); do
+    if [[ -f "${HOST_DIR}/DONE" ]]; then
+        break
+    fi
+    sleep 1
+done
+echo "[fault_32b] replica=${REPLICA_RANK} DONE."

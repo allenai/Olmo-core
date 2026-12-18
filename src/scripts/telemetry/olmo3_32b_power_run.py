@@ -87,6 +87,7 @@ from olmo_core.train.train_module import (
     TransformerContextParallelConfig,
     TransformerDataParallelConfig,
     TransformerDataParallelWrappingStrategy,
+    TransformerTensorParallelConfig,
     TransformerTrainModuleConfig,
 )
 
@@ -112,6 +113,9 @@ PROFILER_ENV = "POWER_32B_PROFILER"
 WANDB_ENV = "POWER_32B_WANDB"
 MODEL_ENV = "POWER_32B_MODEL"
 VARLEN_ENV = "POWER_32B_VARLEN"
+TP_DEGREE_ENV = "POWER_32B_TP_DEGREE"
+RESUME_ENV = "POWER_32B_RESUME"
+SIDECAR_ENV = "POWER_32B_SIDECAR"
 
 MODEL_NAME = os.environ.get(MODEL_ENV, "olmo3_32b").strip().lower()
 VARLEN_MODE = os.environ.get(VARLEN_ENV, "none").strip().lower()
@@ -130,14 +134,17 @@ EVAL_BATCHES = int(os.environ.get(EVAL_BATCHES_ENV, "6"))
 FP8_MODE = os.environ.get(FP8_ENV, "none").strip().lower()
 OPTIM_NAME = os.environ.get(OPTIM_ENV, "adamw").strip().lower()
 CP_DEGREE = int(os.environ.get(CP_DEGREE_ENV, "1"))
+TP_DEGREE = int(os.environ.get(TP_DEGREE_ENV, "1"))
 SEQUENCE_LENGTH = int(os.environ.get(SEQ_LEN_ENV, "65536" if CP_DEGREE > 1 else "8192"))
 AC_BUDGET = float(os.environ.get(AC_BUDGET_ENV, "0.3" if CP_DEGREE > 1 else "0.5"))
-DP_WORLD_SIZE = (NUM_NODES * 8) // CP_DEGREE
+DP_WORLD_SIZE = (NUM_NODES * 8) // (CP_DEGREE * TP_DEGREE)
 SHARD_DEGREE = int(os.environ.get(SHARD_DEGREE_ENV, str(min(32, DP_WORLD_SIZE))))
 ATTN_BACKEND = os.environ.get(ATTN_BACKEND_ENV, "flash_4").strip().lower()
 LOSS_IMPL = os.environ.get(LOSS_IMPL_ENV, "default").strip().lower()
 PROFILER_ENABLED = os.environ.get(PROFILER_ENV, "1") != "0"
 WANDB_ENABLED = os.environ.get(WANDB_ENV, "0") != "0"
+RESUME_ENABLED = os.environ.get(RESUME_ENV, "0") == "1"
+SIDECAR_ENABLED = os.environ.get(SIDECAR_ENV, "1") != "0"
 
 # Default ~2M tokens/step on 4N (256 x 8k or 32 x 64k -> 8 seqs/DP rank, 4 MBs on B300 at mb=2).
 DEFAULT_GB_SEQS = (256 // (SEQUENCE_LENGTH // 8192)) * max(1, NUM_NODES // 4)
@@ -187,9 +194,21 @@ def build_model_config(common: CommonComponents) -> TransformerConfig:
         cfg = TransformerConfig.qwen3_32B(vocab_size=vocab_size, attn_backend=attn_backend)
     elif MODEL_NAME == "qwen3_5_27b":
         cfg = TransformerConfig.qwen3_5_27B(vocab_size=vocab_size, attn_backend=attn_backend)
+    elif MODEL_NAME == "llama3_70b":
+        cfg = TransformerConfig.llama_like(
+            d_model=8192,
+            vocab_size=vocab_size,
+            n_layers=80,
+            n_heads=64,
+            n_kv_heads=8,
+            rope_theta=500_000,
+            hidden_size_multiplier=1.3,
+            hidden_size_multiple_of=4096,
+            attn_backend=attn_backend,
+        )
     else:
         raise ValueError(
-            f"Unsupported {MODEL_ENV}={MODEL_NAME!r}; expected olmo3_32b|qwen3_32b|qwen3_5_27b"
+            f"Unsupported {MODEL_ENV}={MODEL_NAME!r}; expected olmo3_32b|qwen3_32b|qwen3_5_27b|llama3_70b"
         )
     if SEQUENCE_LENGTH > 8192:
         cfg = cfg.with_rope_scaling(
@@ -201,6 +220,8 @@ def build_model_config(common: CommonComponents) -> TransformerConfig:
             )
         )
     cfg.lm_head.loss_implementation = LMLossImplementation(LOSS_IMPL)
+    if TP_DEGREE > 1:
+        cfg.lm_head.fp32_output = False
     return cfg
 
 
@@ -245,6 +266,8 @@ def build_train_module_config(common: CommonComponents) -> TransformerTrainModul
     else:
         cp_config = None
 
+    tp_config = TransformerTensorParallelConfig(degree=TP_DEGREE) if TP_DEGREE > 1 else None
+
     return TransformerTrainModuleConfig(
         rank_microbatch_size=RANK_MB_SEQS * common.max_sequence_length,
         max_sequence_length=common.max_sequence_length,
@@ -257,6 +280,7 @@ def build_train_module_config(common: CommonComponents) -> TransformerTrainModul
             wrapping_strategy=TransformerDataParallelWrappingStrategy.full,
             shard_degree=SHARD_DEGREE,
         ),
+        tp_config=tp_config,
         cp_config=cp_config,
         ac_config=TransformerActivationCheckpointingConfig(
             mode=TransformerActivationCheckpointingMode.budget,
@@ -322,7 +346,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             work_dir=f"{run_dir}/work",
             save_overwrite=True,
             load_path=None,
-            load_strategy=LoadStrategy.never,
+            load_strategy=LoadStrategy.latest if RESUME_ENABLED else LoadStrategy.never,
             no_checkpoints=False,
             metrics_collect_interval=10,
             cancel_check_interval=cancel_check_interval,
@@ -386,6 +410,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             "olmo3_32b": "olmo3_32B",
             "qwen3_32b": "qwen3_32B",
             "qwen3_5_27b": "qwen3_5_27B",
+            "llama3_70b": "llama3_70B",
         }
         extra_meta = {
             "model_family": family_map[MODEL_NAME],
@@ -393,6 +418,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             "fp8_mode": FP8_MODE,
             "optim_name": OPTIM_NAME,
             "cp_degree": CP_DEGREE,
+            "tp_degree": TP_DEGREE,
             "ac_budget": AC_BUDGET,
             "shard_degree": SHARD_DEGREE,
             "varlen_mode": VARLEN_MODE,
@@ -483,11 +509,15 @@ def finalize_config(config: ExperimentConfig):
         (WANDB_ENV, "1" if WANDB_ENABLED else "0"),
         (MODEL_ENV, MODEL_NAME),
         (VARLEN_ENV, VARLEN_MODE),
+        (TP_DEGREE_ENV, str(TP_DEGREE)),
+        (RESUME_ENV, "1" if RESUME_ENABLED else "0"),
+        (SIDECAR_ENV, "1" if SIDECAR_ENABLED else "0"),
     ):
         env[k] = BeakerEnvVar(name=k, value=v)
     config.launch.env_vars = list(env.values())
 
-    configure_launch_telemetry(config.launch, telemetry_dir)
+    if SIDECAR_ENABLED:
+        configure_launch_telemetry(config.launch, telemetry_dir)
 
 
 if __name__ == "__main__":
