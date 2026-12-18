@@ -1,6 +1,7 @@
 """Mixed text-and-vision midtraining through the shared internal experiment runner."""
 
 import json
+import logging
 from collections.abc import Collection
 from dataclasses import dataclass, field, fields
 from math import isfinite
@@ -16,6 +17,7 @@ from olmo_core.data.multimodal.pretraining_replay import (
     ComposableTextReplayConfig,
     PretrainingReplayConfig,
 )
+from olmo_core.data.multimodal.sft_common import AnnotationSampling
 from olmo_core.data.source_mixture import SourceMixtureDatasetConfig, SourceMixtureList
 from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.io import is_url, normalize_path, resource_path
@@ -123,6 +125,7 @@ from .vision_midtraining_data import (
 )
 
 _DOLMA2_REVISION = "5292e5d6c0f40b67cc765fe41bec991cf4345b5c"
+log = logging.getLogger(__name__)
 _SOURCE_MIX_PATH = "src/olmo_core/data/source_mixtures/OLMo3-32B-midtraining-modelnamefilter.yaml"
 _LEGACY_MAX_TOKENS = 50_000_000_000
 _LEGACY_CONNECTOR_LR_SCALE = 2.0
@@ -1667,17 +1670,6 @@ def _build_stage1_visual_sources_and_means(
     if recipe.extra_loss_shares:
         extras = build_stage1_extra_sources(recipe.sequence_length)
         visual_sources.update({name: extras[name] for name in recipe.extra_loss_shares})
-    if recipe.v9_loss_shares:
-        from olmo_core.internal.vision_v9_data import V9_PREPARED_ROOT, build_stage1_v9_sources
-
-        v9_sources = build_stage1_v9_sources(
-            recipe.sequence_length,
-            prepared_root=recipe.v9_data_root or V9_PREPARED_ROOT,
-            include_pilots=recipe.v9_include_pilots,
-            include_sources=tuple(recipe.v9_loss_shares.keys()),
-            coord_format=recipe.pointing_coord_format,
-        )
-        visual_sources.update(v9_sources)
     if documents and recipe.annotation_layout in ("sequence", "branched"):
         sampling = "all" if recipe.annotation_layout == "branched" else "sequence"
         kwargs = (
@@ -1686,6 +1678,29 @@ def _build_stage1_visual_sources_and_means(
             else {}
         )
         set_annotation_sampling(visual_sources, sampling, only_current="documents", **kwargs)
+    if recipe.v9_loss_shares:
+        from olmo_core.internal.vision_v9_data import V9_PREPARED_ROOT, build_stage1_v9_sources
+
+        v9_sampling: AnnotationSampling = (
+            "all"
+            if (documents and recipe.annotation_layout == "branched")
+            else ("sequence" if (documents and recipe.annotation_layout == "sequence") else "documents")
+        )
+        v9_sources = build_stage1_v9_sources(
+            recipe.sequence_length,
+            prepared_root=recipe.v9_data_root or V9_PREPARED_ROOT,
+            include_pilots=recipe.v9_include_pilots,
+            include_sources=tuple(recipe.v9_loss_shares.keys()),
+            coord_format=recipe.pointing_coord_format,
+            annotation_sampling=v9_sampling,
+        )
+        if v9_sampling == "sequence" and recipe.annotation_max_turns_per_doc is not None:
+            for src_cfg in v9_sources.values():
+                if getattr(src_cfg, "annotation_sampling", None) == "sequence" and hasattr(
+                    src_cfg, "max_turns_per_doc"
+                ):
+                    setattr(src_cfg, "max_turns_per_doc", recipe.annotation_max_turns_per_doc)
+        visual_sources.update(v9_sources)
     apply_high_res_share(
         visual_sources,
         recipe.high_res_share,
@@ -1726,6 +1741,23 @@ def _build_stage1_visual_sources_and_means(
             filter_chartnet_derived_branches=recipe.chartnet_drop_derived_branches,
             filter_babyvision_meta_cot=recipe.babyvision_drop_meta_cot,
         )
+    log.info(
+        "v9 recipe flags: layout=%s coord=%s olmocr_drop_empty=%s pdfa_filter_seo_spam=%s "
+        "sparsetables_fix_html=%s chartnet_drop_derived=%s babyvision_drop_meta_cot=%s "
+        "text_rich_code=%s textocr_spam=%s sa1b_clean=%s v9_include_pilots=%s v9_sources=%d",
+        recipe.annotation_layout,
+        recipe.pointing_coord_format,
+        recipe.olmocr_drop_empty,
+        recipe.pdfa_filter_seo_spam,
+        recipe.sparsetables_fix_html,
+        recipe.chartnet_drop_derived_branches,
+        recipe.babyvision_drop_meta_cot,
+        recipe.text_rich_unlock_code_data,
+        recipe.textocr_filter_spam,
+        recipe.sa1b_clean_v9,
+        recipe.v9_include_pilots,
+        len(recipe.v9_loss_shares),
+    )
     return visual_sources, means
 
 

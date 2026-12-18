@@ -839,3 +839,287 @@ def test_synthetic_ocr_layout_preserves_valid_multi_column_and_fixes_scrambled()
     }
     out = layout_text(scrambled)
     assert out.index("Top line") < out.index("Middle line") < out.index("Bottom line")
+
+
+def test_video_frame_cap_exact_match_beats_earlier_nearby_event(tmp_path: Path) -> None:
+    """39 requested times thinned to 32 displayed frames: exact 7.00s match (3 pts) must beat
+    a dropped 6.50s event (1 pt) that also lies within 0.6s."""
+    from olmo_core.data.multimodal.video_midtraining import (
+        VideoMidtrainingDataset,
+        VideoMidtrainingDatasetConfig,
+        _build_target_times,
+    )
+
+    req_39 = [round(i * 0.5, 2) for i in range(39)]
+    shown_32 = _build_target_times(0.0, 20.0, fps=2.0, max_frames=32, required_times=req_39)
+    assert len(shown_32) == 32
+    # Pick a displayed timestamp where a nearby unshown event is 0.5s earlier
+    unshown = [t for t in req_39 if all(abs(t - s) > 0.05 for s in shown_32)]
+    assert unshown, "Expected thinning from 39 to 32 frames to drop at least one requested time"
+    t_dropped = unshown[0]
+    t_exact = min((s for s in shown_32 if 0.1 < abs(s - t_dropped) <= 0.55), key=lambda s: abs(s - t_dropped))
+
+    # Put the dropped nearby event (1 pt) BEFORE the exact event (3 pts)
+    events = [
+        {"t": t_dropped, "points": [[0.10, 0.10]]},
+        {"t": t_exact, "points": [[0.20, 0.20], [0.50, 0.50], [0.80, 0.80]]},
+    ]
+    br_schema = pa.list_(
+        pa.struct(
+            [
+                pa.field("style", pa.string()),
+                pa.field("prompt", pa.string()),
+                pa.field("text", pa.string()),
+                pa.field("meta_json", pa.string()),
+            ]
+        )
+    )
+    schema = pa.schema(
+        [
+            ("id", pa.string()),
+            ("video_path", pa.string()),
+            ("start_sec", pa.float64()),
+            ("end_sec", pa.float64()),
+            ("fps_mode", pa.string()),
+            ("branches", br_schema),
+        ]
+    )
+    ds_dir = _write_indexed_arrow(
+        tmp_path / "vp_cap",
+        [
+            {
+                "id": "vp0",
+                "video_path": "dummy.mp4",
+                "start_sec": 0.0,
+                "end_sec": 20.0,
+                "fps_mode": "narrative",
+                "branches": [
+                    {
+                        "style": "video_point",
+                        "prompt": "Point to trailers.",
+                        "text": "",
+                        "meta_json": json.dumps(
+                            {"kind": "video_points", "label": "trailers", "events": events}
+                        ),
+                    }
+                ],
+            }
+        ],
+        schema,
+    )
+    ds = VideoMidtrainingDataset(
+        VideoMidtrainingDatasetConfig(
+            dataset_path=str(ds_dir),
+            frame_max_crops=0,
+            max_sequence_length=8192,
+            message_format="document",
+        ),
+        _ReversibleTokenizer(),
+        frame_decoder=lambda vp, t0, t1, fps, mf, ms, required_times=None: (
+            [Image.new("RGB", (64, 64)) for _ in shown_32],
+            shown_32,
+        ),
+    )
+    turns = ds._extract_turns(ds._data[0]["branches"], shown_32)
+    assert len(turns) == 1
+    ans = turns[0][1]
+    # Exact match must win with all 3 points (index 1, 2, 3), NOT the single point at (100, 100)!
+    assert "200 200" in ans and "500 500" in ans and "800 800" in ans
+    assert "100 100" not in ans
+
+
+def test_video_tracks_preserve_persistent_object_ids_across_crossing_frames(tmp_path: Path) -> None:
+    """Multi-object video_tracks must keep object IDs 1 and 2 stable even when objects cross in x."""
+    from olmo_core.data.multimodal.video_midtraining import (
+        VideoMidtrainingDataset,
+        VideoMidtrainingDatasetConfig,
+    )
+
+    events = [
+        {"t": 0.0, "points": [[0.20, 0.50], [0.80, 0.50]], "track_ids": [1, 2]},
+        # Frame 2: objects crossed! ID 1 is now at x=0.85, ID 2 is now at x=0.15
+        {"t": 1.0, "points": [[0.85, 0.50], [0.15, 0.50]], "track_ids": [1, 2]},
+    ]
+    br_schema = pa.list_(
+        pa.struct(
+            [
+                pa.field("style", pa.string()),
+                pa.field("prompt", pa.string()),
+                pa.field("text", pa.string()),
+                pa.field("meta_json", pa.string()),
+            ]
+        )
+    )
+    schema = pa.schema(
+        [
+            ("id", pa.string()),
+            ("video_path", pa.string()),
+            ("start_sec", pa.float64()),
+            ("end_sec", pa.float64()),
+            ("fps_mode", pa.string()),
+            ("branches", br_schema),
+        ]
+    )
+    ds_dir = _write_indexed_arrow(
+        tmp_path / "vt_ids",
+        [
+            {
+                "id": "vt0",
+                "video_path": "dummy.mp4",
+                "start_sec": 0.0,
+                "end_sec": 2.0,
+                "fps_mode": "high_motion",
+                "branches": [
+                    {
+                        "style": "video_track",
+                        "prompt": "Track cars across the video.",
+                        "text": "",
+                        "meta_json": json.dumps(
+                            {"kind": "video_tracks", "label": "cars", "events": events}
+                        ),
+                    }
+                ],
+            }
+        ],
+        schema,
+    )
+    ds = VideoMidtrainingDataset(
+        VideoMidtrainingDatasetConfig(
+            dataset_path=str(ds_dir),
+            frame_max_crops=0,
+            max_sequence_length=8192,
+            message_format="document",
+        ),
+        _ReversibleTokenizer(),
+        frame_decoder=lambda vp, t0, t1, fps, mf, ms, required_times=None: (
+            [Image.new("RGB", (64, 64)), Image.new("RGB", (64, 64))],
+            [0.0, 1.0],
+        ),
+    )
+    turns = ds._extract_turns(ds._data[0]["branches"], [0.0, 1.0])
+    ans = turns[0][1]
+    assert '<tracks coords="1 1 200 500 2 800 500">cars</tracks>' in ans
+    assert '<tracks coords="2 1 850 500 2 150 500">cars</tracks>' in ans
+
+
+def test_interleaved_adjacent_images_split_spans_and_trim_trailing_images(tmp_path: Path) -> None:
+    """Adjacent images with empty text separator split cleanly into distinct image spans on
+    <low_res_im_start> (matching olmo-eval), while trailing images with no downstream text are trimmed."""
+    import torch
+
+    from olmo_core.data.multimodal.interleaved_image_text import (
+        InterleavedImageTextDataset,
+        InterleavedImageTextDatasetConfig,
+    )
+    from olmo_core.nn.vision.molmo2_tokens import DEFAULT_MOLMO2_TOKEN_IDS
+    from olmo_core.nn.vision.multimodal import image_span_ids_from_token_types
+
+    schema = pa.schema(
+        [
+            ("id", pa.string()),
+            ("images", pa.list_(pa.binary())),
+            ("segments", pa.list_(pa.string())),
+        ]
+    )
+    ds_dir = _write_indexed_arrow(
+        tmp_path / "interleaved_adj",
+        [
+            {
+                "id": "adj_plus_trailing",
+                "images": [_png_bytes((200, 100, 100)), _png_bytes((100, 200, 100)), _png_bytes((100, 100, 200))],
+                # img0 -> "" -> img1 -> "caption after two images" -> img2 -> "" (trailing img2 must be trimmed!)
+                "segments": ["Intro text.", "", "Caption after two adjacent images.", ""],
+            }
+        ],
+        schema,
+    )
+    tok = _ReversibleTokenizer()
+    ds = InterleavedImageTextDataset(
+        InterleavedImageTextDatasetConfig(
+            dataset_path=str(ds_dir),
+            segments_column="segments",
+            branches_column=None,
+            max_images=4,
+            max_crops_per_image=1,
+            max_total_crops=8,
+            max_sequence_length=4096,
+            message_format="document",
+        ),
+        tok,
+    )
+    ex = ds[0]
+    # Trailing 3rd image with no downstream text must be trimmed (only 2 images encoded)
+    ids = torch.from_numpy(ex["input_ids"]).unsqueeze(0)
+    tt = torch.from_numpy(ex["token_type_ids"]).unsqueeze(0)
+    spans = image_span_ids_from_token_types(
+        tt,
+        input_ids=ids,
+        image_start_token_id=DEFAULT_MOLMO2_TOKEN_IDS.low_res_im_start_id,
+    )[0]
+    # Adjacent img0 and img1 must receive DISTINCT spans {1, 2} (not merged into {1}), and
+    # trailing img2 with empty downstream text must NOT appear (no span 3)!
+    uniq_img_spans = sorted({int(x) for x in spans.tolist() if int(x) > 0})
+    assert uniq_img_spans == [1, 2]
+    # Verify overview + local crops of each image stay in the same span
+    n_low_res = int((ids == DEFAULT_MOLMO2_TOKEN_IDS.low_res_im_start_id).sum())
+    assert n_low_res == 2
+
+
+def test_branched_all_mode_isolates_sibling_subsegments(tmp_path: Path) -> None:
+    """Verify annotation_sampling='all' assigns distinct non-zero subsegment_ids to sibling turns
+    while sharing a single image prefix (subsegment 0), preventing sibling answer leakage."""
+    from olmo_core.data.multimodal.branched_image_text import (
+        BranchedImageTextDataset,
+        BranchedImageTextDatasetConfig,
+    )
+
+    br_schema = pa.list_(
+        pa.struct(
+            [
+                pa.field("style", pa.string()),
+                pa.field("prompt", pa.string()),
+                pa.field("text", pa.string()),
+            ]
+        )
+    )
+    schema = pa.schema([("id", pa.string()), ("image", pa.binary()), ("branches", br_schema)])
+    ds_dir = _write_indexed_arrow(
+        tmp_path / "branched_iso",
+        [
+            {
+                "id": "b0",
+                "image": _png_bytes((120, 120, 120)),
+                "branches": [
+                    {"style": "qa", "prompt": "Distance A?", "text": "9.4 meters."},
+                    {"style": "qa", "prompt": "Distance B?", "text": "3.2 meters."},
+                ],
+            }
+        ],
+        schema,
+    )
+    ds = BranchedImageTextDataset(
+        BranchedImageTextDatasetConfig(
+            dataset_path=str(ds_dir),
+            branches_column="branches",
+            max_crops=1,
+            max_sequence_length=4096,
+            message_format="document",
+            annotation_sampling="all",
+        ),
+        _ReversibleTokenizer(),
+    )
+    ex = ds[0]
+    sub = ex["subsegment_ids"]
+    # Shared image prefix uses 10000; two sibling branches get distinct IDs {0, 1} so neither can
+    # attend to the other while both attend to the shared image prefix.
+    branch_ids = sorted(set(int(x) for x in sub.tolist()) - {10000})
+    assert branch_ids == [0, 1]
+    assert int((sub == 10000).sum()) > 0
+    # Verify actual causal+branched attention rule: tokens in branch 1 cannot attend to branch 0.
+    b0_pos = np.where(sub == 0)[0]
+    b1_pos = np.where(sub == 1)[0]
+    assert len(b0_pos) > 0 and len(b1_pos) > 0
+    assert not any(int(sub[k]) == 10000 or int(sub[k]) == int(sub[b1_pos[0]]) for k in b0_pos)
+    # Only ONE image prefix encoded (not duplicated per branch!)
+    n_img_starts = int((ex["input_ids"] == ds.config.token_ids.low_res_im_start_id).sum())
+    assert n_img_starts == 1

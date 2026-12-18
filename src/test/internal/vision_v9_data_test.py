@@ -17,6 +17,7 @@ from olmo_core.internal.vision_v9_data import (
     STAGE1_V9_ADOPT_SOURCES,
     STAGE1_V9_ALL_SOURCES,
     STAGE1_V9_HARD_REJECTED_SOURCES,
+    STAGE1_V9_ISOLATED_SOURCES,
     STAGE1_V9_PILOT_SOURCES,
     build_stage1_v9_sources,
 )
@@ -97,3 +98,68 @@ def test_vision_midtraining_recipe_wires_v9_loss_shares() -> None:
 def test_v9_registry_blocks_hard_rejected_sources(bad: str) -> None:
     with pytest.raises(OLMoConfigurationError, match="hard-rejected"):
         build_stage1_v9_sources(8192, include_sources=[bad])
+
+
+def test_v9_tierb_pilots_opt_in_and_isolation_preserved_across_all_layouts() -> None:
+    tierb_pilots = (
+        "synth_multipanel_charts",
+        "synth_som_grounding",
+        "synth_degraded_pdf_ocr",
+        "synth_ui_code",
+        "synth_ui_grounding",
+        "synth_siglip2_dci_contrastive",
+        "synth_siglip2_mirror_contrastive",
+    )
+    # 1. All Tier B builds live ONLY in STAGE1_V9_PILOT_SOURCES (zero default loss share, blocked unless opt-in).
+    for name in tierb_pilots:
+        assert name in STAGE1_V9_PILOT_SOURCES
+        assert name not in STAGE1_V9_ADOPT_SOURCES
+        bad_recipe = MixedMidtrainingRecipeConfig(
+            visual_data="stage1_v7",
+            sequence_length=262144,
+            v9_loss_shares={name: 0.01},
+            v9_mean_loss_weights={name: 50.0},
+            v9_include_pilots=False,
+        )
+        with pytest.raises(OLMoConfigurationError):
+            _build_stage1_visual_sources_and_means(bad_recipe, documents=True, build_sources=True)
+
+    # 2. Check resolved layouts across all 3 annotation_layout modes through full recipe assembly!
+    all_v9 = list(STAGE1_V9_ALL_SOURCES)
+    shares = {k: 0.001 for k in all_v9}
+    means = {k: 50.0 for k in all_v9}
+
+    for layout in ("documents", "sequence", "branched"):
+        recipe = MixedMidtrainingRecipeConfig(
+            visual_data="stage1_v7",
+            sequence_length=262144,
+            annotation_layout=layout,
+            pointing_coord_format="coord_tokens",
+            v9_loss_shares=shares,
+            v9_mean_loss_weights=means,
+            v9_include_pilots=True,
+        )
+        sources, _ = _build_stage1_visual_sources_and_means(recipe, documents=True, build_sources=True)
+        # Isolated sources must NEVER get flat causal "sequence" in any layout!
+        for iso in STAGE1_V9_ISOLATED_SOURCES:
+            assert sources[iso].annotation_sampling != "sequence", f"{iso} leaked into sequence under {layout}"
+        if layout == "branched":
+            assert sources["synth_multipanel_charts"].annotation_sampling == "all"
+            assert sources["synth_som_grounding"].annotation_sampling == "all"
+            assert sources["academic_3dpoints_pilot"].annotation_sampling == "all"
+            assert sources["groundcua"].annotation_sampling == "all"
+            assert sources["metmuseum_catalogue"].annotation_sampling == "one"
+        elif layout == "sequence":
+            assert sources["academic_3dpoints_pilot"].annotation_sampling == "documents"
+            assert sources["doclaynet_layout"].annotation_sampling == "documents"
+            assert sources["vg_regions"].annotation_sampling == "documents"
+            assert sources["groundcua"].annotation_sampling == "sequence"
+        else:
+            assert sources["academic_3dpoints_pilot"].annotation_sampling == "documents"
+            assert sources["groundcua"].annotation_sampling == "documents"
+
+        # 1E contrastive splits strictly bounded to 2 images / 8 total crops
+        for c_name in ("synth_siglip2_dci_contrastive", "synth_siglip2_mirror_contrastive"):
+            assert sources[c_name].max_images == 2
+            assert sources[c_name].max_crops_per_image == 4
+            assert sources[c_name].max_total_crops == 8

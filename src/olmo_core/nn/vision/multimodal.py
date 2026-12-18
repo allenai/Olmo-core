@@ -117,6 +117,14 @@ class MultimodalLMConfig(Config):
     of pooled image features the connector produces.
     """
 
+    low_res_im_start_token_id: Optional[int] = None
+    """
+    Optional LM vocabulary ID of ``<low_res_im_start>`` (each image's overview start token).
+    When set (or inferred for standard Molmo2 / dolma2 image patch IDs), contiguous back-to-back
+    images without intervening text split cleanly into separate bidirectional image spans while
+    keeping each image's overview and local crops together — matching ``olmo-eval`` inference.
+    """
+
     vit_layers: Tuple[int, ...] = (-1,)
     """
     Indices of the ViT hidden-state layers to extract and concatenate before
@@ -1295,8 +1303,18 @@ class MultimodalLM(nn.Module):
         ):
             eid_dev = example_ids.to(device) if example_ids is not None else None
             sub_dev = subsegment_ids.to(device) if subsegment_ids is not None else None
+            img_start_id = self.cfg.low_res_im_start_token_id
+            if img_start_id is None:
+                if self.cfg.image_patch_token_id == IM_PATCH_ID:
+                    img_start_id = 151940
+                elif self.cfg.image_patch_token_id == 100280:
+                    img_start_id = 100282
             image_span_ids = image_span_ids_from_token_types(
-                token_type_ids.to(device), eid_dev, sub_dev
+                token_type_ids.to(device),
+                eid_dev,
+                sub_dev,
+                input_ids=input_ids,
+                image_start_token_id=img_start_id,
             )
 
         flex_mask_kwargs: Optional[dict] = None
@@ -1428,12 +1446,17 @@ def image_span_ids_from_token_types(
     token_type_ids: torch.Tensor,
     example_ids: Optional[torch.Tensor] = None,
     subsegment_ids: Optional[torch.Tensor] = None,
+    *,
+    input_ids: Optional[torch.Tensor] = None,
+    image_start_token_id: Optional[int] = None,
 ) -> torch.Tensor:
     """Number each contiguous non-zero image-token span ``1, 2, ...`` per row; text gets ``0``.
 
     Isolates bidirectional image attention within each image block (e.g. each page of a multi-page
     PDF, each packed example, or each sibling branch) while keeping global+local crops of the same
-    image in one span.
+    image in one span. When ``input_ids`` and ``image_start_token_id`` (``<low_res_im_start>``)
+    are supplied, back-to-back images with no intervening text also start distinct spans, matching
+    ``olmo-eval`` inference.
     """
     is_img = token_type_ids != 0
     starts = is_img.clone()
@@ -1444,6 +1467,8 @@ def image_span_ids_from_token_types(
         if subsegment_ids is not None:
             same_run = same_run & (subsegment_ids[:, 1:] == subsegment_ids[:, :-1])
         starts[:, 1:] = is_img[:, 1:] & (~same_run)
+    if input_ids is not None and image_start_token_id is not None:
+        starts = starts | (is_img & (input_ids == image_start_token_id))
     span_ids = starts.to(torch.long).cumsum(dim=1)
     return torch.where(is_img, span_ids, torch.zeros_like(span_ids))
 

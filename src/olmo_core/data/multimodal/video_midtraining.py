@@ -33,6 +33,7 @@ from .dataset_compat import BATCH_INDEX, IndexedArrow
 from .grounding import (
     format_box_inline,
     format_multi_image_points_tag,
+    format_video_track_tag,
     validate_coord_format,
 )
 from .message_sequence import encode_sft_example
@@ -365,7 +366,7 @@ class VideoMidtrainingDataset(EpochSeededExamples):
             if not meta:
                 continue
             kind = meta.get("kind")
-            if kind == "video_points":
+            if kind in ("video_points", "video_tracks"):
                 for ev in meta.get("events") or ():
                     req.append(float(ev["t"]))
             elif kind == "sav_rcap":
@@ -395,7 +396,7 @@ class VideoMidtrainingDataset(EpochSeededExamples):
         # Account for structured point events when text is rendered at load time.
         for b in raw_branches:
             meta = self._parse_branch_meta(b)
-            if meta and meta.get("kind") == "video_points":
+            if meta and meta.get("kind") in ("video_points", "video_tracks"):
                 text_chars += 60 * len(meta.get("events") or ())
         est_text_tokens = max(512, min(cfg.max_sequence_length // 2, int(text_chars / 3.0) + 256))
         avail_for_video = max(tokens_per_frame * 2, cfg.max_sequence_length - est_text_tokens)
@@ -447,29 +448,50 @@ class VideoMidtrainingDataset(EpochSeededExamples):
 
             if meta is not None:
                 kind = meta.get("kind")
-                if kind == "video_points":
+                if kind in ("video_points", "video_tracks"):
                     label = str(meta.get("label") or "").strip()
                     events = meta.get("events") or []
                     if not events:
                         text = "There are none."
                     else:
+                        # Match each displayed frame to its CLOSEST event within <= 0.25s
+                        # (1-to-1 greedy in ascending |dt| so an exact match ALWAYS beats a nearby offset).
+                        cand_pairs: List[Tuple[float, int, int]] = []
+                        if len(ts_arr) > 0:
+                            for ei, ev in enumerate(events):
+                                pts = ev.get("points") or []
+                                if not pts:
+                                    continue
+                                t_ev = float(ev["t"])
+                                diffs = np.abs(ts_arr - t_ev)
+                                for fi in range(len(ts_arr)):
+                                    dt = float(diffs[fi])
+                                    if dt <= 0.25:
+                                        cand_pairs.append((dt, ei, fi))
+                        cand_pairs.sort(key=lambda x: (x[0], x[2], x[1]))
+                        matched_fi: Dict[int, int] = {}
+                        used_ei: set[int] = set()
+                        for _dt, ei, fi in cand_pairs:
+                            if fi in matched_fi or ei in used_ei:
+                                continue
+                            matched_fi[fi] = ei
+                            used_ei.add(ei)
                         lines: List[str] = []
-                        seen_fi: set[int] = set()
-                        for ev in events:
-                            t_ev = float(ev["t"])
+                        for fi in sorted(matched_fi.keys()):
+                            ev = events[matched_fi[fi]]
                             pts = ev.get("points") or []
-                            if not pts or len(ts_arr) == 0:
-                                continue
-                            fi = int(np.argmin(np.abs(ts_arr - t_ev)))
-                            # Only emit labels that align to a shown frame (<= 0.6s tolerance).
-                            if abs(float(ts_arr[fi]) - t_ev) > 0.6:
-                                continue
-                            if fi in seen_fi:
-                                continue
-                            seen_fi.add(fi)
-                            tag = format_multi_image_points_tag(
-                                [(fi + 1, pts)], label, coord_format=cfg.coord_format
-                            )
+                            if kind == "video_tracks":
+                                tids = ev.get("track_ids") or list(range(1, len(pts) + 1))
+                                tag = format_video_track_tag(
+                                    fi + 1,
+                                    list(zip(tids, pts)),
+                                    label,
+                                    coord_format=cfg.coord_format,
+                                )
+                            else:
+                                tag = format_multi_image_points_tag(
+                                    [(fi + 1, pts)], label, coord_format=cfg.coord_format
+                                )
                             lines.append(f"{format_timestamp_label(float(ts_arr[fi]))} {tag}")
                         if not lines:
                             continue

@@ -27,6 +27,7 @@ __all__ = [
     "V9_PREPARED_ROOT",
     "STAGE1_V9_ADOPT_SOURCES",
     "STAGE1_V9_PILOT_SOURCES",
+    "STAGE1_V9_ISOLATED_SOURCES",
     "STAGE1_V9_ALL_SOURCES",
     "STAGE1_V9_HARD_REJECTED_SOURCES",
     "build_stage1_v9_sources",
@@ -86,7 +87,7 @@ STAGE1_V9_ADOPT_SOURCES: tuple[str, ...] = (
     "gnhk_handwriting",
 )
 
-#: Small-weight pilot-first v9 sources (require pilot ablation before full budget; 10 sources).
+#: Opt-in pilot-first v9 sources (zero default loss share; require explicit v9_include_pilots=True).
 STAGE1_V9_PILOT_SOURCES: tuple[str, ...] = (
     "page_omr_pilot",
     "mmsvg_pilot",
@@ -98,11 +99,39 @@ STAGE1_V9_PILOT_SOURCES: tuple[str, ...] = (
     "ego4d_nlq_pilot",
     "academic_3dpoints_pilot",
     "molmo3_3ddet_ordinal_pilot",
+    # Track C-1 Programmatic Tier B pilot builds (opt-in only; calibrate after cleanup)
+    "synth_multipanel_charts",
+    "synth_som_grounding",
+    "synth_degraded_pdf_ocr",
+    "synth_ui_code",
+    "synth_ui_grounding",
+    "synth_siglip2_dci_contrastive",
+    "synth_siglip2_mirror_contrastive",
+)
+
+#: Sources whose sibling turns MUST NEVER be concatenated into a flat causal "sequence".
+#: Under ``annotation_sampling="all"`` (branched prefix sharing), siblings attend only to the
+#: shared image prefix and are masked from each other; under ``"sequence"`` or ``"documents"``,
+#: these sources stay strictly isolated as ``"documents"``.
+STAGE1_V9_ISOLATED_SOURCES: frozenset[str] = frozenset(
+    {
+        "doclaynet_layout",
+        "page_omr_pilot",
+        "plm_sav_rcap",
+        "robovqa_human",
+        "widget_cap",
+        "vg_regions",
+        "refcoco_clean",
+        "academic_3dpoints_pilot",
+        "molmo3_3ddet_ordinal_pilot",
+        "synth_multipanel_charts",
+        "synth_som_grounding",
+    }
 )
 
 STAGE1_V9_ALL_SOURCES: tuple[str, ...] = STAGE1_V9_ADOPT_SOURCES + STAGE1_V9_PILOT_SOURCES
 
-#: Explicitly blocked sources from the reconciled 60-source audit (never admit).
+#: Explicitly blocked sources (never admit into v9 training).
 STAGE1_V9_HARD_REJECTED_SOURCES: frozenset[str] = frozenset(
     {
         "plm_fgqa",
@@ -128,7 +157,7 @@ def build_stage1_v9_sources(
     include_pilots: bool = False,
     coord_format: str = "html-v2",
     message_format: SftMessageFormat = "document",
-    annotation_sampling: AnnotationSampling = "sequence",
+    annotation_sampling: AnnotationSampling = "documents",
     max_regions_per_image: int = 10,
     gui_point_prob: float = 0.7,
     include_sources: Optional[Collection[str]] = None,
@@ -183,6 +212,20 @@ def build_stage1_v9_sources(
             loss_token_weighting="none",
         )
 
+    def _resolve_sampling(
+        name: str,
+        explicit: Optional[AnnotationSampling],
+    ) -> AnnotationSampling:
+        if explicit is not None:
+            return explicit
+        if name in STAGE1_V9_ISOLATED_SOURCES:
+            # Isolated sources may use branched prefix sharing ("all") where sibling attention is
+            # masked, or "documents", NEVER flat causal "sequence".
+            if annotation_sampling == "all":
+                return "all"
+            return "documents"
+        return annotation_sampling
+
     def _branched(
         name: str,
         *,
@@ -190,6 +233,7 @@ def build_stage1_v9_sources(
         sampling: Optional[AnnotationSampling] = None,
         max_branches: Optional[int] = None,
     ) -> BranchedImageTextDatasetConfig:
+        eff_sampling = _resolve_sampling(name, sampling)
         return BranchedImageTextDatasetConfig(
             dataset_path=_p(name),
             branches_column="branches",
@@ -198,7 +242,7 @@ def build_stage1_v9_sources(
             max_branches_per_example=max_branches,
             coord_format=coord_format,
             message_format=message_format,
-            annotation_sampling=annotation_sampling if sampling is None else sampling,
+            annotation_sampling=eff_sampling,
             loss_token_weighting="none",
         )
 
@@ -211,6 +255,7 @@ def build_stage1_v9_sources(
         gui_pt_prob: float = 0.0,
         sampling: Optional[AnnotationSampling] = None,
     ) -> MultiRegionGroundingDatasetConfig:
+        eff_sampling = _resolve_sampling(name, sampling)
         return MultiRegionGroundingDatasetConfig(
             dataset_path=_p(name),
             max_crops=max_crops,
@@ -220,7 +265,7 @@ def build_stage1_v9_sources(
             gui_point_prob=gui_pt_prob,
             reverse_region_caption_prob=reverse_cap_prob,
             message_format=message_format,
-            annotation_sampling=annotation_sampling if sampling is None else sampling,
+            annotation_sampling=eff_sampling,
             loss_token_weighting="none",
         )
 
@@ -252,7 +297,7 @@ def build_stage1_v9_sources(
             max_total_crops=max_total_crops,
             max_sequence_length=sequence_length,
             message_format=message_format,
-            annotation_sampling=annotation_sampling,
+            annotation_sampling=_resolve_sampling(name, None),
             loss_token_weighting="none",
         )
 
@@ -264,7 +309,7 @@ def build_stage1_v9_sources(
         sampling: Optional[AnnotationSampling] = None,
         max_turns_per_doc: Optional[int] = None,
     ) -> VideoMidtrainingDatasetConfig:
-        eff_sampling = annotation_sampling if sampling is None else sampling
+        eff_sampling = _resolve_sampling(name, sampling)
         return VideoMidtrainingDatasetConfig(
             dataset_path=_p(name),
             default_fps_mode=fps_mode,
@@ -279,9 +324,7 @@ def build_stage1_v9_sources(
 
     all_builders: dict[str, Config] = {
         # Pillar 1 — Docs & Tables
-        # DocLayNet uses MultiRegionGrounding + "documents" isolation (no layout<->OCR cross-turn leak,
-        # and unified coord_format across both layout boxes and region-OCR prompts).
-        "doclaynet_layout": _regions("doclaynet_layout", max_crops=12, max_regions=10, sampling="documents"),
+        "doclaynet_layout": _regions("doclaynet_layout", max_crops=12, max_regions=10),
         "fintabnet_otsl": _simple_caption("fintabnet_otsl", "table_html", max_crops=8),
         # Pillar 2 — Charts, Diagrams & College STEM
         "pubmedvision_clean": _simple_caption("pubmedvision_clean", "medical_caption", max_crops=8),
@@ -289,7 +332,7 @@ def build_stage1_v9_sources(
         "spiqa_captions": _simple_caption("spiqa_captions", "stem_figure_caption", max_crops=8),
         "decimer_smiles": _simple_caption("decimer_smiles", "chemistry_smiles", max_crops=6),
         "libretexts_clean": _simple_caption("libretexts_clean", "stem_figure_caption", max_crops=8),
-        "page_omr_pilot": _branched("page_omr_pilot", max_crops=12, sampling="documents"),
+        "page_omr_pilot": _branched("page_omr_pilot", max_crops=12),
         "mmsvg_pilot": _branched("mmsvg_pilot", max_crops=6),
         # Pillar 3 — Dense Captions, Entities & Art
         "dci_human": _branched("dci_human", max_crops=12, max_branches=8),
@@ -298,11 +341,11 @@ def build_stage1_v9_sources(
         "molmo2_cap": _video("molmo2_cap", "narrative"),
         "molmo2_videopoint": _video("molmo2_videopoint", "narrative"),
         "molmo2_videotrack": _video("molmo2_videotrack", "high_motion"),
-        "plm_sav_rcap": _video("plm_sav_rcap", "narrative", sampling="documents"),
+        "plm_sav_rcap": _video("plm_sav_rcap", "narrative"),
         "ego4d_clean": _video("ego4d_clean", "long_horizon"),
         "egoexo4d_keysteps": _video("egoexo4d_keysteps", "long_horizon"),
         "ssv2": _video("ssv2", "high_motion"),
-        "robovqa_human": _video("robovqa_human", "high_motion", sampling="documents"),
+        "robovqa_human": _video("robovqa_human", "high_motion"),
         "spatialvid_pilot": _video("spatialvid_pilot", "high_motion"),
         "ego4d_nlq_pilot": _video("ego4d_nlq_pilot", "narrative"),
         # Pillar 5 — Pointing
@@ -312,9 +355,7 @@ def build_stage1_v9_sources(
         # Pillar 6 — Web UI-to-Code & GUI Grounding (70/30 click-vs-box where prompt decides format)
         "groundcua": _regions("groundcua", max_crops=12, max_regions=10, gui_pt_prob=gui_point_prob),
         "os_atlas_amex": _regions("os_atlas_amex", max_crops=8, max_regions=10, gui_pt_prob=gui_point_prob),
-        "widget_cap": _regions(
-            "widget_cap", max_crops=8, max_regions=8, gui_pt_prob=gui_point_prob, sampling="documents"
-        ),
+        "widget_cap": _regions("widget_cap", max_crops=8, max_regions=8, gui_pt_prob=gui_point_prob),
         "uibert": _regions("uibert", max_crops=8, max_regions=8, gui_pt_prob=gui_point_prob),
         "android_world": _regions("android_world", max_crops=8, max_regions=8, gui_pt_prob=gui_point_prob),
         "guiact_web_single": _regions(
@@ -327,13 +368,9 @@ def build_stage1_v9_sources(
         ),
         "molmoweb2_qa": _branched("molmoweb2_qa", max_crops=12),
         # Pillar 7 — 2D Boxes, Regions & Spatial Pilot
-        "vg_regions": _regions(
-            "vg_regions", max_crops=8, max_regions=10, reverse_cap_prob=0.75, sampling="documents"
-        ),
+        "vg_regions": _regions("vg_regions", max_crops=8, max_regions=10, reverse_cap_prob=0.75),
         "objects365_boxes": _regions("objects365_boxes", max_crops=8, max_regions=10),
-        "refcoco_clean": _regions(
-            "refcoco_clean", max_crops=8, max_regions=10, reverse_cap_prob=0.2, sampling="documents"
-        ),
+        "refcoco_clean": _regions("refcoco_clean", max_crops=8, max_regions=10, reverse_cap_prob=0.2),
         "vg_phrasecut_attr": _regions("vg_phrasecut_attr", max_crops=8, max_regions=10),
         "vst_si_pilot": _branched("vst_si_pilot", max_crops=8),
         "vst_mi_pilot": _multi_img_branches("vst_mi_pilot", max_images=4, max_crops_per_image=4),
@@ -346,9 +383,32 @@ def build_stage1_v9_sources(
         "textocr_clean": _simple_caption("textocr_clean", "textocr", max_crops=12),
         "iam_line": _simple_caption("iam_line", "handwriting_ocr", max_crops=8),
         "gnhk_handwriting": _simple_caption("gnhk_handwriting", "handwriting_ocr", max_crops=12),
-        # Pillar 10 — Plain-Language Real-Sensor 3D Pilots (documents isolation; coords via loader)
-        "academic_3dpoints_pilot": _branched("academic_3dpoints_pilot", max_crops=8, sampling="documents"),
-        "molmo3_3ddet_ordinal_pilot": _branched("molmo3_3ddet_ordinal_pilot", max_crops=8, sampling="documents"),
+        # Pillar 10 — Plain-Language Real-Sensor 3D Pilots
+        "academic_3dpoints_pilot": _branched("academic_3dpoints_pilot", max_crops=8),
+        "molmo3_3ddet_ordinal_pilot": _branched("molmo3_3ddet_ordinal_pilot", max_crops=8),
+        # Track C-1 Programmatic Tier B Pilots (opt-in only; charts & SoM use branched prefix sharing
+        # under branched layout; contrastive builds bounded to 2 images / 8 total crops)
+        "synth_multipanel_charts": _branched(
+            "synth_multipanel_charts",
+            max_crops=8,
+            sampling="all" if annotation_sampling == "all" else "documents",
+        ),
+        "synth_som_grounding": _branched(
+            "synth_som_grounding",
+            max_crops=8,
+            sampling="all" if annotation_sampling == "all" else "documents",
+        ),
+        "synth_degraded_pdf_ocr": _simple_caption("synth_degraded_pdf_ocr", "document_ocr", max_crops=12),
+        "synth_ui_code": _simple_caption("synth_ui_code", "html_code", max_crops=12),
+        "synth_ui_grounding": _regions(
+            "synth_ui_grounding", max_crops=12, max_regions=10, gui_pt_prob=gui_point_prob
+        ),
+        "synth_siglip2_dci_contrastive": _multi_img_branches(
+            "synth_siglip2_dci_contrastive", max_images=2, max_crops_per_image=4, max_total_crops=8
+        ),
+        "synth_siglip2_mirror_contrastive": _multi_img_branches(
+            "synth_siglip2_mirror_contrastive", max_images=2, max_crops_per_image=4, max_total_crops=8
+        ),
     }
     assert set(all_builders) == set(STAGE1_V9_ALL_SOURCES)
     return {k: all_builders[k] for k in sorted(wanted)}

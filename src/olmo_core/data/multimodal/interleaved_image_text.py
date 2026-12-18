@@ -190,6 +190,12 @@ class InterleavedImageTextDataset(EpochSeededExamples):
             n_tokens += len(seg0_ids)
 
         imgs_to_use = raw_images[: cfg.max_images]
+        # Skip trailing images that have zero downstream text anywhere after them.
+        last_text_idx = max(
+            (j for j in range(1, min(len(segments), len(imgs_to_use) + 1)) if segments[j].strip()),
+            default=0,
+        )
+        imgs_to_use = imgs_to_use[:last_text_idx]
         n_imgs = max(1, len(imgs_to_use))
         # Each image with high-res max_crops=k uses up to k+1 crops (overview + k tiles), while
         # max_crops=0 uses exactly 1 overview crop. Choose per-image crop budget so all images fit.
@@ -256,6 +262,12 @@ class InterleavedImageTextDataset(EpochSeededExamples):
             total_crops += n_img_crops
             turn_segments.append((img_ids, seg_ids))
             n_tokens += len(img_ids) + len(seg_ids)
+
+        # Trim any trailing image segment whose downstream text was truncated to empty.
+        while turn_segments and turn_segments[-1][0] and not turn_segments[-1][1]:
+            turn_segments.pop()
+            crops_list.pop()
+            pooling_list.pop()
 
         total_text_tokens = sum(len(r) for _, r in turn_segments)
         if total_text_tokens == 0 or not crops_list:

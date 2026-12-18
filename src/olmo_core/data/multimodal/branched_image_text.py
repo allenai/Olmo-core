@@ -83,10 +83,8 @@ _OVERLAY_POINTS_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Visual audit (20 histograms + 20 pure-KDE charts): chart_csv is systematically wrong/fabricated
-# on histograms (wrong bins/counts) and pure KDEs (fabricated density grids or un-derivable raw
-# rows), whereas chart_summary describes the drawn chart accurately (~16/20 hist, ~20/20 KDE).
-# Drop chart_csv only; keep chart_code and chart_summary.
+# On histograms and pure KDEs (no overlaid points), chart_csv cannot be faithfully read from the
+# rendered image, whereas chart_code and chart_summary remain valid. Drop chart_csv only.
 _DERIVED_CHART_DROPPED_STYLES = frozenset({"chart_csv"})
 
 
@@ -149,8 +147,8 @@ def is_derived_mark_chart_code(code: str) -> bool:
     """Return whether plotting code draws a histogram or a pure KDE/density chart (with no overlaid
     raw points) whose ``chart_csv`` target cannot be faithfully read from the rendered image.
 
-    Swarm, strip, box, violin, errorbar, heatmap, and contour charts are NOT flagged (visual audit
-    verified their CSVs match the drawn marks).
+    Swarm, strip, box, violin, errorbar, heatmap, and contour charts are not flagged because their
+    CSV tables correspond directly to the drawn marks.
     """
     if not code:
         return False

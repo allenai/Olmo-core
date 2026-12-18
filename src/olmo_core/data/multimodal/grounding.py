@@ -31,6 +31,7 @@ __all__ = [
     "format_box_inline",
     "format_points_tag",
     "format_multi_image_points_tag",
+    "format_video_track_tag",
     "parse_points_tag",
     "format_boxes_tag",
     "parse_boxes_tag",
@@ -338,6 +339,30 @@ def format_multi_image_points_tag(
         groups.append(f"{image_index} {body}")
     coord_str = MULTI_IMAGE_COORD_SEP.join(groups)
     return f'<points coords="{coord_str}">{label}</points>'
+
+
+def format_video_track_tag(
+    frame_index: int,
+    id_points: Sequence[Tuple[int, Sequence[float]]],
+    label: str,
+    *,
+    coord_format: str = "html-v2",
+) -> str:
+    """Render per-frame object track points preserving persistent 1-based object IDs.
+
+    Unlike :func:`format_multi_image_points_tag`, points are ordered by persistent ``track_id``
+    rather than spatial ``(x, y)`` so multi-object identities remain stable across frames even
+    when trajectories cross.
+    """
+    validate_coord_format(coord_format)
+    max_val = 999 if coord_format == "spaced_digits" else 1000
+    ordered = sorted(id_points, key=lambda item: int(item[0]))
+    body = " ".join(
+        f"{int(tid)} {format_coord(x, coord_format)} {format_coord(y, coord_format)}"
+        for tid, pt in ordered
+        for x, y in [_scale_point(float(pt[0]), float(pt[1]), max_val=max_val)]
+    )
+    return f'<tracks coords="{frame_index} {body}">{label}</tracks>'
 
 
 def parse_points_tag(
