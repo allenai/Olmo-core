@@ -1026,6 +1026,84 @@ def convert_gemma4_state_from_hf(
     return lm, vision, embedder
 
 
+def convert_nemotron_h_state_from_hf(
+    config: Mapping[str, Any],
+    hf_state: Mapping[str, Any],
+    *,
+    prefix: str = "",
+) -> Dict[str, Any]:
+    """
+    Convert a Hugging Face Nemotron-H (Nemotron-3 Nano hybrid Mamba2 / attention / MoE) LM state
+    dict to the layout built by
+    :func:`~olmo_core.nn.moe.v2.nemotron.build_nemotron3_nano_config_from_hf_config`.
+
+    - Mamba2 mixers map 1:1 (``in_proj``, ``conv1d``, ``dt_bias``, ``A_log``, ``D``, the gated
+      ``norm`` and ``out_proj``).
+    - Attention ``q/k/v/o_proj`` become ``w_q/w_k/w_v/w_out`` (no RoPE, no q/k norm).
+    - MoE: the per-expert ``up_proj`` weights stack into ``routed_experts.w_up_gate``
+      ``(E, H, D)``, the ``down_proj`` weights are transposed into ``routed_experts.w_down``, the
+      router weight is flattened and ``e_score_correction_bias`` becomes the router's
+      ``score_bias`` (kept in fp32); the shared expert's projections are transposed.
+    - ``backbone.norm_f`` is the LM head's norm. Multi-token-prediction weights (``mtp.*``) are not
+      part of the model and are ignored.
+
+    :param config: The HF Nemotron-H config as a dict (``llm_config`` of the Omni VL checkpoints).
+    :param hf_state: The HF state dict.
+    :param prefix: Prefix of the LM keys in ``hf_state`` (``"language_model."`` for the Omni VL
+        checkpoints).
+
+    :raises KeyError: If a weight of the LM is missing from ``hf_state``.
+    """
+    from olmo_core.nn.moe.v2.nemotron import nemotron_h_layer_kinds
+
+    kinds = nemotron_h_layer_kinds(config)
+    bb = f"{prefix}backbone."
+    state: Dict[str, Any] = {
+        "embeddings.weight": hf_state[f"{bb}embeddings.weight"],
+        "lm_head.norm.weight": hf_state[f"{bb}norm_f.weight"],
+        "lm_head.w_out.weight": (
+            hf_state[f"{bb}embeddings.weight"]
+            if config.get("tie_word_embeddings", False)
+            else hf_state[f"{prefix}lm_head.weight"]
+        ),
+    }
+    for i, kind in enumerate(kinds):
+        src, dst = f"{bb}layers.{i}.", f"blocks.{i}."
+        state[f"{dst}norm.weight"] = hf_state[f"{src}norm.weight"]
+        mixer, att = f"{src}mixer.", f"{dst}attention."
+        if kind == "mamba":
+            for name in ("in_proj", "conv1d", "out_proj"):
+                for p in ("weight", "bias"):
+                    if f"{mixer}{name}.{p}" in hf_state:
+                        state[f"{att}{name}.{p}"] = hf_state[f"{mixer}{name}.{p}"]
+            for name in ("dt_bias", "A_log", "D", "norm.weight"):
+                state[f"{att}{name}"] = hf_state[f"{mixer}{name}"]
+        elif kind == "attention":
+            for hf_name, name in (("q_proj", "w_q"), ("k_proj", "w_k"), ("v_proj", "w_v")):
+                state[f"{att}{name}.weight"] = hf_state[f"{mixer}{hf_name}.weight"]
+            state[f"{att}w_out.weight"] = hf_state[f"{mixer}o_proj.weight"]
+        elif kind == "moe":
+            n_experts = int(config["n_routed_experts"])
+            state[f"{att}routed_experts_router.weight"] = hf_state[f"{mixer}gate.weight"].reshape(
+                -1
+            )
+            state[f"{att}routed_experts_router.score_bias"] = hf_state[
+                f"{mixer}gate.e_score_correction_bias"
+            ].float()
+            state[f"{att}routed_experts.w_up_gate"] = torch.stack(
+                [hf_state[f"{mixer}experts.{e}.up_proj.weight"] for e in range(n_experts)]
+            )
+            state[f"{att}routed_experts.w_down"] = torch.stack(
+                [hf_state[f"{mixer}experts.{e}.down_proj.weight"].t() for e in range(n_experts)]
+            )
+            shared = f"{mixer}shared_experts."
+            state[f"{att}shared_experts.w_up_gate"] = hf_state[f"{shared}up_proj.weight"].t()
+            state[f"{att}shared_experts.w_down"] = hf_state[f"{shared}down_proj.weight"].t()[None]
+        else:
+            raise ValueError(f"Unknown Nemotron-H layer kind {kind!r} at layer {i}")
+    return state
+
+
 # ---------------------------------------------------------------------------
 # olmo3moe (MoE-v2) conversion.
 #
