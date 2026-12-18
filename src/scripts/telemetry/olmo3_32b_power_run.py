@@ -521,6 +521,15 @@ def finalize_config(config: ExperimentConfig):
 
 
 if __name__ == "__main__":
+    if TP_DEGREE > 1:
+        # PyTorch 2.13 Inductor min-cut budget AC partitioner encounters ProcessGroup
+        # FakeScriptObject primals inside DTensor TP graphs; treat those non-tensor
+        # handles as zero activation footprint.
+        import torch
+
+        if hasattr(torch, "_functorch") and hasattr(torch._functorch, "config"):
+            torch._functorch.config.unsafe_treat_script_objects_as_zero_size = True
+
     config_builder = partial(
         build_config,
         global_batch_size=GLOBAL_BATCH_SIZE,
