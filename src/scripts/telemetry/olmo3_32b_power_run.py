@@ -216,11 +216,14 @@ def build_train_module_config(common: CommonComponents) -> TransformerTrainModul
     else:
         raise ValueError(f"Unsupported {OPTIM_ENV}={OPTIM_NAME!r}; expected adamw|muon")
 
-    cp_config = (
-        TransformerContextParallelConfig.llama3(degree=CP_DEGREE, head_stride=4)
-        if CP_DEGREE > 1
-        else None
-    )
+    if CP_DEGREE > 1:
+        cp_config = (
+            TransformerContextParallelConfig.ulysses(degree=CP_DEGREE)
+            if ATTN_BACKEND == "flash_4"
+            else TransformerContextParallelConfig.llama3(degree=CP_DEGREE, head_stride=4)
+        )
+    else:
+        cp_config = None
 
     return TransformerTrainModuleConfig(
         rank_microbatch_size=RANK_MB_SEQS * common.max_sequence_length,
