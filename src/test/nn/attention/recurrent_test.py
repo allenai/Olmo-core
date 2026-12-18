@@ -156,3 +156,74 @@ def test_nemotron_mamba2_dt_bias_uses_supplied_generator_not_global_rng():
 
     # An identical supplied generator must produce identical dt_bias regardless of global RNG state.
     torch.testing.assert_close(init_dt_bias(1), init_dt_bias(999))
+
+
+def _mamba2_sequential_reference(module, x: torch.Tensor) -> torch.Tensor:
+    """The mixer's pre-norm SSM output ``y`` (with the ``D`` skip) by a step-by-step fp64 recurrence."""
+    import torch.nn.functional as F
+
+    m = module
+    H, P, N, G = m.num_heads, m.head_dim, m.ssm_state_size, m.n_groups
+    I = m.intermediate_size  # noqa: E741
+    proj = F.linear(x.double(), m.in_proj.weight.double())
+    d_mlp = (proj.shape[-1] - 2 * I - 2 * G * N - H) // 2
+    _, _, _, xBC, dt = proj.split([d_mlp, d_mlp, I, m.conv_dim, H], dim=-1)
+    T = x.shape[1]
+    bias = None if m.conv1d.bias is None else m.conv1d.bias.double()
+    conv = F.conv1d(
+        F.pad(xBC.transpose(1, 2), (m.conv_kernel_size - 1, 0)),
+        m.conv1d.weight.double(),
+        bias,
+        groups=m.conv_dim,
+    ).transpose(1, 2)
+    xs, B, C = F.silu(conv).split([I, G * N, G * N], dim=-1)
+    xs = xs.reshape(x.shape[0], T, H, P)
+    B = B.reshape(x.shape[0], T, G, N).repeat_interleave(H // G, dim=2)
+    C = C.reshape(x.shape[0], T, G, N).repeat_interleave(H // G, dim=2)
+    dt = F.softplus(dt + m.dt_bias.double())
+    A = -torch.exp(m.A_log.double())
+    state = torch.zeros(x.shape[0], H, P, N, dtype=torch.float64)
+    ys = []
+    for t in range(T):
+        dA = torch.exp(dt[:, t] * A)
+        state = state * dA[:, :, None, None] + (dt[:, t, :, None] * xs[:, t])[..., None] * B[
+            :, t, :, None, :
+        ]
+        y = torch.einsum("bhpn,bhn->bhp", state, C[:, t]) + m.D.double()[None, :, None] * xs[:, t]
+        ys.append(y)
+    return torch.stack(ys, dim=1).reshape(x.shape[0], T, -1)
+
+
+@pytest.mark.parametrize("seq_len", [8, 21, 40], ids=["one-chunk", "padded", "multi-chunk"])
+@pytest.mark.parametrize("n_groups", [1, 2], ids=["g1", "g2"])
+def test_nemotron_mamba2_chunked_scan_matches_sequential_recurrence(seq_len, n_groups):
+    """
+    The chunked SSD scan equals the plain recurrence across chunk boundaries, including heads that
+    barely decay (where a wrong inter-chunk state recurrence shows up most).
+    """
+    seed_all(0)
+    d_model = 64
+    config = NemotronMamba2Config(
+        mamba_num_heads=4,
+        mamba_head_dim=16,
+        n_groups=n_groups,
+        ssm_state_size=16,
+        chunk_size=8,
+        time_step_limit=(0.0, float("inf")),
+        dtype=DType.float32,
+    )
+    module = config.build(d_model, layer_idx=0, n_layers=2)
+    with torch.no_grad():
+        # Decay rates from about 1e-3 (nearly no decay) to 4.5, as in a trained checkpoint.
+        module.A_log.copy_(torch.tensor([-7.0, -3.0, 0.0, 1.5]))
+        module.dt_bias.uniform_(-2.0, 1.0)
+        module.D.uniform_(0.0, 0.2)
+    x = torch.randn(2, seq_len, d_model)
+    captured = {}
+    hook = module.norm.register_forward_hook(lambda m, a, o: captured.__setitem__("y", a[0]))
+    with torch.no_grad():
+        module(x)
+    hook.remove()
+    ref = _mamba2_sequential_reference(module, x)
+    rel = ((captured["y"].double() - ref).norm() / ref.norm()).item()
+    assert rel < 1e-5, rel

@@ -8,10 +8,13 @@ Parity tests for native **Nemotron-3 Nano Omni** (:mod:`olmo_core.nn.vision.nemo
    HF's (CPU, fp32).
 2. On the same tiny model: cached greedy == uncached greedy, and batched == single-prompt.
 3. ``nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16`` (GPU, bf16, if in the local HF cache)
-   vs HF (its torch Mamba2 path with the dt clamp made inert, matching its kernel path): vision
-   features, next-token logits, 40-token greedy, in bf16 and fp32; plus bf16 decode throughput at
-   batch 8 / 32. A third check runs HF's own CUDA-kernel Mamba2 path unpatched when ``mamba_ssm``
-   (triton ops) and ``causal_conv1d`` are installed.
+   vs HF: vision features, next-token logits, 40-token greedy, in bf16 and fp32; plus bf16 decode
+   throughput at batch 8 / 32. HF runs its torch Mamba2 path with two fixes so that it computes
+   what its CUDA-kernel path does: the dt clamp at ``time_step_min`` is made inert, and the
+   inter-chunk state recurrence, which the checkpoint's ``torch_forward`` reduces over the wrong
+   axis (wrong for prompts longer than one 128-token chunk), is corrected. A third check runs HF's
+   own CUDA-kernel Mamba2 path unpatched when ``mamba_ssm`` (triton ops) and ``causal_conv1d``
+   are installed.
 
 The HF reference needs the checkpoint's remote code and the C-RADIOv4-H code in the HF cache, and
 ``timm``; tests skip otherwise.
@@ -49,6 +52,7 @@ def _patch_remote_code(model_cls) -> None:
 
     lm_cls = sys.modules[model_cls.__module__].NemotronHForCausalLM
     mod = sys.modules[lm_cls.__module__]
+    _fix_remote_mamba_chunk_recurrence(mod)
     if getattr(mod.create_causal_mask, "_olmo_shim", False):
         return
 
@@ -75,6 +79,42 @@ def _patch_remote_code(model_cls) -> None:
 
     create_causal_mask._olmo_shim = True  # type: ignore[attr-defined]
     mod.create_causal_mask = create_causal_mask
+
+
+# The inter-chunk recurrence in the checkpoint's ``NemotronHMamba2Mixer.torch_forward``.
+# ``decay_chunk`` is ``(b, h, dest_chunk, src_chunk)``: summing over dim 2 (the destination) is
+# wrong, the sum runs over the source chunks (dim 3), as in transformers' own Mamba2 / NemotronH.
+_REMOTE_CHUNK_BUG = (
+    "result = (decay_chunk[..., None, None] * states_permuted[:, :, None, ...]).sum(dim=2)"
+)
+_REMOTE_CHUNK_FIX = (
+    "result = (decay_chunk[..., None, None] * states_permuted[:, :, None, ...]).sum(dim=3)"
+)
+
+
+def _fix_remote_mamba_chunk_recurrence(mod) -> None:
+    """
+    Fix the checkpoint's pure-torch Mamba2 scan (idempotently) so HF is a correct reference.
+
+    ``torch_forward`` (used without the mamba-ssm / causal-conv1d kernels) reduces the inter-chunk
+    state recurrence over the wrong axis, so for prompts longer than one chunk (128 tokens) every
+    later chunk starts from a wrong state; heads that barely decay are off by up to 2x. HF's
+    CUDA-kernel path (what vLLM runs) does not use this code. Patch the one line.
+    """
+    import inspect
+    import textwrap
+
+    mixer_cls = mod.NemotronHMamba2Mixer
+    if getattr(mixer_cls.torch_forward, "_olmo_fixed", False):
+        return
+    src = textwrap.dedent(inspect.getsource(mixer_cls.torch_forward))
+    assert src.count(_REMOTE_CHUNK_BUG) == 1, "remote Mamba2 torch_forward changed; re-check fix"
+    namespace: dict = {}
+    exec(compile(src.replace(_REMOTE_CHUNK_BUG, _REMOTE_CHUNK_FIX), mod.__file__, "exec"),
+         mod.__dict__, namespace)
+    fixed = namespace["torch_forward"]
+    fixed._olmo_fixed = True
+    mixer_cls.torch_forward = fixed
 
 
 def _restore_init_buffers(hf) -> None:
@@ -135,7 +175,7 @@ def _real_config() -> dict:
         return json.load(f)
 
 
-def _tiny_config() -> dict:
+def _tiny_config(mamba_num_heads: int = 4, n_groups: int = 2) -> dict:
     cfg = _real_config()
     cfg = copy.deepcopy(cfg)
     cfg["sound_config"] = None
@@ -151,9 +191,9 @@ def _tiny_config() -> dict:
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=16,
-        mamba_num_heads=4,
+        mamba_num_heads=mamba_num_heads,
         mamba_head_dim=16,
-        n_groups=2,
+        n_groups=n_groups,
         ssm_state_size=8,
         chunk_size=8,
         intermediate_size=32,
@@ -199,18 +239,37 @@ def _tiny_hf_model(cfg: dict):
         for mod in model.modules():
             if hasattr(mod, "e_score_correction_bias"):
                 mod.e_score_correction_bias.normal_(0, 0.1)
+            # HF's init makes D all ones and A_log / dt_bias follow fixed patterns, which would
+            # hide a per-head mix-up; give every head its own values, as in a trained checkpoint.
+            # A_log spans the real checkpoint's range (about -7.5 .. 7.5), so some heads barely
+            # decay within a chunk and the inter-chunk state recurrence is actually exercised.
+            if hasattr(mod, "A_log") and hasattr(mod, "D") and hasattr(mod, "dt_bias"):
+                # dt = softplus(dt_bias) of about 0.1 .. 1.3 and a small D skip keep the SSM state
+                # (not the skip) dominant in the mixer output.
+                mod.D.copy_(torch.rand_like(mod.D) * 0.2)
+                mod.A_log.copy_(torch.empty_like(mod.A_log).uniform_(-7.0, 1.5))
+                mod.dt_bias.copy_(torch.empty_like(mod.dt_bias).uniform_(-2.0, 1.0))
 
-    # HF casts ViT features to bf16 before the projector; keep them fp32 for the CPU comparison.
+    _hf_vision_in_fp32(model)
+    return model
+
+
+def _hf_vision_in_fp32(model) -> None:
+    """
+    HF's ``_extract_feature_single`` casts the pixels to the vision config's dtype (bf16 in the
+    checkpoint) and the ViT features to bf16 before the projector; keep the vision path in fp32.
+    """
+    model.vision_model.float()
+    patch_size = model.vision_model.radio_model.model.patch_generator.patch_size
+
     def _extract(pixel_values):
         vit = model.vision_model(pixel_values.float()).features
-        p = 16
         B, _, H, W = pixel_values.shape
-        vit = vit.reshape(B, H // p, W // p, -1)
+        vit = vit.reshape(B, H // patch_size, W // patch_size, -1)
         vit = model.pixel_shuffle(vit, scale_factor=model.downsample_ratio)
         return model.mlp1(vit.reshape(B, -1, vit.shape[-1]))
 
     model._extract_feature_single = _extract
-    return model
 
 
 def _ours_from_hf(cfg: dict, hf_model, dtype=torch.float32, device="cpu"):
@@ -236,8 +295,13 @@ def _image(h: int, w: int, seed: int) -> torch.Tensor:
     return torch.randn(1, 3, h, w, generator=torch.Generator().manual_seed(seed))
 
 
-def test_nemotron_omni_tiny_logits_match_hf():
-    cfg = _tiny_config()
+@pytest.mark.parametrize(
+    "mamba_num_heads, n_groups",
+    [(4, 1), (4, 2), (4, 4), (16, 8)],
+    ids=["g1", "g2", "g4", "h16g8"],
+)
+def test_nemotron_omni_tiny_logits_match_hf(mamba_num_heads, n_groups):
+    cfg = _tiny_config(mamba_num_heads=mamba_num_heads, n_groups=n_groups)
     hf = _tiny_hf_model(cfg)
     ours = _ours_from_hf(cfg, hf)
 
@@ -250,14 +314,34 @@ def test_nemotron_omni_tiny_logits_match_hf():
             vis, ref_vis.reshape(-1, ref_vis.shape[-1]), atol=1e-5, rtol=1e-4
         )
 
+        # Each Mamba2 mixer's own output too: the mixers move the tiny model's logits little.
+        hf_mix: list = []
+        our_mix: list = []
+        hooks = [
+            layer.mixer.register_forward_hook(lambda m, a, o: hf_mix.append(o.detach()))
+            for layer in hf.language_model.backbone.layers
+            if layer.block_type == "mamba"
+        ]
+        hooks += [
+            m.register_forward_hook(lambda m, a, o: our_mix.append(o.detach()))
+            for block in ours.lm.blocks.values()
+            for m in block.modules()
+            if type(m).__name__ == "NemotronMamba2Mixer"
+        ]
         ref = hf(
             pixel_values=pixel_values,
             input_ids=ids,
             image_flags=torch.ones(1, 1, dtype=torch.long),
         ).logits
         out = ours(ids, pixel_values)
+        for h in hooks:
+            h.remove()
     diff = (out - ref).abs()
+    mix_rel = [((o - r).norm() / r.norm()).item() for r, o in zip(hf_mix, our_mix)]
     print(f"tiny logits: max abs diff {diff.max().item():.3e}, mean {diff.mean().item():.3e}")
+    print("tiny Mamba2 mixer rel diffs:", [f"{v:.1e}" for v in mix_rel])
+    assert len(mix_rel) == len(hf_mix) > 0
+    assert max(mix_rel) < 1e-5
     assert diff.max().item() < 1e-4
     assert torch.equal(out.argmax(-1), ref.argmax(-1))
 
@@ -373,9 +457,14 @@ def _use_installed_mamba_kernels() -> None:
             stub = types.ModuleType("mamba_ssm")
             stub.__path__ = list(spec.submodule_search_locations)
             sys.modules["mamba_ssm"] = stub
-        mamba_ssm = sys.modules["mamba_ssm"]
-        importlib.import_module("mamba_ssm.ops.triton.selective_state_update")
-        importlib.import_module("mamba_ssm.ops.triton.ssd_combined")
+        sst = importlib.import_module("mamba_ssm.ops.triton.selective_state_update")
+        ssd = importlib.import_module("mamba_ssm.ops.triton.ssd_combined")
+        # transformers resolves each op as a top-level attribute first; set them explicitly so
+        # the lookup does not depend on submodule attributes being attached to the package.
+        mamba_ssm = types.ModuleType("mamba_ssm_triton_ops")
+        mamba_ssm.selective_state_update = sst.selective_state_update
+        mamba_ssm.mamba_chunk_scan_combined = ssd.mamba_chunk_scan_combined
+        mamba_ssm.mamba_split_conv1d_scan_combined = ssd.mamba_split_conv1d_scan_combined
     except Exception as e:  # noqa: BLE001
         pytest.skip(f"mamba_ssm / causal_conv1d kernels unavailable: {e}")
     from transformers.integrations import hub_kernels
@@ -407,6 +496,8 @@ def _real_hf_reference(ids, pv, n_new: int, dtype: torch.dtype, kernel_path: boo
     )
     _patch_remote_code(type(hf))
     _restore_init_buffers(hf)
+    if dtype == torch.float32:
+        _hf_vision_in_fp32(hf)
     if not kernel_path:
         n_mixers = 0
         for m in hf.language_model.modules():
@@ -419,8 +510,21 @@ def _real_hf_reference(ids, pv, n_new: int, dtype: torch.dtype, kernel_path: boo
     # explicit mask.
     hf.config.llm_config._attn_implementation = "sdpa"
     hf.language_model.config._attn_implementation = "sdpa"
-    fast = getattr(sys.modules[type(hf.language_model).__module__], "is_fast_path_available", None)
+    lm_mod = sys.modules[type(hf.language_model).__module__]
+    fast = getattr(lm_mod, "is_fast_path_available", None)
     print(f"HF {dtype}, mamba fast path: {fast}")
+    if kernel_path and not fast:
+        from transformers.integrations import hub_kernels
+
+        names = (
+            "selective_state_update",
+            "mamba_chunk_scan_combined",
+            "mamba_split_conv1d_scan_combined",
+            "causal_conv1d_fn",
+            "causal_conv1d_update",
+        )
+        print({n: getattr(lm_mod, n, "<absent>") is not None for n in names})
+        print({k: type(v).__name__ for k, v in hub_kernels._KERNEL_MODULE_MAPPING.items()})
     assert bool(fast) == kernel_path
     with torch.no_grad():
         ref_vis = hf.extract_feature(pv).float().cpu()
