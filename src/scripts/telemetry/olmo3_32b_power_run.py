@@ -104,6 +104,8 @@ OPTIM_ENV = "POWER_32B_OPTIM"
 CP_DEGREE_ENV = "POWER_32B_CP_DEGREE"
 SEQ_LEN_ENV = "POWER_32B_SEQ_LEN"
 AC_BUDGET_ENV = "POWER_32B_AC_BUDGET"
+AC_MODE_ENV = "POWER_32B_AC_MODE"
+AC_INTERVAL_ENV = "POWER_32B_AC_INTERVAL"
 SHARD_DEGREE_ENV = "POWER_32B_SHARD_DEGREE"
 GLOBAL_BATCH_SEQS_ENV = "POWER_32B_GLOBAL_BATCH_SEQS"
 RANK_MB_SEQS_ENV = "POWER_32B_RANK_MB_SEQS"
@@ -141,6 +143,8 @@ CP_DEGREE = int(os.environ.get(CP_DEGREE_ENV, "1"))
 TP_DEGREE = int(os.environ.get(TP_DEGREE_ENV, "1"))
 SEQUENCE_LENGTH = int(os.environ.get(SEQ_LEN_ENV, "65536" if CP_DEGREE > 1 else "8192"))
 AC_BUDGET = float(os.environ.get(AC_BUDGET_ENV, "0.3" if (CP_DEGREE > 1 or SEQUENCE_LENGTH >= 65536) else "0.5"))
+AC_MODE = os.environ.get(AC_MODE_ENV, "budget").strip().lower()
+AC_INTERVAL = int(os.environ.get(AC_INTERVAL_ENV, "2"))
 DP_WORLD_SIZE = (NUM_NODES * 8) // (CP_DEGREE * TP_DEGREE)
 SHARD_DEGREE = int(os.environ.get(SHARD_DEGREE_ENV, str(min(32, DP_WORLD_SIZE))))
 ATTN_BACKEND = os.environ.get(ATTN_BACKEND_ENV, "flash_4").strip().lower()
@@ -288,15 +292,32 @@ def build_train_module_config(common: CommonComponents) -> TransformerTrainModul
 
     tp_config = TransformerTensorParallelConfig(degree=TP_DEGREE) if TP_DEGREE > 1 else None
 
-    ac_config = (
-        TransformerActivationCheckpointingConfig(
-            mode=TransformerActivationCheckpointingMode.budget,
-            activation_memory_budget=AC_BUDGET,
-            determinism_check="none" if MODEL_NAME == "qwen3_5_27b" else "default",
+    det_check = "none" if MODEL_NAME == "qwen3_5_27b" else "default"
+    if AC_MODE == "full":
+        ac_config = TransformerActivationCheckpointingConfig(
+            mode=TransformerActivationCheckpointingMode.full,
+            determinism_check=det_check,
         )
-        if AC_BUDGET < 1.0
-        else None
-    )
+    elif AC_MODE == "selected_blocks":
+        ac_config = TransformerActivationCheckpointingConfig(
+            mode=TransformerActivationCheckpointingMode.selected_blocks,
+            block_interval=AC_INTERVAL,
+            determinism_check=det_check,
+        )
+    elif AC_MODE == "budget":
+        ac_config = (
+            TransformerActivationCheckpointingConfig(
+                mode=TransformerActivationCheckpointingMode.budget,
+                activation_memory_budget=AC_BUDGET,
+                determinism_check=det_check,
+            )
+            if AC_BUDGET < 1.0
+            else None
+        )
+    elif AC_MODE in ("none", "off"):
+        ac_config = None
+    else:
+        raise ValueError(f"Unsupported {AC_MODE_ENV}={AC_MODE!r}; expected budget|full|selected_blocks|none")
 
     return TransformerTrainModuleConfig(
         rank_microbatch_size=RANK_MB_SEQS * common.max_sequence_length,
@@ -434,11 +455,12 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
         )
 
     if TUNE_MODE:
+        ac_tag = f"ac{AC_BUDGET}" if AC_MODE == "budget" else f"ac_{AC_MODE}{'' if AC_MODE != 'selected_blocks' else AC_INTERVAL}"
         trainer = trainer.with_callback(
             "tune_stats",
             TuneStatsCallback(
                 warmup_steps=5,
-                model_label=f"{MODEL_NAME}-seq{SEQUENCE_LENGTH}-cp{CP_DEGREE}-ac{AC_BUDGET}-mb{RANK_MB_SEQS}-{FP8_MODE}",
+                model_label=f"{MODEL_NAME}-seq{SEQUENCE_LENGTH}-cp{CP_DEGREE}-{ac_tag}-mb{RANK_MB_SEQS}-{FP8_MODE}",
             ),
         )
     elif telemetry_mode() != "off":
@@ -455,7 +477,9 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             "optim_name": OPTIM_NAME,
             "cp_degree": CP_DEGREE,
             "tp_degree": TP_DEGREE,
+            "ac_mode": AC_MODE,
             "ac_budget": AC_BUDGET,
+            "ac_interval": AC_INTERVAL if AC_MODE == "selected_blocks" else None,
             "shard_degree": SHARD_DEGREE,
             "varlen_mode": VARLEN_MODE,
             "eval_interval": EVAL_INTERVAL,
@@ -539,6 +563,8 @@ def finalize_config(config: ExperimentConfig):
         (CP_DEGREE_ENV, str(CP_DEGREE)),
         (SEQ_LEN_ENV, str(SEQUENCE_LENGTH)),
         (AC_BUDGET_ENV, str(AC_BUDGET)),
+        (AC_MODE_ENV, AC_MODE),
+        (AC_INTERVAL_ENV, str(AC_INTERVAL)),
         (SHARD_DEGREE_ENV, str(SHARD_DEGREE)),
         (GLOBAL_BATCH_SEQS_ENV, str(GLOBAL_BATCH_SEQS)),
         (RANK_MB_SEQS_ENV, str(RANK_MB_SEQS)),
