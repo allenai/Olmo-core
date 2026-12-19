@@ -1331,14 +1331,10 @@ def test_video_teacher_frame_parity_numpy_fail_closed_and_real_mp4_arrow(tmp_pat
 
     # 2. Exact mode MUST hard fail (never silently cap 36/48 -> 32!)
     with pytest.raises(ValueError, match="exceeding max_frames=32"):
-        _build_target_times(
-            0.0, 60.0, 1.0, 32, required_times=arr_36, exact_required_times=True
-        )
+        _build_target_times(0.0, 60.0, 1.0, 32, required_times=arr_36, exact_required_times=True)
     arr_48 = np.linspace(1.0, 58.0, 48, dtype=np.float64)
     with pytest.raises(ValueError, match="exceeding max_frames=32"):
-        _build_target_times(
-            0.0, 60.0, 1.0, 32, required_times=arr_48, exact_required_times=True
-        )
+        _build_target_times(0.0, 60.0, 1.0, 32, required_times=arr_48, exact_required_times=True)
 
     # 3. Config-level hard fail when long_horizon / max_frames_override > 32 + exact parity has seq_len < 16384
     mp4_path = tmp_path / "synth_60s.mp4"
@@ -1355,7 +1351,14 @@ def test_video_teacher_frame_parity_numpy_fail_closed_and_real_mp4_arrow(tmp_pat
         for pkt in stream.encode():
             out_c.mux(pkt)
 
-    branch_struct = pa.struct([("style", pa.string()), ("prompt", pa.string()), ("text", pa.string()), ("meta_json", pa.string())])
+    branch_struct = pa.struct(
+        [
+            ("style", pa.string()),
+            ("prompt", pa.string()),
+            ("text", pa.string()),
+            ("meta_json", pa.string()),
+        ]
+    )
     schema = pa.schema(
         [
             ("id", pa.string()),
@@ -1485,3 +1488,176 @@ def test_video_teacher_frame_parity_numpy_fail_closed_and_real_mp4_arrow(tmp_pat
     assert len(ok_imgs) == 10 and len(ok_ts) == 10
     # Verify _parse_float_seq handles raw np.ndarray without error
     assert len(ds_exact._parse_float_seq(np.array([1.5, 3.0, 4.5]))) == 3
+
+
+def test_video_exact_parity_clip_offsets_nearest_pts_pixel_content_and_invalid_grids(tmp_path):
+    """Verify v5 video parity fixes through public VideoMidtrainingDataset.__getitem__:
+    1. Nonzero start_sec/end_sec clip offsets decode the EXACT offset-adjusted RGB frames
+       (not frames from t=0!) and emit ordered timestamps matching teacher_frame_times.
+    2. 30fps nearest-PTS selection eliminates the 28-47ms early lookahead bias (|dt| <= 0.02s).
+    3. preserve_required_times_exact=True hard-fails with OLMoConfigurationError on missing,
+       empty, unordered, duplicate, or out-of-clip-range teacher grids.
+    """
+    import av
+    import re as _re
+    from olmo_core.data.multimodal.video_midtraining import (
+        VideoMidtrainingDataset,
+        VideoMidtrainingDatasetConfig,
+        decode_video_frames_pyav,
+    )
+
+    # 1. Build a 10-second 30fps MP4 whose RGB color encodes the integer second (0..9) uniquely!
+    mp4_30 = tmp_path / "color_30fps.mp4"
+    sec_colors = [(20 + 25 * s, 240 - 20 * s, (60 + 40 * s) % 240) for s in range(10)]
+    with av.open(str(mp4_30), mode="w") as out_c:
+        stream = out_c.add_stream("mpeg4", rate=30)
+        stream.width = 64
+        stream.height = 64
+        stream.pix_fmt = "yuv420p"
+        for fi in range(300):  # 10.0s at 30 fps
+            s_idx = min(9, fi // 30)
+            r, g, b = sec_colors[s_idx]
+            arr = np.zeros((64, 64, 3), dtype=np.uint8)
+            arr[:, :, 0] = r
+            arr[:, :, 1] = g
+            arr[:, :, 2] = b
+            frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            for pkt in stream.encode(frame):
+                out_c.mux(pkt)
+        for pkt in stream.encode():
+            out_c.mux(pkt)
+
+    # Check 30fps nearest-PTS accuracy on exact clip [4.0s, 9.5s] with clip-relative times [0.5, 1.5, 2.5, 4.5]
+    # Absolute times are 4.5s (sec 4), 5.5s (sec 5), 6.5s (sec 6), 8.5s (sec 8)!
+    rel_req = [0.50, 1.50, 2.50, 4.50]
+    imgs, decoded_ts = decode_video_frames_pyav(
+        str(mp4_30),
+        start_sec=4.0,
+        end_sec=9.5,
+        fps=1.0,
+        max_frames=32,
+        required_times=rel_req,
+        exact_required_times=True,
+    )
+    assert len(imgs) == 4 and len(decoded_ts) == 4
+    # Must be ordered and within <= 0.020s (half a 30fps frame = 16.7ms), NEVER 28-47ms early!
+    assert decoded_ts == sorted(decoded_ts)
+    for req_t, got_t in zip(rel_req, decoded_ts):
+        assert abs(got_t - req_t) <= 0.020, (
+            f"Expected nearest-PTS within 20ms, got {got_t} vs {req_t}"
+        )
+
+    # Verify ACTUAL PIXEL CONTENT matches seconds [4, 5, 6, 8], NOT seconds [0, 1, 2, 4]!
+    for im, expected_sec in zip(imgs, [4, 5, 6, 8]):
+        mean_rgb = np.asarray(im, dtype=np.float32).mean(axis=(0, 1))
+        exp_rgb = np.asarray(sec_colors[expected_sec], dtype=np.float32)
+        wrong_rgb = np.asarray(sec_colors[expected_sec - 4], dtype=np.float32)
+        err_exp = float(np.abs(mean_rgb - exp_rgb).mean())
+        err_wrong = float(np.abs(mean_rgb - wrong_rgb).mean())
+        assert err_exp < 15.0 and err_exp < err_wrong, (
+            f"Decoded wrong clip offset! mean_rgb={mean_rgb}, exp_sec={expected_sec}({exp_rgb}), wrong={wrong_rgb}"
+        )
+
+    # 2. Verify end-to-end through PUBLIC ds[0] (tokenized timestamps match clip-relative teacher times!)
+    branch_struct = pa.struct(
+        [
+            ("style", pa.string()),
+            ("prompt", pa.string()),
+            ("text", pa.string()),
+            ("meta_json", pa.string()),
+        ]
+    )
+    schema = pa.schema(
+        [
+            ("id", pa.string()),
+            ("video_path", pa.string()),
+            ("start_sec", pa.float64()),
+            ("end_sec", pa.float64()),
+            ("fps_mode", pa.string()),
+            ("teacher_frame_times", pa.list_(pa.float64())),
+            ("branches", pa.list_(branch_struct)),
+        ]
+    )
+    good_dir = _write_indexed_arrow(
+        tmp_path / "offset_exact_ds",
+        [
+            {
+                "id": "offset_clip",
+                "video_path": str(mp4_30),
+                "start_sec": 4.0,
+                "end_sec": 9.5,
+                "fps_mode": "long_horizon",
+                "teacher_frame_times": rel_req,
+                "branches": [
+                    {
+                        "style": "",
+                        "prompt": "Describe.",
+                        "text": "Clip transitions.",
+                        "meta_json": "",
+                    }
+                ],
+            }
+        ],
+        schema,
+    )
+    tok = _ReversibleTokenizer()
+    ds = VideoMidtrainingDataset(
+        VideoMidtrainingDatasetConfig(
+            dataset_path=str(good_dir),
+            default_fps_mode="long_horizon",
+            preserve_required_times_exact=True,
+            max_sequence_length=16384,
+            message_format="document",
+            annotation_sampling="all",
+        ),
+        tok,
+    )
+    ex = ds[0]
+    assert ex["images"].shape[0] == 4
+    dec_txt = tok.decode(ex["input_ids"])
+    parsed_ts = [
+        int(m.group(1)) * 60 + float(m.group(2))
+        for m in _re.finditer(r"\[t=(\d+):(\d+\.\d+)s\]", dec_txt)
+    ]
+    assert len(parsed_ts) == 4
+    for req_t, got_t in zip(rel_req, parsed_ts):
+        assert abs(got_t - req_t) <= 0.025
+
+    # 3. Fail-closed checks: missing, unordered, duplicate, and out-of-range teacher grids MUST raise!
+    for case_name, bad_grid in [
+        ("missing_empty", []),
+        ("single_ts", [1.0]),
+        ("unordered", [2.5, 1.0, 3.0]),
+        ("duplicate", [1.0, 1.0, 2.0]),
+        ("exceeds_clip_span", [0.5, 1.5, 9.0]),
+    ]:
+        bdir = _write_indexed_arrow(
+            tmp_path / f"bad_{case_name}",
+            [
+                {
+                    "id": case_name,
+                    "video_path": str(mp4_30),
+                    "start_sec": 4.0,
+                    "end_sec": 9.5,
+                    "fps_mode": "long_horizon",
+                    "teacher_frame_times": bad_grid,
+                    "branches": [
+                        {"style": "", "prompt": "Describe.", "text": "Text.", "meta_json": ""}
+                    ],
+                }
+            ],
+            schema,
+        )
+        bds = VideoMidtrainingDataset(
+            VideoMidtrainingDatasetConfig(
+                dataset_path=str(bdir),
+                default_fps_mode="long_horizon",
+                preserve_required_times_exact=True,
+                max_sequence_length=16384,
+                message_format="document",
+                annotation_sampling="all",
+            ),
+            tok,
+        )
+        with pytest.raises(OLMoConfigurationError):
+            _ = bds[0]

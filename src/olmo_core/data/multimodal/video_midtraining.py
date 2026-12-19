@@ -95,28 +95,58 @@ def _build_target_times(
     """Compute sorted absolute target timestamps in ``[t0, t1]``, prioritizing ``required_times``
     (given clip-relative to ``t0``) so labelled/teacher frames are always decoded.
 
-    When ``exact_required_times=True`` and ``required_times`` are supplied, returns ONLY those
-    exact teacher-sampled timestamps (clamped to ``[t0, t1]``) and raises ``ValueError`` if their
-    count exceeds ``max_frames`` rather than silently dropping required teacher frames.
+    When ``exact_required_times=True``, requires a valid, ordered, non-duplicate teacher grid
+    of ``>= 2`` finite clip-relative timestamps within ``[0, t1 - t0]`` and raises ``ValueError``
+    if the grid is missing, invalid, out-of-range, or exceeds ``max_frames``.
     """
     clip_len = max(0.1, t1 - t0)
     n_uniform = max(2, min(int(max_frames), int(math.ceil(clip_len * fps)) + 1))
     uniform = np.linspace(t0, max(t0, t1 - 1e-3), n_uniform).tolist()
 
     if required_times is None or len(required_times) == 0:
+        if exact_required_times:
+            raise ValueError(
+                "exact_required_times=True requires a non-empty teacher frame grid (>= 2 timestamps)"
+            )
         return uniform
 
+    raw_vals = [float(x) for x in required_times]
+    if exact_required_times:
+        if len(raw_vals) < 2:
+            raise ValueError(
+                f"exact_required_times=True requires >= 2 teacher timestamps, got {len(raw_vals)}"
+            )
+        for idx, r in enumerate(raw_vals):
+            if not math.isfinite(r):
+                raise ValueError(f"Non-finite teacher timestamp at index {idx}: {r!r}")
+            if r < -1e-3:
+                raise ValueError(f"Negative clip-relative teacher timestamp at index {idx}: {r}")
+            if r > clip_len + 0.5:
+                raise ValueError(
+                    f"Teacher timestamp {r:.3f}s at index {idx} exceeds clip span {clip_len:.3f}s "
+                    f"([{t0:.2f}s, {t1:.2f}s]); verify clip start_sec/end_sec offsets"
+                )
+            if idx > 0 and r < raw_vals[idx - 1] - 1e-3:
+                raise ValueError(
+                    f"Teacher timestamps must be ordered: index {idx} ({r:.3f}s) < {raw_vals[idx - 1]:.3f}s"
+                )
+
     # Convert clip-relative required times to clamped absolute times.
-    # In exact teacher-parity mode, deduplicate only identical timestamps (< 1e-3 s) so dense
-    # teacher grids never silently merge frames; otherwise deduplicate within 0.12 s.
+    # In exact teacher-parity mode, deduplicate only identical timestamps (< 1e-3 s) and reject
+    # any silent collapse of distinct requested frames; otherwise deduplicate within 0.12 s.
     dedup_eps = 1e-3 if exact_required_times else 0.12
     req_abs: List[float] = []
-    for r in sorted(float(x) for x in required_times):
-        ab = min(max(t0 + r, t0), max(t0, t1 - 1e-3))
+    for r in sorted(raw_vals):
+        ab = min(max(t0 + r, t0), max(t0, t1))
         if not req_abs or abs(ab - req_abs[-1]) >= dedup_eps:
             req_abs.append(ab)
 
     if exact_required_times:
+        if len(req_abs) < len(raw_vals):
+            raise ValueError(
+                f"exact_required_times=True rejected duplicate or out-of-bounds teacher timestamps "
+                f"({len(req_abs)}/{len(raw_vals)} unique in [{t0:.2f}s, {t1:.2f}s])"
+            )
         if len(req_abs) > max_frames:
             raise ValueError(
                 f"exact_required_times=True requires {len(req_abs)} unique teacher frames, "
@@ -149,11 +179,13 @@ def decode_video_frames_pyav(
     required_times: Optional[Sequence[float]] = None,
     *,
     exact_required_times: bool = False,
+    exact_time_tol_sec: float = 0.25,
 ) -> Tuple[List[Image.Image], List[float]]:
     """Seek-and-sample RGB PIL frames from a video clip using PyAV.
 
-    Uses direct keyframe seeking between sparse target timestamps (gaps >= 2.5 s) to avoid
-    decoding every intermediate frame on long clips.
+    Uses exact nearest-PTS frame selection (never biasing early by a fixed lookahead margin)
+    with direct keyframe seeking across sparse gaps (>= 2.5 s) and automatic backward fallback
+    if a container seek overshoots the target timestamp.
     """
     import av
 
@@ -190,8 +222,11 @@ def decode_video_frames_pyav(
 
         frames_out: List[Image.Image] = []
         ts_out: List[float] = []
-        last_pil: Optional[Image.Image] = None
         cur_stream_t = -1e9
+        prev_t: Optional[float] = None
+        prev_pil: Optional[Image.Image] = None
+        cur_t: Optional[float] = None
+        cur_pil: Optional[Image.Image] = None
         decoder = None
 
         def _resize(frame) -> Image.Image:
@@ -200,57 +235,142 @@ def decode_video_frames_pyav(
                 pil.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
             return pil
 
-        def _seek_to(target_t: float):
-            nonlocal cur_stream_t
-            seek_ts = int(max(0.0, target_t - 0.5) * 1_000_000)
-            try:
-                container.seek(seek_ts, any_frame=False, backward=True)
-            except Exception:
-                container.seek(0, any_frame=False, backward=True)
-            cur_stream_t = -1e9
+        def _seek_before(target_t: float):
+            """Seek backward with safety margin and verify first decoded frame doesn't overshoot."""
+            nonlocal cur_stream_t, prev_t, prev_pil, cur_t, cur_pil
+            for backoff in (1.0, 5.0, target_t + 1.0):
+                seek_s = max(0.0, target_t - backoff)
+                try:
+                    container.seek(int(seek_s * 1_000_000), any_frame=False, backward=True)
+                except Exception:
+                    container.seek(0, any_frame=False, backward=True)
+                    seek_s = 0.0
+                dec = container.decode(stream)
+                prev_t = None
+                prev_pil = None
+                cur_t = None
+                cur_pil = None
+                cur_stream_t = -1e9
+                if seek_s <= 0.0:
+                    return dec
+                # Peek first frame to ensure container seek did not land past target_t.
+                try:
+                    first_fr = next(dec)
+                except StopIteration:
+                    return iter(())
+                ft = float(first_fr.pts * tb) if first_fr.pts is not None else 0.0
+                if ft <= target_t + 0.04:
+                    cur_stream_t = ft
+                    if ft >= target_t - 0.5:
+                        cur_t = ft
+                        cur_pil = _resize(first_fr)
+                    else:
+                        # Frame is before window; keep decoding normally from dec.
+                        cur_t = ft
+                        cur_pil = None
+                    return dec
             return container.decode(stream)
 
         ti = 0
         if targets[0] > 1.5:
-            decoder = _seek_to(targets[0])
+            decoder = _seek_before(targets[0])
         else:
             decoder = container.decode(stream)
 
+        last_emitted_t = -1e9
+
+        def _emit_nearest(
+            target_t: float,
+            p_t: Optional[float],
+            p_pil: Optional[Image.Image],
+            c_t: float,
+            c_pil: Image.Image,
+        ) -> None:
+            nonlocal last_emitted_t
+            use_prev = (
+                p_pil is not None
+                and p_t is not None
+                and p_t >= last_emitted_t - 1e-6
+                and abs(target_t - p_t) <= abs(c_t - target_t)
+            )
+            chosen_pil, chosen_t = (p_pil, p_t) if use_prev else (c_pil, c_t)
+            assert chosen_pil is not None and chosen_t is not None
+            frames_out.append(chosen_pil)
+            ts_out.append(max(0.0, chosen_t - t0))
+            last_emitted_t = chosen_t
+
         while ti < len(targets):
             target_t = targets[ti]
+            # Satisfy target immediately if our buffered current frame already reached/passed it.
+            if cur_t is not None and cur_pil is not None and cur_t >= target_t:
+                _emit_nearest(target_t, prev_t, prev_pil, cur_t, cur_pil)
+                ti += 1
+                continue
+
             # Keyframe-jump across large gaps (>= 2.5 s) instead of decoding every frame.
             if cur_stream_t > -1e8 and (target_t - cur_stream_t) >= 2.5:
-                decoder = _seek_to(target_t)
-
-            found_frame = False
-            for frame in decoder:
-                t_cur = float(frame.pts * tb) if frame.pts is not None else max(0.0, cur_stream_t)
-                cur_stream_t = t_cur
-                if t_cur + 0.05 < target_t:
-                    continue
-                pil = _resize(frame)
-                last_pil = pil
-                # Satisfy all targets at or before this decoded frame.
-                while ti < len(targets) and t_cur + 0.05 >= targets[ti]:
-                    frames_out.append(pil)
-                    ts_out.append(max(0.0, t_cur - t0))
+                decoder = _seek_before(target_t)
+                if cur_t is not None and cur_pil is not None and cur_t >= target_t:
+                    _emit_nearest(target_t, prev_t, prev_pil, cur_t, cur_pil)
                     ti += 1
-                found_frame = True
+                    continue
+
+            reached = False
+            for frame in decoder:
+                t_fr = float(frame.pts * tb) if frame.pts is not None else max(0.0, cur_stream_t)
+                cur_stream_t = t_fr
+                if t_fr < target_t:
+                    if t_fr >= target_t - 0.5:
+                        prev_t = t_fr
+                        prev_pil = _resize(frame)
+                    cur_t = t_fr
+                    cur_pil = None
+                    continue
+                # First frame with t_fr >= target_t: evaluate nearest-PTS between prev and cur!
+                fr_pil = _resize(frame)
+                cur_t = t_fr
+                cur_pil = fr_pil
+                while ti < len(targets) and cur_t >= targets[ti]:
+                    _emit_nearest(targets[ti], prev_t, prev_pil, cur_t, cur_pil)
+                    ti += 1
+                prev_t = cur_t
+                prev_pil = cur_pil
+                reached = True
                 break
-            if not found_frame:
-                # Reached EOF before remaining targets.
-                if last_pil is not None and not frames_out:
-                    frames_out.append(last_pil)
-                    ts_out.append(0.0)
+
+            if not reached:
+                # Reached EOF before remaining targets: emit last available frame only if present.
+                eof_pil = cur_pil or prev_pil
+                eof_t = cur_t if cur_pil is not None else prev_t
+                if eof_pil is not None and eof_t is not None:
+                    while ti < len(targets):
+                        frames_out.append(eof_pil)
+                        ts_out.append(max(0.0, eof_t - t0))
+                        ti += 1
                 break
 
         if not frames_out:
             raise ValueError(f"Decoded 0 frames from {video_path} [{t0:.2f}, {t1:.2f}]")
-        if exact_required_times and len(frames_out) < len(targets):
-            raise ValueError(
-                f"exact_required_times=True lost required teacher frames on {video_path}: "
-                f"decoded {len(frames_out)}/{len(targets)} requested timestamps"
-            )
+        if exact_required_times:
+            if len(frames_out) != len(targets) or len(ts_out) != len(targets):
+                raise ValueError(
+                    f"exact_required_times=True lost required teacher frames on {video_path}: "
+                    f"decoded {len(frames_out)}/{len(targets)} requested timestamps"
+                )
+            for i in range(1, len(ts_out)):
+                if ts_out[i] + 1e-6 < ts_out[i - 1]:
+                    raise ValueError(
+                        f"exact_required_times=True produced non-monotonic timestamps on {video_path}: "
+                        f"ts[{i - 1}]={ts_out[i - 1]:.3f}s > ts[{i}]={ts_out[i]:.3f}s"
+                    )
+            max_dt = max(abs(ts_out[i] - (targets[i] - t0)) for i in range(len(targets)))
+            if max_dt > exact_time_tol_sec:
+                worst_i = max(range(len(targets)), key=lambda i: abs(ts_out[i] - (targets[i] - t0)))
+                raise ValueError(
+                    f"exact_required_times=True timestamp parity mismatch on {video_path} "
+                    f"[{t0:.2f}s, {t1:.2f}s]: frame {worst_i} requested {targets[worst_i] - t0:.3f}s, "
+                    f"decoded {ts_out[worst_i]:.3f}s (|dt|={max_dt:.3f}s > tol={exact_time_tol_sec:.3f}s)"
+                )
         return frames_out, ts_out
 
 
@@ -515,11 +635,38 @@ class VideoMidtrainingDataset(EpochSeededExamples):
             raise ValueError("row has empty video_path")
         start_sec = float(row.get(cfg.start_sec_column) or 0.0)
         end_sec = float(row.get(cfg.end_sec_column) or 0.0)
+        if cfg.preserve_required_times_exact:
+            if not has_teacher_grid or len(req_times) < 2:
+                raise OLMoConfigurationError(
+                    f"preserve_required_times_exact=True requires a valid teacher frame grid "
+                    f"(>= 2 timestamps in {cfg.required_times_column!r}/'teacher_frame_times'), "
+                    f"but video {vpath} supplied {len(req_times)} timestamps."
+                )
+            for ti_idx, rt in enumerate(req_times):
+                if not math.isfinite(rt) or rt < -1e-3:
+                    raise OLMoConfigurationError(
+                        f"Video {vpath} has invalid teacher timestamp {rt!r} at index {ti_idx}"
+                    )
+                if ti_idx > 0 and rt < req_times[ti_idx - 1] - 1e-3:
+                    raise OLMoConfigurationError(
+                        f"Video {vpath} has unordered teacher timestamps: "
+                        f"{req_times[ti_idx - 1]:.3f}s -> {rt:.3f}s"
+                    )
+            if end_sec > start_sec and max(req_times) > (end_sec - start_sec) + 0.5:
+                raise OLMoConfigurationError(
+                    f"Video {vpath} teacher timestamp {max(req_times):.3f}s exceeds clip span "
+                    f"{end_sec - start_sec:.3f}s ([{start_sec:.2f}s, {end_sec:.2f}s])."
+                )
         if req_times:
             exact_req = cfg.preserve_required_times_exact and has_teacher_grid
             # Count unique required timestamps that must survive decoding.
             n_req_unique = len({round(float(x), 3) for x in req_times})
             if exact_req:
+                if n_req_unique < len(req_times):
+                    raise OLMoConfigurationError(
+                        f"Video {vpath} has duplicate teacher timestamps "
+                        f"({n_req_unique}/{len(req_times)} unique)."
+                    )
                 if n_req_unique > max_frames:
                     raise OLMoConfigurationError(
                         f"Video {vpath} requires {n_req_unique} exact teacher frames, exceeding "
