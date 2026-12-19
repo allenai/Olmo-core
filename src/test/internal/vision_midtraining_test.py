@@ -1826,3 +1826,33 @@ def test_mixed_stage_routers_take_the_text_stage_emo(text_config, text_emo):
         else:
             assert router.emo is not None and router.emo.causal_pool is True
             assert router.emo.max_document_expert_pool == router.num_experts
+
+
+@pytest.mark.parametrize("document_mode", [None, True])
+def test_default_visual_recipe_rejects_sibling_branches_under_document_boundaries(
+    mixed_recipe, text_config, tmp_path, monkeypatch, document_mode
+):
+    """KDA (document boundaries by default) cannot isolate the sibling branches of the default
+    visual sources' multi-annotation examples; the recipe must refuse at build, not at step N."""
+    stub = vision_midtraining.build_visual_sources
+
+    def multi_annotation_sources(*args, **kwargs):
+        sources = stub(*args, **kwargs)
+        object.__setattr__(sources["cosyn_point"], "annotation_sampling", "all")
+        return sources
+
+    monkeypatch.setattr(vision_midtraining, "build_visual_sources", multi_annotation_sources)
+    lm = OLMoDDPModelConfig.from_dict(text_config.config["model"])
+    checkpoint = _write_text_lm_checkpoint(tmp_path / "text-lm" / "step100", lm)
+    overrides = [
+        f"--recipe.pretraining_checkpoint={checkpoint}",
+        f"--recipe.text_config={text_config.path}",
+        "--recipe.text_loss_share=0.5",
+    ]
+    if document_mode is not None:
+        overrides.append(f"--recipe.document_mode={document_mode}")
+    with pytest.raises(OLMoConfigurationError, match="sibling branches"):
+        _build_from_text_lm(tmp_path, *overrides)
+    # Without document boundaries the same recipe builds.
+    config = _build_from_text_lm(tmp_path, *overrides[:3], "--recipe.document_mode=false")
+    assert config.model.document_mode is False

@@ -453,6 +453,31 @@ def _lm_tokenizer(text: dict | None, checkpoint: str) -> TokenizerConfig:
     return TokenizerConfig.from_dict(raw)
 
 
+def _reject_sibling_branches_in_document_mode(
+    model: MultimodalLMConfig, sources: dict[str, Config]
+) -> None:
+    """Document-boundary isolation (KDA by default) cannot isolate the sibling branches of a
+    multi-annotation example, and the model rejects them mid-training; fail at launch instead."""
+    document_mode = model.document_mode
+    if document_mode is None:
+        document_mode = _uses_document_mode(model.lm)
+    if not document_mode:
+        return
+    offenders = sorted(
+        name
+        for name, source in sources.items()
+        if getattr(getattr(source, "dataset", source), "annotation_sampling", None) == "all"
+    )
+    if offenders:
+        raise OLMoConfigurationError(
+            "The visual sources "
+            f"{offenders} serialize every annotation of an example as sibling branches, which "
+            "document-boundary isolation (the default for recurrent LMs such as KDA) does not "
+            "support. Use a stage1 visual_data recipe (annotation_sampling='documents'), or set "
+            "recipe.document_mode=false for a non-recurrent attention path."
+        )
+
+
 def _apply_document_mode(model: MultimodalLMConfig, document_mode: bool | None) -> None:
     """Force the wrapper's isolation mode and pick the matching KDA kernels: FLA for document
     boundaries, the text team's ``kernel_fun`` without them."""
@@ -1266,6 +1291,7 @@ def build_config(
             alignment_artifact_root=recipe.alignment_artifact_root,
             midtraining_artifact_root=recipe.midtraining_artifact_root,
         )
+        _reject_sibling_branches_in_document_mode(model, visual_sources)
     dataset = MultimodalMixtureConfig(
         tokenizer=tokenizer.copy(),
         sources=dict(sorted({**visual_sources, TEXT_SOURCE_NAME: text_replay}.items())),

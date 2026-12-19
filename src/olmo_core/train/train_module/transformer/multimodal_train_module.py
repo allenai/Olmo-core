@@ -370,9 +370,13 @@ class MultimodalTransformerTrainModule(TransformerTrainModule):
             log.info(f"Froze {n_frozen} parameter tensors matching {self.freeze_params}")
 
         model.to(self.device)
-        # DDP issues no collective in the forward pass, so each rank encodes its own crops
-        # without padding to the data-parallel maximum (see MultimodalLMConfig.sync_vit_crops).
-        model.sync_vit_crops = False
+        # DDP (or no data parallelism) issues no collective in the forward pass, so each rank
+        # encodes its own crops without padding to the data-parallel maximum. FSDP/HSDP gather
+        # the vision parameters in the forward pass and need every rank to run the same number
+        # of encoder forwards, so they keep the configured padding (see
+        # MultimodalLMConfig.sync_vit_crops).
+        if dp_config is None or dp_config.name == DataParallelType.ddp:
+            model.sync_vit_crops = False
         if vision_activation_checkpointing and hasattr(
             model.vision, "apply_activation_checkpointing"
         ):
