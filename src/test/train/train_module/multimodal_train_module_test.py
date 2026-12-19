@@ -174,3 +174,11 @@ def test_skip_step_optimizer_receives_loss_and_grad_norm():
     optim = cast(Any, train_module.optim)
     assert optim.latest_loss is not None
     assert optim.latest_grad_norm is not None
+
+
+def test_vit_crops_are_not_padded_without_data_parallel_sharding():
+    """Without FSDP/HSDP the forward pass issues no vision collective, so each rank encodes its
+    own crops; FSDP/HSDP keep the model's padding (``sync_vit_crops``), which they need to keep
+    their parameter all-gathers aligned across ranks."""
+    train_module = _train_module(0.0, response_logits_only=False)
+    assert train_module.model.sync_vit_crops is False
