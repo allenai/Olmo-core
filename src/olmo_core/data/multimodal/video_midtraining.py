@@ -91,15 +91,18 @@ def _build_target_times(
     required_times: Optional[Sequence[float]] = None,
     *,
     exact_required_times: bool = False,
+    exact_span_grace_sec: float = 0.05,
 ) -> List[float]:
     """Compute sorted absolute target timestamps in ``[t0, t1]``, prioritizing ``required_times``
     (given clip-relative to ``t0``) so labelled/teacher frames are always decoded.
 
-    When ``exact_required_times=True``, requires a valid, ordered, non-duplicate teacher grid
-    of ``>= 2`` finite clip-relative timestamps within ``[0, t1 - t0]`` and raises ``ValueError``
-    if the grid is missing, invalid, out-of-range, or exceeds ``max_frames``.
+    When ``exact_required_times=True``, validates unmodified clip-relative timestamps against
+    the actual clip span ``[0, max(0, t1 - t0) + exact_span_grace_sec]`` WITHOUT clamping,
+    enforces strictly increasing distinct finite timestamps (``>= 2``), and raises ``ValueError``
+    on any missing, non-numeric, unordered, duplicate, out-of-span, or over-budget grid.
     """
-    clip_len = max(0.1, t1 - t0)
+    actual_clip_len = max(0.0, t1 - t0)
+    clip_len = max(0.1, actual_clip_len)
     n_uniform = max(2, min(int(max_frames), int(math.ceil(clip_len * fps)) + 1))
     uniform = np.linspace(t0, max(t0, t1 - 1e-3), n_uniform).tolist()
 
@@ -110,7 +113,15 @@ def _build_target_times(
             )
         return uniform
 
-    raw_vals = [float(x) for x in required_times]
+    raw_vals: List[float] = []
+    for idx, x in enumerate(required_times):
+        if isinstance(x, bool):
+            raise ValueError(f"Boolean teacher timestamp at index {idx}: {x!r}")
+        try:
+            raw_vals.append(float(x))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Non-numeric teacher timestamp at index {idx}: {x!r}") from exc
+
     if exact_required_times:
         if len(raw_vals) < 2:
             raise ValueError(
@@ -121,39 +132,34 @@ def _build_target_times(
                 raise ValueError(f"Non-finite teacher timestamp at index {idx}: {r!r}")
             if r < -1e-3:
                 raise ValueError(f"Negative clip-relative teacher timestamp at index {idx}: {r}")
-            if r > clip_len + 0.5:
+            if r > actual_clip_len + exact_span_grace_sec:
                 raise ValueError(
-                    f"Teacher timestamp {r:.3f}s at index {idx} exceeds clip span {clip_len:.3f}s "
-                    f"([{t0:.2f}s, {t1:.2f}s]); verify clip start_sec/end_sec offsets"
+                    f"Teacher timestamp {r:.3f}s at index {idx} exceeds actual clip span "
+                    f"{actual_clip_len:.3f}s ([{t0:.2f}s, {t1:.2f}s], grace={exact_span_grace_sec:.3f}s); "
+                    f"verify clip start_sec/end_sec offsets"
                 )
-            if idx > 0 and r < raw_vals[idx - 1] - 1e-3:
+            if idx > 0 and r <= raw_vals[idx - 1] + 1e-6:
                 raise ValueError(
-                    f"Teacher timestamps must be ordered: index {idx} ({r:.3f}s) < {raw_vals[idx - 1]:.3f}s"
+                    f"Teacher timestamps must be strictly increasing: index {idx} ({r:.4f}s) <= "
+                    f"{raw_vals[idx - 1]:.4f}s"
                 )
+        if len(raw_vals) > max_frames:
+            raise ValueError(
+                f"exact_required_times=True requires {len(raw_vals)} unique teacher frames, "
+                f"exceeding max_frames={max_frames}; use fps_mode='long_horizon' or increase "
+                f"max_frames_override >= {len(raw_vals)} and max_sequence_length >= 16384"
+            )
+        # Return unmodified absolute timestamps (NO silent clamping to t1!) so residual checks
+        # compare decoded PTS directly against the original requested timestamps.
+        return [t0 + max(0.0, r) for r in raw_vals]
 
-    # Convert clip-relative required times to clamped absolute times.
-    # In exact teacher-parity mode, deduplicate only identical timestamps (< 1e-3 s) and reject
-    # any silent collapse of distinct requested frames; otherwise deduplicate within 0.12 s.
-    dedup_eps = 1e-3 if exact_required_times else 0.12
+    # Non-exact mode: convert clip-relative required times to clamped absolute times and dedupe
+    # within 0.12 s before merging with uniform filler frames.
     req_abs: List[float] = []
     for r in sorted(raw_vals):
         ab = min(max(t0 + r, t0), max(t0, t1))
-        if not req_abs or abs(ab - req_abs[-1]) >= dedup_eps:
+        if not req_abs or abs(ab - req_abs[-1]) >= 0.12:
             req_abs.append(ab)
-
-    if exact_required_times:
-        if len(req_abs) < len(raw_vals):
-            raise ValueError(
-                f"exact_required_times=True rejected duplicate or out-of-bounds teacher timestamps "
-                f"({len(req_abs)}/{len(raw_vals)} unique in [{t0:.2f}s, {t1:.2f}s])"
-            )
-        if len(req_abs) > max_frames:
-            raise ValueError(
-                f"exact_required_times=True requires {len(req_abs)} unique teacher frames, "
-                f"exceeding max_frames={max_frames}; use fps_mode='long_horizon' or increase "
-                f"max_frames_override >= {len(req_abs)} and max_sequence_length >= 16384"
-            )
-        return req_abs
 
     if len(req_abs) >= max_frames:
         idxs = np.linspace(0, len(req_abs) - 1, max_frames).round().astype(int).tolist()
@@ -339,10 +345,30 @@ def decode_video_frames_pyav(
                 break
 
             if not reached:
-                # Reached EOF before remaining targets: emit last available frame only if present.
+                # Reached EOF before remaining targets.
                 eof_pil = cur_pil or prev_pil
                 eof_t = cur_t if cur_pil is not None else prev_t
-                if eof_pil is not None and eof_t is not None:
+                if exact_required_times:
+                    # In exact mode, NEVER silently repeat frames at EOF! Allow only a single
+                    # final requested timestamp within exact_time_tol_sec of a distinct unseen frame.
+                    if (
+                        ti == len(targets) - 1
+                        and eof_pil is not None
+                        and eof_t is not None
+                        and eof_t > last_emitted_t + 1e-6
+                        and abs(eof_t - targets[ti]) <= exact_time_tol_sec
+                    ):
+                        frames_out.append(eof_pil)
+                        ts_out.append(max(0.0, eof_t - t0))
+                        last_emitted_t = eof_t
+                        ti += 1
+                    else:
+                        raise ValueError(
+                            f"exact_required_times=True reached EOF on {video_path} with "
+                            f"{len(targets) - ti} unsatisfied teacher timestamps starting at "
+                            f"{targets[ti] - t0:.3f}s (last decoded PTS={eof_t})"
+                        )
+                elif eof_pil is not None and eof_t is not None:
                     while ti < len(targets):
                         frames_out.append(eof_pil)
                         ts_out.append(max(0.0, eof_t - t0))
@@ -358,10 +384,12 @@ def decode_video_frames_pyav(
                     f"decoded {len(frames_out)}/{len(targets)} requested timestamps"
                 )
             for i in range(1, len(ts_out)):
-                if ts_out[i] + 1e-6 < ts_out[i - 1]:
+                if ts_out[i] <= ts_out[i - 1] + 1e-6:
                     raise ValueError(
-                        f"exact_required_times=True produced non-monotonic timestamps on {video_path}: "
-                        f"ts[{i - 1}]={ts_out[i - 1]:.3f}s > ts[{i}]={ts_out[i]:.3f}s"
+                        f"exact_required_times=True produced duplicate or non-increasing physical "
+                        f"PTS on {video_path}: ts[{i - 1}]={ts_out[i - 1]:.4f}s -> "
+                        f"ts[{i}]={ts_out[i]:.4f}s (requested {targets[i - 1] - t0:.4f}s -> "
+                        f"{targets[i] - t0:.4f}s)"
                     )
             max_dt = max(abs(ts_out[i] - (targets[i] - t0)) for i in range(len(targets)))
             if max_dt > exact_time_tol_sec:
@@ -528,18 +556,50 @@ class VideoMidtrainingDataset(EpochSeededExamples):
             return raw_meta
         return json.loads(raw_meta)
 
-    def _parse_float_seq(self, val: Any) -> List[float]:
+    def _parse_float_seq(self, val: Any, *, strict: bool = False) -> List[float]:
         if val is None:
             return []
         if isinstance(val, str):
             if not val.strip():
                 return []
-            val = json.loads(val)
+            try:
+                val = json.loads(val)
+            except json.JSONDecodeError as exc:
+                if strict:
+                    raise OLMoConfigurationError(
+                        f"Invalid JSON in teacher timestamp field: {val!r}"
+                    ) from exc
+                raise
         if isinstance(val, np.ndarray):
-            return [float(x) for x in val.reshape(-1).tolist()]
-        if isinstance(val, (list, tuple)):
-            return [float(x) for x in val]
-        return []
+            seq: Sequence[Any] = val.reshape(-1).tolist()
+        elif isinstance(val, (list, tuple)):
+            seq = val
+        else:
+            if strict:
+                raise OLMoConfigurationError(
+                    f"Teacher timestamp field must be a sequence of floats, got {type(val).__name__}"
+                )
+            return []
+        out: List[float] = []
+        for idx, x in enumerate(seq):
+            if isinstance(x, bool):
+                if strict:
+                    raise OLMoConfigurationError(
+                        f"Boolean value at teacher timestamp index {idx}: {x!r}"
+                    )
+                raise ValueError(f"Boolean timestamp at index {idx}: {x!r}")
+            try:
+                fv = float(x)
+            except (TypeError, ValueError) as exc:
+                if strict:
+                    raise OLMoConfigurationError(
+                        f"Non-numeric teacher timestamp at index {idx}: {x!r}"
+                    ) from exc
+                raise
+            if strict and not math.isfinite(fv):
+                raise OLMoConfigurationError(f"Non-finite teacher timestamp at index {idx}: {x!r}")
+            out.append(fv)
+        return out
 
     def _collect_required_times(
         self, row: Dict[str, Any], raw_branches: Sequence[Dict[str, Any]]
@@ -550,12 +610,13 @@ class VideoMidtrainingDataset(EpochSeededExamples):
         explicit ``required_times`` / ``teacher_frame_times`` were supplied.
         """
         cfg = self.config
+        strict = bool(cfg.preserve_required_times_exact)
         req: List[float] = []
         has_teacher_grid = False
 
         for col in (cfg.required_times_column, "teacher_frame_times"):
             if col and row.get(col) is not None:
-                parsed = self._parse_float_seq(row.get(col))
+                parsed = self._parse_float_seq(row.get(col), strict=strict)
                 if parsed:
                     req.extend(parsed)
                     has_teacher_grid = True
@@ -567,7 +628,7 @@ class VideoMidtrainingDataset(EpochSeededExamples):
                 continue
             for key in ("required_times", "teacher_frame_times"):
                 if meta.get(key) is not None:
-                    parsed = self._parse_float_seq(meta.get(key))
+                    parsed = self._parse_float_seq(meta.get(key), strict=strict)
                     if parsed:
                         req.extend(parsed)
                         has_teacher_grid = True
@@ -633,8 +694,15 @@ class VideoMidtrainingDataset(EpochSeededExamples):
         vpath = str(row.get(cfg.video_path_column) or "").strip()
         if not vpath:
             raise ValueError("row has empty video_path")
-        start_sec = float(row.get(cfg.start_sec_column) or 0.0)
-        end_sec = float(row.get(cfg.end_sec_column) or 0.0)
+        try:
+            start_sec = float(row.get(cfg.start_sec_column) or 0.0)
+            end_sec = float(row.get(cfg.end_sec_column) or 0.0)
+        except (TypeError, ValueError) as exc:
+            if cfg.preserve_required_times_exact:
+                raise OLMoConfigurationError(
+                    f"Video {vpath} has invalid start_sec/end_sec metadata: {exc}"
+                ) from exc
+            raise
         if cfg.preserve_required_times_exact:
             if not has_teacher_grid or len(req_times) < 2:
                 raise OLMoConfigurationError(
@@ -647,20 +715,20 @@ class VideoMidtrainingDataset(EpochSeededExamples):
                     raise OLMoConfigurationError(
                         f"Video {vpath} has invalid teacher timestamp {rt!r} at index {ti_idx}"
                     )
-                if ti_idx > 0 and rt < req_times[ti_idx - 1] - 1e-3:
+                if ti_idx > 0 and rt <= req_times[ti_idx - 1] + 1e-6:
                     raise OLMoConfigurationError(
-                        f"Video {vpath} has unordered teacher timestamps: "
-                        f"{req_times[ti_idx - 1]:.3f}s -> {rt:.3f}s"
+                        f"Video {vpath} has duplicate or unordered teacher timestamps: "
+                        f"{req_times[ti_idx - 1]:.4f}s -> {rt:.4f}s"
                     )
-            if end_sec > start_sec and max(req_times) > (end_sec - start_sec) + 0.5:
+            if end_sec > start_sec and max(req_times) > (end_sec - start_sec) + 0.05:
                 raise OLMoConfigurationError(
-                    f"Video {vpath} teacher timestamp {max(req_times):.3f}s exceeds clip span "
+                    f"Video {vpath} teacher timestamp {max(req_times):.3f}s exceeds actual clip span "
                     f"{end_sec - start_sec:.3f}s ([{start_sec:.2f}s, {end_sec:.2f}s])."
                 )
         if req_times:
             exact_req = cfg.preserve_required_times_exact and has_teacher_grid
             # Count unique required timestamps that must survive decoding.
-            n_req_unique = len({round(float(x), 3) for x in req_times})
+            n_req_unique = len({round(float(x), 6) for x in req_times})
             if exact_req:
                 if n_req_unique < len(req_times):
                     raise OLMoConfigurationError(
@@ -681,7 +749,45 @@ class VideoMidtrainingDataset(EpochSeededExamples):
                         f"max_sequence_length={cfg.max_sequence_length}. "
                         f"Increase max_sequence_length >= 16384 for long-horizon teacher frame parity."
                     )
-            elif has_teacher_grid and n_req_unique > eff_max_frames and self._warned < 5:
+                # In exact mode, NEVER fall back past TypeError (which could drop the teacher grid)
+                # and ALWAYS route parity/metadata ValueErrors to OLMoConfigurationError so
+                # sft_common row skipping cannot silently substitute another training example!
+                try:
+                    frames, ts = self._frame_decoder(
+                        vpath,
+                        start_sec,
+                        end_sec,
+                        fps,
+                        eff_max_frames,
+                        cfg.frame_max_side,
+                        required_times=req_times,
+                        exact_required_times=True,
+                    )
+                except OLMoConfigurationError:
+                    raise
+                except (TypeError, ValueError) as exc:
+                    raise OLMoConfigurationError(
+                        f"Exact teacher-frame parity decoding failed for {vpath}: {exc}"
+                    ) from exc
+                if len(frames) != len(req_times) or len(ts) != len(req_times):
+                    raise OLMoConfigurationError(
+                        f"Video {vpath} decoded {len(frames)}/{len(req_times)} exact teacher frames"
+                    )
+                for ti_idx in range(1, len(ts)):
+                    if float(ts[ti_idx]) <= float(ts[ti_idx - 1]) + 1e-6:
+                        raise OLMoConfigurationError(
+                            f"Video {vpath} exact decoding returned duplicate or non-increasing "
+                            f"PTS: {ts[ti_idx - 1]:.4f}s -> {ts[ti_idx]:.4f}s"
+                        )
+                exact_tol = 0.25
+                for ti_idx, (got_t, req_t) in enumerate(zip(ts, req_times)):
+                    if abs(float(got_t) - float(req_t)) > exact_tol:
+                        raise OLMoConfigurationError(
+                            f"Video {vpath} exact timestamp mismatch at frame {ti_idx}: "
+                            f"requested {req_t:.3f}s, decoded {got_t:.3f}s (tol={exact_tol:.3f}s)"
+                        )
+                return frames, ts
+            if has_teacher_grid and n_req_unique > eff_max_frames and self._warned < 5:
                 self._warned += 1
                 log.warning(
                     "Video %s requires %d teacher frames but max_sequence_length=%d budgets only %d "
@@ -700,7 +806,7 @@ class VideoMidtrainingDataset(EpochSeededExamples):
                     eff_max_frames,
                     cfg.frame_max_side,
                     required_times=req_times,
-                    exact_required_times=exact_req,
+                    exact_required_times=False,
                 )
             except TypeError:
                 try:
@@ -714,14 +820,10 @@ class VideoMidtrainingDataset(EpochSeededExamples):
                         required_times=req_times,
                     )
                 except TypeError:
-                    # Backward compatibility for simple mock decoders in tests that take 6 positional args.
+                    # Backward compatibility for simple mock decoders in non-exact tests.
                     frames, ts = self._frame_decoder(
                         vpath, start_sec, end_sec, fps, eff_max_frames, cfg.frame_max_side
                     )
-            if exact_req and len(frames) < n_req_unique:
-                raise ValueError(
-                    f"Video {vpath} decoded only {len(frames)}/{n_req_unique} exact teacher frames"
-                )
             return frames, ts
         return self._frame_decoder(
             vpath, start_sec, end_sec, fps, eff_max_frames, cfg.frame_max_side

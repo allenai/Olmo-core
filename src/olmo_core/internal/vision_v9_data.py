@@ -31,6 +31,7 @@ __all__ = [
     "STAGE1_V9_ALL_SOURCES",
     "STAGE1_V9_HARD_REJECTED_SOURCES",
     "build_stage1_v9_sources",
+    "build_regenerated_video_source",
 ]
 
 V9_PREPARED_ROOT = "/weka/oe-training-default/rustin/v7-recipe/v9-data/prepared"
@@ -187,9 +188,7 @@ def build_stage1_v9_sources(
         wanted = set(include_sources)
         rejected = sorted(wanted & STAGE1_V9_HARD_REJECTED_SOURCES)
         if rejected:
-            raise OLMoConfigurationError(
-                f"Refusing to build hard-rejected v9 sources: {rejected}"
-            )
+            raise OLMoConfigurationError(f"Refusing to build hard-rejected v9 sources: {rejected}")
         unknown = sorted(wanted - set(STAGE1_V9_ALL_SOURCES))
         if unknown:
             raise OLMoConfigurationError(f"Unknown v9 sources requested: {unknown}")
@@ -199,7 +198,9 @@ def build_stage1_v9_sources(
     def _p(name: str) -> str:
         return os.path.join(prepared_root, name)
 
-    def _simple_caption(name: str, style: str, *, max_crops: int = 8) -> BranchedImageTextDatasetConfig:
+    def _simple_caption(
+        name: str, style: str, *, max_crops: int = 8
+    ) -> BranchedImageTextDatasetConfig:
         return BranchedImageTextDatasetConfig(
             dataset_path=_p(name),
             caption_column="text",
@@ -313,7 +314,9 @@ def build_stage1_v9_sources(
         video_sequence_length: Optional[int] = None,
     ) -> VideoMidtrainingDatasetConfig:
         eff_sampling = _resolve_sampling(name, sampling)
-        eff_seq_len = video_sequence_length if video_sequence_length is not None else sequence_length
+        eff_seq_len = (
+            video_sequence_length if video_sequence_length is not None else sequence_length
+        )
         return VideoMidtrainingDatasetConfig(
             dataset_path=_p(name),
             default_fps_mode=fps_mode,
@@ -359,11 +362,19 @@ def build_stage1_v9_sources(
         "refspatial_vacant": _regions("refspatial_vacant", max_crops=8, max_regions=8),
         "robopoint_clean": _regions("robopoint_clean", max_crops=8, max_regions=8),
         # Pillar 6 — Web UI-to-Code & GUI Grounding (70/30 click-vs-box where prompt decides format)
-        "groundcua": _regions("groundcua", max_crops=12, max_regions=10, gui_pt_prob=gui_point_prob),
-        "os_atlas_amex": _regions("os_atlas_amex", max_crops=8, max_regions=10, gui_pt_prob=gui_point_prob),
-        "widget_cap": _regions("widget_cap", max_crops=8, max_regions=8, gui_pt_prob=gui_point_prob),
+        "groundcua": _regions(
+            "groundcua", max_crops=12, max_regions=10, gui_pt_prob=gui_point_prob
+        ),
+        "os_atlas_amex": _regions(
+            "os_atlas_amex", max_crops=8, max_regions=10, gui_pt_prob=gui_point_prob
+        ),
+        "widget_cap": _regions(
+            "widget_cap", max_crops=8, max_regions=8, gui_pt_prob=gui_point_prob
+        ),
         "uibert": _regions("uibert", max_crops=8, max_regions=8, gui_pt_prob=gui_point_prob),
-        "android_world": _regions("android_world", max_crops=8, max_regions=8, gui_pt_prob=gui_point_prob),
+        "android_world": _regions(
+            "android_world", max_crops=8, max_regions=8, gui_pt_prob=gui_point_prob
+        ),
         "guiact_web_single": _regions(
             "guiact_web_single", max_crops=12, max_regions=8, gui_pt_prob=gui_point_prob
         ),
@@ -376,14 +387,22 @@ def build_stage1_v9_sources(
         # Pillar 7 — 2D Boxes, Regions & Spatial Pilot
         "vg_regions": _regions("vg_regions", max_crops=8, max_regions=10, reverse_cap_prob=0.75),
         "objects365_boxes": _regions("objects365_boxes", max_crops=8, max_regions=10),
-        "refcoco_clean": _regions("refcoco_clean", max_crops=8, max_regions=10, reverse_cap_prob=0.2),
+        "refcoco_clean": _regions(
+            "refcoco_clean", max_crops=8, max_regions=10, reverse_cap_prob=0.2
+        ),
         "vg_phrasecut_attr": _regions("vg_phrasecut_attr", max_crops=8, max_regions=10),
         "vst_si_pilot": _branched("vst_si_pilot", max_crops=8),
         "vst_mi_pilot": _multi_img_branches("vst_mi_pilot", max_images=4, max_crops_per_image=4),
         # Pillar 8 — Interleaved Web & PDF Docs
-        "obelics_hq": _interleaved("obelics_hq", max_images=8, max_crops_per_image=4, max_total_crops=24),
-        "mint_pdf_pilot": _interleaved("mint_pdf_pilot", max_images=8, max_crops_per_image=4, max_total_crops=24),
-        "mint_arxiv_figcap_pilot": _simple_caption("mint_arxiv_figcap_pilot", "stem_figure_caption", max_crops=8),
+        "obelics_hq": _interleaved(
+            "obelics_hq", max_images=8, max_crops_per_image=4, max_total_crops=24
+        ),
+        "mint_pdf_pilot": _interleaved(
+            "mint_pdf_pilot", max_images=8, max_crops_per_image=4, max_total_crops=24
+        ),
+        "mint_arxiv_figcap_pilot": _simple_caption(
+            "mint_arxiv_figcap_pilot", "stem_figure_caption", max_crops=8
+        ),
         # Pillar 9 — Clean Real Scene OCR & Handwriting
         "hiertext_clean": _simple_caption("hiertext_clean", "textocr", max_crops=12),
         "textocr_clean": _simple_caption("textocr_clean", "textocr", max_crops=12),
@@ -404,7 +423,9 @@ def build_stage1_v9_sources(
             max_crops=8,
             sampling="all" if annotation_sampling == "all" else "documents",
         ),
-        "synth_degraded_pdf_ocr": _simple_caption("synth_degraded_pdf_ocr", "document_ocr", max_crops=12),
+        "synth_degraded_pdf_ocr": _simple_caption(
+            "synth_degraded_pdf_ocr", "document_ocr", max_crops=12
+        ),
         "synth_ui_code": _simple_caption("synth_ui_code", "html_code", max_crops=12),
         "synth_ui_grounding": _regions(
             "synth_ui_grounding", max_crops=12, max_regions=10, gui_pt_prob=gui_point_prob
@@ -413,8 +434,47 @@ def build_stage1_v9_sources(
             "synth_siglip2_dci_contrastive", max_images=2, max_crops_per_image=4, max_total_crops=8
         ),
         "synth_siglip2_mirror_contrastive": _multi_img_branches(
-            "synth_siglip2_mirror_contrastive", max_images=2, max_crops_per_image=4, max_total_crops=8
+            "synth_siglip2_mirror_contrastive",
+            max_images=2,
+            max_crops_per_image=4,
+            max_total_crops=8,
         ),
     }
     assert set(all_builders) == set(STAGE1_V9_ALL_SOURCES)
     return {k: all_builders[k] for k in sorted(wanted)}
+
+
+def build_regenerated_video_source(
+    dataset_path: str,
+    *,
+    sequence_length: int = 16384,
+    coord_format: str = "html-v2",
+    message_format: SftMessageFormat = "document",
+    annotation_sampling: AnnotationSampling = "all",
+    max_frames_override: Optional[int] = None,
+) -> VideoMidtrainingDatasetConfig:
+    """Build a production :class:`VideoMidtrainingDatasetConfig` for teacher-regenerated video
+    datasets (e.g., Track T2 Koala, Track T3a Action100M).
+
+    Enforces ``preserve_required_times_exact=True``, ``default_fps_mode='long_horizon'`` (up to
+    64 exact teacher frames), and ``max_sequence_length >= 16384`` so regenerated video training
+    cannot silently drop, clamp, or drift off teacher-sampled frames.
+    """
+    validate_coord_format(coord_format)
+    if sequence_length < 16384:
+        raise OLMoConfigurationError(
+            f"Regenerated video sources require sequence_length >= 16384 for long-horizon exact "
+            f"teacher-frame parity, got {sequence_length}."
+        )
+    return VideoMidtrainingDatasetConfig(
+        dataset_path=dataset_path,
+        default_fps_mode="long_horizon",
+        max_frames_override=max_frames_override,
+        preserve_required_times_exact=True,
+        frame_max_crops=0,
+        coord_format=coord_format,
+        max_sequence_length=sequence_length,
+        message_format=message_format,
+        annotation_sampling=annotation_sampling,
+        loss_token_weighting="none",
+    )

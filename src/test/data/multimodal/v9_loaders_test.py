@@ -1661,3 +1661,138 @@ def test_video_exact_parity_clip_offsets_nearest_pts_pixel_content_and_invalid_g
         )
         with pytest.raises(OLMoConfigurationError):
             _ = bds[0]
+
+
+def test_video_exact_mode_adversarial_two_row_controls_and_regen_config(tmp_path: Path) -> None:
+    """Adversarial exact-mode controls on a 2-row dataset (real 1.0s 30fps MP4):
+    - [0.0, 1.4] MUST raise OLMoConfigurationError (never clamp to 1.00s or substitute row 1).
+    - [0.0, 0.005] MUST raise OLMoConfigurationError (never duplicate physical frame 0).
+    - ['bad', 0.1] MUST raise OLMoConfigurationError (never skip row 0 and train on row 1).
+    - Custom 6-arg decoder without exact_required_times MUST raise OLMoConfigurationError.
+    - Control [0.0, 0.7] MUST return row 0 with exact timestamps.
+    """
+    import av
+    import json as _json
+    import re as _re
+    from olmo_core.internal.vision_v9_data import build_regenerated_video_source
+
+    mp4_1s = tmp_path / "one_sec_30fps.mp4"
+    with av.open(str(mp4_1s), mode="w") as container:
+        stream = container.add_stream("mpeg4", rate=30)
+        stream.width = 64
+        stream.height = 64
+        stream.pix_fmt = "yuv420p"
+        for i in range(30):
+            arr = np.zeros((64, 64, 3), dtype=np.uint8)
+            arr[:, :, 0] = min(255, i * 8)
+            arr[:, :, 1] = max(0, 240 - i * 8)
+            fr = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            for pkt in stream.encode(fr):
+                container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+
+    tok = _ReversibleTokenizer()
+    schema = pa.schema(
+        [
+            pa.field("id", pa.string()),
+            pa.field("video_path", pa.string()),
+            pa.field("start_sec", pa.float64()),
+            pa.field("end_sec", pa.float64()),
+            pa.field("fps_mode", pa.string()),
+            pa.field("teacher_frame_times", pa.string()),
+            pa.field(
+                "branches",
+                pa.list_(
+                    pa.struct(
+                        [
+                            pa.field("style", pa.string()),
+                            pa.field("prompt", pa.string()),
+                            pa.field("text", pa.string()),
+                            pa.field("meta_json", pa.string()),
+                        ]
+                    )
+                ),
+            ),
+        ]
+    )
+
+    def _two_row_ds(row0_times_json: str, *, decoder=None) -> VideoMidtrainingDataset:
+        d = _write_indexed_arrow(
+            tmp_path / f"two_row_{abs(hash(row0_times_json)) % 1000000}_{decoder is not None}",
+            [
+                {
+                    "id": "row0",
+                    "video_path": str(mp4_1s),
+                    "start_sec": 0.0,
+                    "end_sec": 1.0,
+                    "fps_mode": "long_horizon",
+                    "teacher_frame_times": row0_times_json,
+                    "branches": [
+                        {
+                            "style": "",
+                            "prompt": "Describe row0.",
+                            "text": "MARKER_ROW_ZERO",
+                            "meta_json": "",
+                        }
+                    ],
+                },
+                {
+                    "id": "row1",
+                    "video_path": str(mp4_1s),
+                    "start_sec": 0.0,
+                    "end_sec": 1.0,
+                    "fps_mode": "long_horizon",
+                    "teacher_frame_times": _json.dumps([0.0, 0.7]),
+                    "branches": [
+                        {
+                            "style": "",
+                            "prompt": "Describe row1.",
+                            "text": "MARKER_ROW_ONE",
+                            "meta_json": "",
+                        }
+                    ],
+                },
+            ],
+            schema,
+        )
+        cfg = build_regenerated_video_source(str(d), sequence_length=16384)
+        assert cfg.preserve_required_times_exact is True
+        assert cfg.default_fps_mode == "long_horizon"
+        assert cfg.max_sequence_length == 16384
+        return VideoMidtrainingDataset(cfg, tok, frame_decoder=decoder)
+
+    # Control: valid [0.0, 0.7] returns row 0 (NOT row 1) with distinct increasing timestamps.
+    ctrl = _two_row_ds(_json.dumps([0.0, 0.7]))
+    ex0 = ctrl[0]
+    dec0 = tok.decode(ex0["input_ids"])
+    assert "MARKER_ROW_ZERO" in dec0 and "MARKER_ROW_ONE" not in dec0
+    ts0 = [
+        int(m.group(1)) * 60 + float(m.group(2))
+        for m in _re.finditer(r"\[t=(\d+):(\d+\.\d+)s\]", dec0)
+    ]
+    assert len(ts0) == 2 and ts0[1] > ts0[0] + 0.5
+
+    # Adversarial cases MUST ALL raise OLMoConfigurationError on ds[0] (NEVER clamp, duplicate, or fall through to row 1!)
+    for bad_json in (
+        _json.dumps([0.0, 1.4]),  # out-of-span (must not clamp to 1.00)
+        _json.dumps([0.0, 0.005]),  # collapses to duplicate physical frame 0
+        _json.dumps(["bad", 0.1]),  # non-numeric conversion failure (must not skip to row 1)
+        _json.dumps([True, 0.5]),  # boolean timestamp
+        "{broken json",  # invalid JSON
+    ):
+        bds = _two_row_ds(bad_json)
+        with pytest.raises(OLMoConfigurationError):
+            _ = bds[0]
+
+    # Exact mode MUST reject a legacy 6-arg decoder instead of dropping required_times via TypeError fallback!
+    def _legacy_6arg_decoder(vpath, s0, s1, fps, max_f, max_s):
+        return [Image.new("RGB", (32, 32)), Image.new("RGB", (32, 32))], [0.0, 0.5]
+
+    legacy_ds = _two_row_ds(_json.dumps([0.0, 0.7]), decoder=_legacy_6arg_decoder)
+    with pytest.raises(OLMoConfigurationError):
+        _ = legacy_ds[0]
+
+    # Production factory rejects <16384 sequence length
+    with pytest.raises(OLMoConfigurationError):
+        build_regenerated_video_source(str(tmp_path), sequence_length=8192)
