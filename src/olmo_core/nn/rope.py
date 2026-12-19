@@ -385,8 +385,8 @@ class RotaryEmbeddingBase(nn.Module):
         self.theta = theta
         self.full_precision = full_precision
         self.scaling = scaling
-        self._cache = (cache or BufferCache()).with_namespace(
-            f"RoPE_theta={self.theta}_partial={partial_rotary_factor}_scaling={repr(self.scaling)}"
+        self._cache = (cache if cache is not None else BufferCache()).with_namespace(
+            f"{self.__class__.__name__}_dim={self.rotary_dim}_theta={self.theta}_scaling={repr(self.scaling)}"
         )
 
     @abstractmethod

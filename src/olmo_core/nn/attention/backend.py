@@ -116,7 +116,7 @@ class AttentionBackendName(StrEnum):
             scale=scale,
             dropout_p=dropout_p,
             window_size=window_size,
-            cache=(cache.with_namespace(f"attn_backend={self}") if cache else None),
+            cache=(cache.with_namespace(f"attn_backend={self}") if cache is not None else None),
         )
 
     def assert_supported(self):
