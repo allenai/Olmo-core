@@ -794,7 +794,7 @@ class NemotronMamba2Mixer(SequenceMixer):
         decay_chunk = torch.exp(_segment_sum(F.pad(A_cumsum[:, :, :, -1], (1, 0))))
 
         states_permuted = states.permute(0, 2, 1, 3, 4)
-        result = (decay_chunk[..., None, None] * states_permuted[:, :, None, ...]).sum(dim=2)
+        result = (decay_chunk[..., None, None] * states_permuted[:, :, None, ...]).sum(dim=3)
         new_states = result.permute(0, 2, 1, 3, 4)
         states = new_states[:, :-1]
 
