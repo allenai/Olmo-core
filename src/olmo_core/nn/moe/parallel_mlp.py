@@ -40,7 +40,7 @@ class ParallelMLPBase(nn.Module):
         super().__init__()
         self.mlp = mlp
         self.top_k = top_k
-        self._cache = cache or BufferCache()
+        self._cache = cache if cache is not None else BufferCache()
         self._expert_parallel_enabled: bool = False
 
     def warmup_cache(self, max_local_microbatch_size: int):
@@ -410,8 +410,14 @@ class ParallelMLP(ParallelMLPBase):
     def _get_parallel_indices_and_bins(
         self, *, expert_capacity: int, local_expert_capacity: int, device: torch.device
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        indices_cache_key = f"moe_par_expert_indices_{expert_capacity}_{local_expert_capacity}"
-        bins_cache_key = f"moe_par_expert_bins_{expert_capacity}_{local_expert_capacity}"
+        indices_cache_key = (
+            f"moe_par_expert_indices_{self.num_experts}_{self.num_local_experts}_"
+            f"{self.hidden_sharding_degree}_{expert_capacity}_{local_expert_capacity}"
+        )
+        bins_cache_key = (
+            f"moe_par_expert_bins_{self.num_experts}_{self.num_local_experts}_"
+            f"{self.hidden_sharding_degree}_{expert_capacity}_{local_expert_capacity}"
+        )
 
         if (
             parallel_indices := self._cache.get_for_device(indices_cache_key, device)

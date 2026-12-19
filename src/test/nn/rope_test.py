@@ -1,6 +1,8 @@
 import pytest
 import torch
 
+from olmo_core.nn.attention import AttentionConfig
+from olmo_core.nn.buffer_cache import BufferCache
 from olmo_core.nn.rope import (
     ABFRoPEScalingConfig,
     ComplexRotaryEmbedding,
@@ -10,6 +12,7 @@ from olmo_core.nn.rope import (
     StepwiseRoPEScalingConfig,
     YaRNRoPEScalingConfig,
 )
+from olmo_core.nn.transformer import TransformerBlockConfig, TransformerConfig
 from olmo_core.testing import DEVICES, requires_flash_attn_2, requires_gpu
 
 
@@ -560,3 +563,124 @@ def test_rope_tensor_start_pos(device, head_first):
 
         torch.testing.assert_close(q2, q_expected)
         torch.testing.assert_close(k2, k_expected)
+
+
+@pytest.mark.parametrize(
+    "rope_cls",
+    [
+        pytest.param(RotaryEmbedding, id="default"),
+        pytest.param(ComplexRotaryEmbedding, id="complex"),
+    ],
+)
+@pytest.mark.parametrize(
+    "head_sizes",
+    [
+        pytest.param((16, 32), id="small_then_large"),
+        pytest.param((32, 16), id="large_then_small"),
+    ],
+)
+def test_rope_shared_cache_different_head_sizes(rope_cls, head_sizes):
+    """Sharing a BufferCache across RoPE modules with different head sizes must not collide."""
+    B, n_heads, T = 2, 4, 8
+    device = torch.device("cpu")
+    first_dim, second_dim = head_sizes
+
+    shared_cache = BufferCache()
+    rope_first = rope_cls(head_size=first_dim, cache=shared_cache)
+    rope_second = rope_cls(head_size=second_dim, cache=shared_cache)
+    rope_second_same = rope_cls(head_size=second_dim, cache=shared_cache)
+
+    rope_first_ref = rope_cls(head_size=first_dim)
+    rope_second_ref = rope_cls(head_size=second_dim)
+
+    with torch.no_grad():
+        q1 = torch.rand(B, n_heads, T, first_dim, device=device)
+        k1 = torch.rand(B, n_heads, T, first_dim, device=device)
+        q2 = torch.rand(B, n_heads, T, second_dim, device=device)
+        k2 = torch.rand(B, n_heads, T, second_dim, device=device)
+
+        q1_out, k1_out = rope_first(q1, k1)
+        q2_out, k2_out = rope_second(q2, k2)
+
+        q1_ref, k1_ref = rope_first_ref(q1, k1)
+        q2_ref, k2_ref = rope_second_ref(q2, k2)
+
+        torch.testing.assert_close(q1_out, q1_ref)
+        torch.testing.assert_close(k1_out, k1_ref)
+        torch.testing.assert_close(q2_out, q2_ref)
+        torch.testing.assert_close(k2_out, k2_ref)
+
+        # Two modules with identical class, rotary_dim, theta, and scaling should share buffers.
+        buf_a = rope_second.get_buffers(T, device)
+        buf_b = rope_second_same.get_buffers(T, device)
+        if rope_cls is RotaryEmbedding:
+            assert rope_second._cache["rope_pos_sin"] is rope_second_same._cache["rope_pos_sin"]
+            assert rope_second._cache["rope_pos_cos"] is rope_second_same._cache["rope_pos_cos"]
+            assert buf_a.pos_sin is not None and buf_b.pos_sin is not None
+            assert buf_a.pos_sin.data_ptr() == buf_b.pos_sin.data_ptr()
+        else:
+            assert rope_second._cache["rope_freqs_cis"] is rope_second_same._cache["rope_freqs_cis"]
+            assert buf_a.freqs_cis is not None and buf_b.freqs_cis is not None
+            assert buf_a.freqs_cis.data_ptr() == buf_b.freqs_cis.data_ptr()
+
+
+def test_rope_shared_cache_distinct_subclasses():
+    """Different RotaryEmbeddingBase subclasses share the underlying cache without colliding."""
+    shared_cache = BufferCache()
+    rope_default = RotaryEmbedding(head_size=16, cache=shared_cache)
+    rope_complex = ComplexRotaryEmbedding(head_size=16, cache=shared_cache)
+
+    assert rope_default._cache._data is shared_cache._data
+    assert rope_complex._cache._data is shared_cache._data
+
+    rope_default.warmup_cache(8, torch.device("cpu"))
+    assert "rope_pos_sin" in rope_default._cache
+    assert "rope_pos_sin" not in rope_complex._cache
+
+
+@pytest.mark.parametrize(
+    "layer_head_dims",
+    [
+        pytest.param((16, 16), id="same_dim_shared"),
+        pytest.param((16, 32), id="small_then_large"),
+        pytest.param((32, 16), id="large_then_small"),
+    ],
+)
+def test_transformer_block_overrides_different_head_dim_rope_cache(layer_head_dims):
+    """A Transformer shares one BufferCache across blocks without RoPE namespace collisions."""
+    dim0, dim1 = layer_head_dims
+    base_config = TransformerConfig.llama_like(
+        d_model=64,
+        n_layers=2,
+        n_heads=4,
+        head_dim=dim0,
+        vocab_size=128,
+    )
+    assert isinstance(base_config.block, TransformerBlockConfig)
+    assert isinstance(base_config.block.sequence_mixer, AttentionConfig)
+    if dim1 != dim0:
+        override_block = base_config.block.copy()
+        assert isinstance(override_block.sequence_mixer, AttentionConfig)
+        override_block.sequence_mixer.head_dim = dim1
+        base_config.block_overrides = {1: override_block}
+
+    model = base_config.build(init_device="cpu")
+    input_ids = torch.randint(0, 128, (2, 8))
+    with torch.no_grad():
+        logits = model(input_ids)
+    assert logits.shape == (2, 8, 128)
+    assert torch.isfinite(logits).all()
+
+    rope0 = model.blocks["0"].attention.rope
+    rope1 = model.blocks["1"].attention.rope
+    assert rope0 is not None and rope1 is not None
+    buf0 = rope0.get_buffers(8, torch.device("cpu"))
+    buf1 = rope1.get_buffers(8, torch.device("cpu"))
+    assert buf0.pos_sin is not None and buf1.pos_sin is not None
+    assert buf0.pos_sin.shape == (8, dim0)
+    assert buf1.pos_sin.shape == (8, dim1)
+    assert rope0._cache._data is rope1._cache._data
+    if dim0 == dim1:
+        assert rope0._cache["rope_pos_sin"] is rope1._cache["rope_pos_sin"]
+        assert rope0._cache["rope_pos_cos"] is rope1._cache["rope_pos_cos"]
+        assert buf0.pos_sin.data_ptr() == buf1.pos_sin.data_ptr()
