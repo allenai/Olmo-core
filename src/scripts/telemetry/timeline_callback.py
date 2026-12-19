@@ -1835,6 +1835,7 @@ def configure_launch_telemetry(
         healthy = resolve_healthy_holmes_hostnames()
         if healthy:
             launch.hostnames = healthy
+            launch.clusters = None
             log.info("Pinned Holmes job to %d healthy-BMC hosts.", len(healthy))
 
     if sidecar:
