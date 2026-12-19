@@ -245,3 +245,65 @@ def test_convert_checkpoint_to_hf_from_state_dict(
     hf_model = AutoModelForCausalLM.from_pretrained(output_dir)
     _validate_models_match(hf_model, olmo_core_model)
     shutil.rmtree(output_dir)
+
+
+def test_validate_conversion_checks_and_updates_backend_window_size(monkeypatch, tmp_path: Path):
+    """validate_conversion must check and override block.attention.backend.window_size, not only block.attention.window_size."""
+    from types import SimpleNamespace
+
+    import olmo_core.nn.hf.convert_checkpoint as cc
+
+    class _FakeBlock(torch.nn.Module):
+        def __init__(self, win: int | None):
+            super().__init__()
+            backend = SimpleNamespace(window_size=(-1, -1) if win is None else (win - 1, 0))
+            self.attention = SimpleNamespace(window_size=win, backend=backend)
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self, windows):
+            super().__init__()
+            self.blocks = torch.nn.ModuleDict(
+                {str(i): _FakeBlock(w) for i, w in enumerate(windows)}
+            )
+
+        def forward(self, input_ids):
+            return torch.zeros(input_ids.shape[0], input_ids.shape[1], 8)
+
+    class _FakeHFModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="olmo3", num_hidden_layers=2)
+
+        def forward(self, input_ids):
+            return SimpleNamespace(logits=torch.zeros(input_ids.shape[0], input_ids.shape[1], 8))
+
+    seen_config_kwargs = []
+    monkeypatch.setattr(
+        cc.AutoConfig,
+        "from_pretrained",
+        lambda path, **kw: (seen_config_kwargs.append(kw), SimpleNamespace())[1],
+    )
+    monkeypatch.setattr(
+        cc.AutoModelForCausalLM,
+        "from_pretrained",
+        lambda path, **kw: _FakeHFModel(),
+    )
+
+    # 1. Pure full-attention model must NOT be misclassified as sliding-window
+    full_model = _FakeModel([None, None])
+    cc.validate_conversion(
+        tmp_path, full_model, vocab_size=8, device=torch.device("cpu"), sliding_window=16
+    )
+    assert seen_config_kwargs[-1] == {}
+    assert full_model.blocks["0"].attention.backend.window_size == (-1, -1)
+
+    # 2. Hybrid SWA + full-attention model must update backend.window_size ONLY on SWA blocks
+    hybrid_model = _FakeModel([4096, None])
+    cc.validate_conversion(
+        tmp_path, hybrid_model, vocab_size=8, device=torch.device("cpu"), sliding_window=16
+    )
+    assert seen_config_kwargs[-1] == {"sliding_window": 16}
+    assert hybrid_model.blocks["0"].attention.backend.window_size == (15, 0)
+    assert hybrid_model.blocks["0"].attention.window_size == 16
+    assert hybrid_model.blocks["1"].attention.backend.window_size == (-1, -1)
+    assert hybrid_model.blocks["1"].attention.window_size is None
