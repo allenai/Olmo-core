@@ -10,12 +10,13 @@ import torch
 import torch.distributed as dist
 
 import olmo_core.nn.vision.chunked_loss as chunked_loss
+import olmo_core.nn.vision.multimodal as multimodal_module
 from olmo_core.config import DType
 from olmo_core.nn.attention import AttentionBackendName, AttentionConfig, AttentionType
 from olmo_core.nn.ddp.block import OLMoDDPTransformerBlockConfig
 from olmo_core.nn.functional import weighted_cross_entropy_loss
 from olmo_core.nn.layer_norm import LayerNormConfig, LayerNormType
-from olmo_core.nn.lm_head import LMHeadConfig, LMOutputWithLoss
+from olmo_core.nn.lm_head import LMHeadConfig, LMHeadType, LMOutputWithLoss
 from olmo_core.nn.moe.v2.shared_experts import SharedExpertsConfig
 from olmo_core.nn.transformer import (
     OLMoDDPModelConfig,
@@ -332,6 +333,34 @@ def _mixed_batch():
     loss_masks[1, 6] = 2.0
     labels[loss_masks == 0] = -100
     return input_ids, labels, loss_masks, images, pooled
+
+
+def test_normalized_lm_head_keeps_its_own_logits_in_the_loss(monkeypatch):
+    """The chunked loss projects ``w_out`` alone, so a head with its own forward (the normalized
+    head's learned logit scale) is scored by the one-shot path whatever ``loss_chunk_size``."""
+    input_ids, labels, loss_masks = _text_batch()
+
+    def build(chunk_size):
+        torch.manual_seed(0)
+        config = _config()
+        config.lm.lm_head = LMHeadConfig(name=LMHeadType.normalized)
+        config.loss_chunk_size = chunk_size
+        model = config.build(init_device="cpu")
+        model.init_weights(max_seq_len=8, device=torch.device("cpu"))
+        return model.train()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the chunked loss must not score a normalized head")
+
+    monkeypatch.setattr(multimodal_module, "chunked_weighted_cross_entropy_loss", forbidden)
+    losses = []
+    for chunk_size in (0, 3):
+        out = build(chunk_size)(
+            input_ids, labels=labels, loss_masks=loss_masks, loss_reduction="sum"
+        )
+        out.loss.backward()
+        losses.append(float(out.loss))
+    assert losses[0] == losses[1]
 
 
 @pytest.mark.parametrize("with_images", [False, True])

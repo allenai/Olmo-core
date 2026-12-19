@@ -16,7 +16,7 @@ from olmo_core.distributed.utils import barrier, is_distributed
 from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.embedding import SplitVocabEmbedding
 from olmo_core.nn.functional import weighted_cross_entropy_loss
-from olmo_core.nn.lm_head import LMOutputWithLoss, _select_hidden_for_logits
+from olmo_core.nn.lm_head import LMHead, LMOutputWithLoss, _select_hidden_for_logits
 from olmo_core.nn.transformer.config import TransformerBlockConfig, TransformerConfig
 from olmo_core.nn.vision.chunked_loss import chunked_weighted_cross_entropy_loss
 from olmo_core.nn.vision.config import VisionEncoderConfig
@@ -1260,6 +1260,9 @@ class MultimodalOLMoDDPModel(MultimodalLM):
         # The weighted loss scores the LM head's hidden states a chunk at a time (see
         # ``loss_chunk_size``), so the head must be able to hand them over unprojected.
         self._lm_head_forward = self.lm.lm_head.forward
+        # Only the plain head is projected as ``w_out(norm(x))``; another head type (e.g. the
+        # normalized head's learned logit scale) keeps its own forward and the one-shot loss.
+        self._chunked_loss_supported = type(self.lm.lm_head) is LMHead
         self._lm_head_hidden_states_only = False
         self._response_positions: Optional[torch.Tensor] = None
         self.lm.lm_head.forward = self._lm_head_forward_or_hidden_states  # type: ignore[method-assign]
@@ -1568,7 +1571,7 @@ class MultimodalOLMoDDPModel(MultimodalLM):
             flat_labels = labels.reshape(-1)[response_mask.reshape(-1)]
             flat_weights = loss_masks.reshape(-1)[response_mask.reshape(-1)]
         logits: Optional[torch.Tensor] = None
-        if return_logits or self.cfg.loss_chunk_size <= 0:
+        if return_logits or self.cfg.loss_chunk_size <= 0 or not self._chunked_loss_supported:
             # Response logits are ``(N_response, vocab)`` in row-major mask order.
             logits = super().forward(
                 input_ids, loss_masks=loss_masks, response_logits_only=True, **kwargs
