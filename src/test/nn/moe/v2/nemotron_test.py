@@ -100,3 +100,44 @@ def test_nemotron_debug_model_builds_and_runs_on_cpu():
     with torch.no_grad():
         logits = model(input_ids)
     assert logits.shape == (1, 16, 128)
+
+
+def test_nemotron_mamba2_inter_chunk_causality_and_chunk_invariance():
+    torch.manual_seed(0)
+    cfg4 = NemotronMamba2Config(
+        ssm_state_size=8,
+        conv_kernel=4,
+        mamba_num_heads=4,
+        mamba_head_dim=8,
+        n_groups=1,
+        chunk_size=4,
+        dtype=DType.float32,
+    )
+    cfg16 = NemotronMamba2Config(
+        ssm_state_size=8,
+        conv_kernel=4,
+        mamba_num_heads=4,
+        mamba_head_dim=8,
+        n_groups=1,
+        chunk_size=16,
+        dtype=DType.float32,
+    )
+    m4 = cfg4.build(d_model=32, layer_idx=0, n_layers=1, init_device="cpu")
+    m16 = cfg16.build(d_model=32, layer_idx=0, n_layers=1, init_device="cpu")
+    m16.load_state_dict(m4.state_dict())
+    m4.eval()
+    m16.eval()
+
+    x1 = torch.randn(1, 16, 32)
+    x2 = x1.clone()
+    x2[:, 8:, :] = torch.randn(1, 8, 32)
+
+    with torch.no_grad():
+        y1 = m4(x1)
+        y2 = m4(x2)
+        y_ref = m16(x1)
+
+    # Strict causality: modifying future tokens t >= 8 must not affect t < 8.
+    torch.testing.assert_close(y1[:, :8], y2[:, :8], atol=0.0, rtol=0.0)
+    # Chunk-size invariance: multi-chunk SSM must match single-chunk exact reference.
+    torch.testing.assert_close(y1, y_ref, atol=1e-5, rtol=1e-5)
