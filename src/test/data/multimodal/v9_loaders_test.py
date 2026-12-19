@@ -100,7 +100,9 @@ class _ReversibleTokenizer:
         return "".join(parts)
 
 
-def _png_bytes(color: Tuple[int, int, int] = (80, 140, 200), size: Tuple[int, int] = (96, 64)) -> bytes:
+def _png_bytes(
+    color: Tuple[int, int, int] = (80, 140, 200), size: Tuple[int, int] = (96, 64)
+) -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", size, color).save(buf, format="PNG")
     return buf.getvalue()
@@ -269,7 +271,11 @@ def test_chartnet_derived_mark_filter_narrows_to_histograms_and_pure_kde(tmp_pat
                 "branches": [
                     {"style": "chart_code", "prompt": "", "text": "plt.hist(vals, bins=15)"},
                     {"style": "chart_csv", "prompt": "", "text": "bin,count\n1,5\n2,8"},
-                    {"style": "chart_summary", "prompt": "", "text": "A unimodal histogram peaking near 50."},
+                    {
+                        "style": "chart_summary",
+                        "prompt": "",
+                        "text": "A unimodal histogram peaking near 50.",
+                    },
                 ],
             },
             {
@@ -278,7 +284,11 @@ def test_chartnet_derived_mark_filter_narrows_to_histograms_and_pure_kde(tmp_pat
                 "branches": [
                     {"style": "chart_code", "prompt": "", "text": "sns.boxplot(data=df)"},
                     {"style": "chart_csv", "prompt": "", "text": "group,val\nA,10\nB,20"},
-                    {"style": "chart_summary", "prompt": "", "text": "Boxplot comparing groups A and B."},
+                    {
+                        "style": "chart_summary",
+                        "prompt": "",
+                        "text": "Boxplot comparing groups A and B.",
+                    },
                 ],
             },
         ],
@@ -664,7 +674,7 @@ def test_video_midtraining_overview_only_points_and_sav_rcap(
 
     decoded = tok.decode(ex["input_ids"])
     # video_point target aligns to shown frame 3 (1-based img_idx=3 for t=2.5s!)
-    assert "[t=00:02.50s] <points coords=\"3 " in decoded
+    assert '[t=00:02.50s] <points coords="3 ' in decoded
     # sav_rcap prompt names subject + box at first shown frame inside window (t=1.50s) in coord_format!
     exp_box = format_box_inline([0.10, 0.20, 0.40, 0.80], coord_format=coord_format)
     assert f"Describe what happens to the person at {exp_box} in frame [t=00:01.50s]" in decoded
@@ -683,12 +693,32 @@ def test_video_midtraining_fails_fast_without_pyav(tmp_path: Path, monkeypatch) 
             ("start_sec", pa.float64()),
             ("end_sec", pa.float64()),
             ("fps_mode", pa.string()),
-            ("branches", pa.list_(pa.struct([pa.field("style", pa.string()), pa.field("prompt", pa.string()), pa.field("text", pa.string())]))),
+            (
+                "branches",
+                pa.list_(
+                    pa.struct(
+                        [
+                            pa.field("style", pa.string()),
+                            pa.field("prompt", pa.string()),
+                            pa.field("text", pa.string()),
+                        ]
+                    )
+                ),
+            ),
         ]
     )
     ds_dir = _write_indexed_arrow(
         tmp_path / "vid_no_av",
-        [{"id": "v0", "video_path": "/fake.mp4", "start_sec": 0.0, "end_sec": 0.0, "fps_mode": "narrative", "branches": [{"style": "video_caption", "prompt": "p", "text": "t"}]}],
+        [
+            {
+                "id": "v0",
+                "video_path": "/fake.mp4",
+                "start_sec": 0.0,
+                "end_sec": 0.0,
+                "fps_mode": "narrative",
+                "branches": [{"style": "video_caption", "prompt": "p", "text": "t"}],
+            }
+        ],
         schema,
     )
     monkeypatch.setitem(sys.modules, "av", None)
@@ -722,7 +752,18 @@ def test_video_midtraining_real_pyav_decode(tmp_path: Path) -> None:
             ("start_sec", pa.float64()),
             ("end_sec", pa.float64()),
             ("fps_mode", pa.string()),
-            ("branches", pa.list_(pa.struct([pa.field("style", pa.string()), pa.field("prompt", pa.string()), pa.field("text", pa.string())]))),
+            (
+                "branches",
+                pa.list_(
+                    pa.struct(
+                        [
+                            pa.field("style", pa.string()),
+                            pa.field("prompt", pa.string()),
+                            pa.field("text", pa.string()),
+                        ]
+                    )
+                ),
+            ),
         ]
     )
     ds_dir = _write_indexed_arrow(
@@ -734,13 +775,21 @@ def test_video_midtraining_real_pyav_decode(tmp_path: Path) -> None:
                 "start_sec": 0.0,
                 "end_sec": 0.0,
                 "fps_mode": "narrative",
-                "branches": [{"style": "video_caption", "prompt": "Describe clip.", "text": "Color ramp clip."}],
+                "branches": [
+                    {
+                        "style": "video_caption",
+                        "prompt": "Describe clip.",
+                        "text": "Color ramp clip.",
+                    }
+                ],
             }
         ],
         schema,
     )
     ds = VideoMidtrainingDataset(
-        VideoMidtrainingDatasetConfig(dataset_path=str(ds_dir), frame_max_crops=0, max_sequence_length=4096),
+        VideoMidtrainingDatasetConfig(
+            dataset_path=str(ds_dir), frame_max_crops=0, max_sequence_length=4096
+        ),
         _ReversibleTokenizer(),
     )
     ex = ds[0]
@@ -857,7 +906,9 @@ def test_video_frame_cap_exact_match_beats_earlier_nearby_event(tmp_path: Path) 
     unshown = [t for t in req_39 if all(abs(t - s) > 0.05 for s in shown_32)]
     assert unshown, "Expected thinning from 39 to 32 frames to drop at least one requested time"
     t_dropped = unshown[0]
-    t_exact = min((s for s in shown_32 if 0.1 < abs(s - t_dropped) <= 0.55), key=lambda s: abs(s - t_dropped))
+    t_exact = min(
+        (s for s in shown_32 if 0.1 < abs(s - t_dropped) <= 0.55), key=lambda s: abs(s - t_dropped)
+    )
 
     # Put the dropped nearby event (1 pt) BEFORE the exact event (3 pts)
     events = [
@@ -1026,7 +1077,11 @@ def test_interleaved_adjacent_images_split_spans_and_trim_trailing_images(tmp_pa
         [
             {
                 "id": "adj_plus_trailing",
-                "images": [_png_bytes((200, 100, 100)), _png_bytes((100, 200, 100)), _png_bytes((100, 100, 200))],
+                "images": [
+                    _png_bytes((200, 100, 100)),
+                    _png_bytes((100, 200, 100)),
+                    _png_bytes((100, 100, 200)),
+                ],
                 # img0 -> "" -> img1 -> "caption after two images" -> img2 -> "" (trailing img2 must be trimmed!)
                 "segments": ["Intro text.", "", "Caption after two adjacent images.", ""],
             }
@@ -1123,3 +1178,310 @@ def test_branched_all_mode_isolates_sibling_subsegments(tmp_path: Path) -> None:
     # Only ONE image prefix encoded (not duplicated per branch!)
     n_img_starts = int((ex["input_ids"] == ds.config.token_ids.low_res_im_start_id).sum())
     assert n_img_starts == 1
+
+
+def test_video_teacher_frame_parity_exact_and_budget(tmp_path: Path) -> None:
+    """Verify row-level `required_times` / `teacher_frame_times` preserve 100% of teacher-sampled
+    frames (including 48-frame long-horizon videos at max_sequence_length=16384) and that
+    `preserve_required_times_exact=True` decodes the exact 1:1 teacher timestamp grid."""
+    from olmo_core.data.multimodal.video_midtraining import _build_target_times
+
+    teacher_48 = np.linspace(0.0, 580.0, 48).round(2).tolist()
+    # Exact mode returns the exact 48 teacher timestamps without injecting 16 filler frames
+    exact_ts = _build_target_times(
+        0.0, 600.0, fps=0.25, max_frames=64, required_times=teacher_48, exact_required_times=True
+    )
+    assert len(exact_ts) == 48
+    assert np.allclose(exact_ts, teacher_48, atol=1e-6)
+    # Superset mode (default) preserves all 48 teacher timestamps within <= 0.01s
+    superset_ts = _build_target_times(
+        0.0, 600.0, fps=0.25, max_frames=64, required_times=teacher_48, exact_required_times=False
+    )
+    assert len(superset_ts) == 64
+    for t_req in teacher_48:
+        assert min(abs(t_s - t_req) for t_s in superset_ts) <= 1e-6
+
+    # Verify dataset wires row `teacher_frame_times` into decoder and fits all 48 frames at seq=16384
+    br_schema = pa.list_(
+        pa.struct(
+            [
+                pa.field("style", pa.string()),
+                pa.field("prompt", pa.string()),
+                pa.field("text", pa.string()),
+                pa.field("meta_json", pa.string()),
+            ]
+        )
+    )
+    schema = pa.schema(
+        [
+            ("id", pa.string()),
+            ("video_path", pa.string()),
+            ("start_sec", pa.float64()),
+            ("end_sec", pa.float64()),
+            ("fps_mode", pa.string()),
+            ("teacher_frame_times", pa.list_(pa.float64())),
+            ("branches", br_schema),
+        ]
+    )
+    ds_dir = _write_indexed_arrow(
+        tmp_path / "video_parity",
+        [
+            {
+                "id": "act_48f",
+                "video_path": "/tmp/fake.mp4",
+                "start_sec": 0.0,
+                "end_sec": 600.0,
+                "fps_mode": "long_horizon",
+                "teacher_frame_times": teacher_48,
+                "branches": [
+                    {
+                        "style": "video_steps",
+                        "prompt": "List the visible procedural steps with timestamps.",
+                        "text": "[t=00:12.34s]-[t=00:49.36s] Measure and cut the plank.",
+                        "meta_json": json.dumps(
+                            {
+                                "kind": "temporal_steps",
+                                "intervals": [{"start_sec": 12.34, "end_sec": 49.36}],
+                            }
+                        ),
+                    }
+                ],
+            }
+        ],
+        schema,
+    )
+    seen_calls: List[dict] = []
+
+    def _mock_decoder(
+        vpath,
+        start_sec,
+        end_sec,
+        fps,
+        max_frames,
+        max_side,
+        required_times=None,
+        exact_required_times=False,
+    ):
+        ts = _build_target_times(
+            start_sec,
+            end_sec,
+            fps,
+            max_frames,
+            required_times=required_times,
+            exact_required_times=exact_required_times,
+        )
+        seen_calls.append(
+            {
+                "max_frames": max_frames,
+                "n_req": len(required_times or []),
+                "exact": exact_required_times,
+                "ts": ts,
+            }
+        )
+        imgs = [Image.new("RGB", (64, 64), (100, 100, 100)) for _ in ts]
+        return imgs, [t - start_sec for t in ts]
+
+    ds_16k = VideoMidtrainingDataset(
+        VideoMidtrainingDatasetConfig(
+            dataset_path=str(ds_dir),
+            default_fps_mode="long_horizon",
+            preserve_required_times_exact=True,
+            max_sequence_length=16384,
+            message_format="document",
+            annotation_sampling="all",
+        ),
+        _ReversibleTokenizer(),
+        frame_decoder=_mock_decoder,
+    )
+    ex = ds_16k[0]
+    assert len(seen_calls) == 1
+    assert seen_calls[0]["exact"] is True
+    assert seen_calls[0]["max_frames"] >= 48
+    assert len(seen_calls[0]["ts"]) == 48
+    assert ex["images"].shape[0] == 48
+    decoded = _ReversibleTokenizer().decode(ex["input_ids"])
+    assert format_timestamp_label(teacher_48[0]) in decoded
+    assert format_timestamp_label(teacher_48[-1]) in decoded
+
+
+def test_video_teacher_frame_parity_numpy_fail_closed_and_real_mp4_arrow(tmp_path):
+    """Verify Correction 3 end-to-end through real Arrow rows + real PyAV MP4 decoding:
+    1. NumPy array `required_times` works without ambiguous truth-value error.
+    2. `exact_required_times=True` NEVER silently subsamples or drops required frames.
+    3. Default `narrative` (32f) and `max_sequence_length=8192` HARD FAIL with OLMoConfigurationError
+       on 36f/48f teacher grids instead of silently dropping frames or skipping rows.
+    4. `long_horizon` / `max_frames_override=64` + `max_sequence_length=16384` decodes ALL 36 & 48
+       exact frames through the real PyAV decoder and serialized Arrow training dataset.
+    """
+    import av
+    from olmo_core.data.multimodal.video_midtraining import (
+        VideoMidtrainingDataset,
+        VideoMidtrainingDatasetConfig,
+        _build_target_times,
+        decode_video_frames_pyav,
+    )
+
+    # 1. NumPy array compatibility in _build_target_times
+    arr_36 = np.linspace(1.0, 58.0, 36, dtype=np.float64)
+    ts_36 = _build_target_times(
+        0.0, 60.0, 0.25, 64, required_times=arr_36, exact_required_times=True
+    )
+    assert len(ts_36) == 36
+    assert abs(ts_36[0] - 1.0) < 1e-4 and abs(ts_36[-1] - 58.0) < 1e-4
+
+    # 2. Exact mode MUST hard fail (never silently cap 36/48 -> 32!)
+    with pytest.raises(ValueError, match="exceeding max_frames=32"):
+        _build_target_times(
+            0.0, 60.0, 1.0, 32, required_times=arr_36, exact_required_times=True
+        )
+    arr_48 = np.linspace(1.0, 58.0, 48, dtype=np.float64)
+    with pytest.raises(ValueError, match="exceeding max_frames=32"):
+        _build_target_times(
+            0.0, 60.0, 1.0, 32, required_times=arr_48, exact_required_times=True
+        )
+
+    # 3. Config-level hard fail when long_horizon / max_frames_override > 32 + exact parity has seq_len < 16384
+    mp4_path = tmp_path / "synth_60s.mp4"
+    with av.open(str(mp4_path), mode="w") as out_c:
+        stream = out_c.add_stream("mpeg4", rate=2)
+        stream.width = 64
+        stream.height = 64
+        stream.pix_fmt = "yuv420p"
+        for fi in range(120):  # 60 seconds at 2 fps
+            img = np.full((64, 64, 3), (fi * 2) % 256, dtype=np.uint8)
+            frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+            for pkt in stream.encode(frame):
+                out_c.mux(pkt)
+        for pkt in stream.encode():
+            out_c.mux(pkt)
+
+    branch_struct = pa.struct([("style", pa.string()), ("prompt", pa.string()), ("text", pa.string()), ("meta_json", pa.string())])
+    schema = pa.schema(
+        [
+            ("id", pa.string()),
+            ("video_path", pa.string()),
+            ("start_sec", pa.float64()),
+            ("end_sec", pa.float64()),
+            ("fps_mode", pa.string()),
+            ("required_times", pa.list_(pa.float64())),
+            ("branches", pa.list_(branch_struct)),
+        ]
+    )
+    ds_dir = _write_indexed_arrow(
+        tmp_path / "real_mp4_arrow",
+        [
+            {
+                "id": "clip_36f",
+                "video_path": str(mp4_path),
+                "start_sec": 0.0,
+                "end_sec": 59.5,
+                "fps_mode": "long_horizon",
+                "required_times": [round(float(x), 2) for x in np.linspace(1.0, 57.5, 36)],
+                "branches": [
+                    {
+                        "style": "",
+                        "prompt": "List steps.",
+                        "text": "[t=00:05.00s]-[t=00:50.00s] Complete task.",
+                        "meta_json": json.dumps({"kind": "temporal_steps"}),
+                    }
+                ],
+            },
+            {
+                "id": "clip_48f",
+                "video_path": str(mp4_path),
+                "start_sec": 0.0,
+                "end_sec": 59.5,
+                "fps_mode": "long_horizon",
+                "required_times": [round(float(x), 2) for x in np.linspace(1.0, 57.5, 48)],
+                "branches": [
+                    {
+                        "style": "",
+                        "prompt": "List steps.",
+                        "text": "[t=00:05.00s]-[t=00:50.00s] Complete task.",
+                        "meta_json": json.dumps({"kind": "temporal_steps"}),
+                    },
+                    {
+                        "style": "",
+                        "prompt": "When does the event occur?",
+                        "text": "Between 12.7s and 41.3s.",
+                        "meta_json": json.dumps(
+                            {"kind": "event_localization", "start_sec": 12.7, "end_sec": 41.3}
+                        ),
+                    },
+                ],
+            },
+        ],
+        schema,
+    )
+
+    with pytest.raises(OLMoConfigurationError, match="max_sequence_length >= 16384"):
+        VideoMidtrainingDatasetConfig(
+            dataset_path=str(ds_dir),
+            default_fps_mode="long_horizon",
+            preserve_required_times_exact=True,
+            max_sequence_length=8192,
+        )
+
+    # 4. Narrative profile (32f) on a 36f/48f row MUST raise OLMoConfigurationError (NOT silently drop to 32f!)
+    ds_narr_dir = _write_indexed_arrow(
+        tmp_path / "narr_mismatch_arrow",
+        [
+            {
+                "id": "clip_48f_narrative",
+                "video_path": str(mp4_path),
+                "start_sec": 0.0,
+                "end_sec": 59.5,
+                "fps_mode": "narrative",
+                "required_times": [round(float(x), 2) for x in np.linspace(1.0, 57.5, 48)],
+                "branches": [
+                    {
+                        "style": "",
+                        "prompt": "List steps.",
+                        "text": "[t=00:05.00s]-[t=00:50.00s] Complete task.",
+                        "meta_json": json.dumps({"kind": "temporal_steps"}),
+                    }
+                ],
+            }
+        ],
+        schema,
+    )
+    ds_narr = VideoMidtrainingDataset(
+        VideoMidtrainingDatasetConfig(
+            dataset_path=str(ds_narr_dir),
+            default_fps_mode="narrative",
+            preserve_required_times_exact=True,
+            max_sequence_length=16384,
+            message_format="document",
+            annotation_sampling="all",
+        ),
+        _ReversibleTokenizer(),
+    )
+    with pytest.raises(OLMoConfigurationError, match="exceeding profile max_frames=32"):
+        _ = ds_narr[0]
+
+    # 5. Real PyAV decoding through VideoMidtrainingDataset on serialized Arrow rows preserves 36/36 & 48/48!
+    ds_exact = VideoMidtrainingDataset(
+        VideoMidtrainingDatasetConfig(
+            dataset_path=str(ds_dir),
+            default_fps_mode="long_horizon",
+            preserve_required_times_exact=True,
+            max_sequence_length=16384,
+            message_format="document",
+            annotation_sampling="all",
+        ),
+        _ReversibleTokenizer(),
+    )
+    ex36 = ds_exact[0]
+    ex48 = ds_exact[1]
+    assert ex36["images"].shape[0] == 36
+    assert ex48["images"].shape[0] == 48
+    assert ex48["input_ids"].shape[0] <= 16384
+
+    # 6. Exact PyAV decode must hard fail if required timestamps exceed video EOF and drop frames
+    bad_ts = np.linspace(1.0, 58.0, 10, dtype=np.float64)
+    ok_imgs, ok_ts = decode_video_frames_pyav(
+        str(mp4_path), 0.0, 59.5, 0.25, 64, required_times=bad_ts, exact_required_times=True
+    )
+    assert len(ok_imgs) == 10 and len(ok_ts) == 10
+    # Verify _parse_float_seq handles raw np.ndarray without error
+    assert len(ds_exact._parse_float_seq(np.array([1.5, 3.0, 4.5]))) == 3

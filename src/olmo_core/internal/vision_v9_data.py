@@ -308,14 +308,20 @@ def build_stage1_v9_sources(
         frame_max_crops: int = 0,
         sampling: Optional[AnnotationSampling] = None,
         max_turns_per_doc: Optional[int] = None,
+        max_frames_override: Optional[int] = None,
+        preserve_required_times_exact: bool = False,
+        video_sequence_length: Optional[int] = None,
     ) -> VideoMidtrainingDatasetConfig:
         eff_sampling = _resolve_sampling(name, sampling)
+        eff_seq_len = video_sequence_length if video_sequence_length is not None else sequence_length
         return VideoMidtrainingDatasetConfig(
             dataset_path=_p(name),
             default_fps_mode=fps_mode,
+            max_frames_override=max_frames_override,
+            preserve_required_times_exact=preserve_required_times_exact,
             frame_max_crops=frame_max_crops,
             coord_format=coord_format,
-            max_sequence_length=sequence_length,
+            max_sequence_length=eff_seq_len,
             message_format=message_format,
             annotation_sampling=eff_sampling,
             max_turns_per_doc=max_turns_per_doc if eff_sampling == "documents" else None,

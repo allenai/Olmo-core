@@ -89,22 +89,41 @@ def _build_target_times(
     fps: float,
     max_frames: int,
     required_times: Optional[Sequence[float]] = None,
+    *,
+    exact_required_times: bool = False,
 ) -> List[float]:
     """Compute sorted absolute target timestamps in ``[t0, t1]``, prioritizing ``required_times``
-    (given clip-relative to ``t0``) so labelled frames are always decoded."""
+    (given clip-relative to ``t0``) so labelled/teacher frames are always decoded.
+
+    When ``exact_required_times=True`` and ``required_times`` are supplied, returns ONLY those
+    exact teacher-sampled timestamps (clamped to ``[t0, t1]``) and raises ``ValueError`` if their
+    count exceeds ``max_frames`` rather than silently dropping required teacher frames.
+    """
     clip_len = max(0.1, t1 - t0)
     n_uniform = max(2, min(int(max_frames), int(math.ceil(clip_len * fps)) + 1))
     uniform = np.linspace(t0, max(t0, t1 - 1e-3), n_uniform).tolist()
 
-    if not required_times:
+    if required_times is None or len(required_times) == 0:
         return uniform
 
-    # Convert clip-relative required times to clamped absolute times and deduplicate within 0.12s.
+    # Convert clip-relative required times to clamped absolute times.
+    # In exact teacher-parity mode, deduplicate only identical timestamps (< 1e-3 s) so dense
+    # teacher grids never silently merge frames; otherwise deduplicate within 0.12 s.
+    dedup_eps = 1e-3 if exact_required_times else 0.12
     req_abs: List[float] = []
     for r in sorted(float(x) for x in required_times):
         ab = min(max(t0 + r, t0), max(t0, t1 - 1e-3))
-        if not req_abs or abs(ab - req_abs[-1]) >= 0.12:
+        if not req_abs or abs(ab - req_abs[-1]) >= dedup_eps:
             req_abs.append(ab)
+
+    if exact_required_times:
+        if len(req_abs) > max_frames:
+            raise ValueError(
+                f"exact_required_times=True requires {len(req_abs)} unique teacher frames, "
+                f"exceeding max_frames={max_frames}; use fps_mode='long_horizon' or increase "
+                f"max_frames_override >= {len(req_abs)} and max_sequence_length >= 16384"
+            )
+        return req_abs
 
     if len(req_abs) >= max_frames:
         idxs = np.linspace(0, len(req_abs) - 1, max_frames).round().astype(int).tolist()
@@ -128,6 +147,8 @@ def decode_video_frames_pyav(
     max_frames: int,
     max_side: int = 512,
     required_times: Optional[Sequence[float]] = None,
+    *,
+    exact_required_times: bool = False,
 ) -> Tuple[List[Image.Image], List[float]]:
     """Seek-and-sample RGB PIL frames from a video clip using PyAV.
 
@@ -155,12 +176,17 @@ def decode_video_frames_pyav(
         t1 = float(end_sec) if end_sec > t0 else (dur if dur > t0 else t0 + 10.0)
         if dur > 0.0:
             if t0 >= dur - 1e-2:
-                raise ValueError(
-                    f"start_sec={t0:.2f} >= video duration={dur:.2f} for {video_path}"
-                )
+                raise ValueError(f"start_sec={t0:.2f} >= video duration={dur:.2f} for {video_path}")
             t1 = min(t1, dur)
 
-        targets = _build_target_times(t0, t1, fps, max_frames, required_times=required_times)
+        targets = _build_target_times(
+            t0,
+            t1,
+            fps,
+            max_frames,
+            required_times=required_times,
+            exact_required_times=exact_required_times,
+        )
 
         frames_out: List[Image.Image] = []
         ts_out: List[float] = []
@@ -220,6 +246,11 @@ def decode_video_frames_pyav(
 
         if not frames_out:
             raise ValueError(f"Decoded 0 frames from {video_path} [{t0:.2f}, {t1:.2f}]")
+        if exact_required_times and len(frames_out) < len(targets):
+            raise ValueError(
+                f"exact_required_times=True lost required teacher frames on {video_path}: "
+                f"decoded {len(frames_out)}/{len(targets)} requested timestamps"
+            )
         return frames_out, ts_out
 
 
@@ -234,6 +265,12 @@ class VideoMidtrainingDatasetConfig(Config):
     end_sec_column: str = "end_sec"
     fps_mode_column: str = "fps_mode"
     branches_column: str = "branches"
+    required_times_column: str = "required_times"
+    """Optional row column carrying clip-relative teacher-sampled frame timestamps (list of floats
+    or JSON float list). Also checks ``teacher_frame_times`` if present."""
+    preserve_required_times_exact: bool = False
+    """When ``True`` and a row/branch provides ``>= 2`` teacher-sampled ``required_times``, decode
+    ONLY those exact timestamps (subject to ``eff_max_frames``) without injecting extra filler frames."""
     style: Optional[str] = None
     default_fps_mode: str = "narrative"
     fps_override: Optional[float] = None
@@ -277,6 +314,18 @@ class VideoMidtrainingDatasetConfig(Config):
             raise OLMoConfigurationError(
                 f"max_frames_override must be >= 1, got {self.max_frames_override!r}"
             )
+        if self.preserve_required_times_exact:
+            configured_max_frames = (
+                self.max_frames_override
+                if self.max_frames_override is not None
+                else int(VIDEO_FPS_PROFILES[self.default_fps_mode]["max_frames"])
+            )
+            if configured_max_frames > 32 and self.max_sequence_length < 16384:
+                raise OLMoConfigurationError(
+                    f"preserve_required_times_exact=True with configured max_frames={configured_max_frames} "
+                    f"(default_fps_mode={self.default_fps_mode!r}, max_frames_override={self.max_frames_override!r}) "
+                    f"requires max_sequence_length >= 16384, got {self.max_sequence_length}"
+                )
 
     def build(
         self, tokenizer, *, frame_decoder: Optional[FrameDecoderFn] = None
@@ -359,8 +408,52 @@ class VideoMidtrainingDataset(EpochSeededExamples):
             return raw_meta
         return json.loads(raw_meta)
 
-    def _collect_required_times(self, raw_branches: Sequence[Dict[str, Any]]) -> List[float]:
+    def _parse_float_seq(self, val: Any) -> List[float]:
+        if val is None:
+            return []
+        if isinstance(val, str):
+            if not val.strip():
+                return []
+            val = json.loads(val)
+        if isinstance(val, np.ndarray):
+            return [float(x) for x in val.reshape(-1).tolist()]
+        if isinstance(val, (list, tuple)):
+            return [float(x) for x in val]
+        return []
+
+    def _collect_required_times(
+        self, row: Dict[str, Any], raw_branches: Sequence[Dict[str, Any]]
+    ) -> Tuple[List[float], bool]:
+        """Collect clip-relative required frame timestamps from row metadata and branches.
+
+        Returns ``(timestamps, has_teacher_grid)`` where ``has_teacher_grid`` is ``True`` when
+        explicit ``required_times`` / ``teacher_frame_times`` were supplied.
+        """
+        cfg = self.config
         req: List[float] = []
+        has_teacher_grid = False
+
+        for col in (cfg.required_times_column, "teacher_frame_times"):
+            if col and row.get(col) is not None:
+                parsed = self._parse_float_seq(row.get(col))
+                if parsed:
+                    req.extend(parsed)
+                    has_teacher_grid = True
+                    break
+
+        for b in raw_branches:
+            meta = self._parse_branch_meta(b)
+            if not meta:
+                continue
+            for key in ("required_times", "teacher_frame_times"):
+                if meta.get(key) is not None:
+                    parsed = self._parse_float_seq(meta.get(key))
+                    if parsed:
+                        req.extend(parsed)
+                        has_teacher_grid = True
+        if has_teacher_grid and cfg.preserve_required_times_exact:
+            return req, True
+
         for b in raw_branches:
             meta = self._parse_branch_meta(b)
             if not meta:
@@ -374,24 +467,32 @@ class VideoMidtrainingDataset(EpochSeededExamples):
                 we = float(meta.get("window_end", 1e9))
                 mboxes = meta.get("masklet_boxes") or ()
                 # Require the earliest non-empty masklet frame inside the caption window.
-                in_win = [float(mb["t"]) for mb in mboxes if ws - 0.15 <= float(mb["t"]) <= we + 0.15]
+                in_win = [
+                    float(mb["t"]) for mb in mboxes if ws - 0.15 <= float(mb["t"]) <= we + 0.15
+                ]
                 if in_win:
                     req.append(min(in_win))
                 elif mboxes:
                     req.append(float(mboxes[0]["t"]))
-        return req
+            elif kind in ("temporal_steps", "event_localization", "state_changes"):
+                for tkey in ("start_sec", "end_sec", "t_before", "t_after"):
+                    if meta.get(tkey) is not None:
+                        req.append(float(meta[tkey]))
+                for st in meta.get("intervals") or ():
+                    if isinstance(st, dict):
+                        for tkey in ("start_sec", "end_sec", "t_before", "t_after"):
+                            if st.get(tkey) is not None:
+                                req.append(float(st[tkey]))
+        return req, has_teacher_grid
 
-    def _budget_max_frames(
-        self, max_frames: int, raw_branches: Sequence[Dict[str, Any]]
-    ) -> int:
+    def _budget_max_frames(self, max_frames: int, raw_branches: Sequence[Dict[str, Any]]) -> int:
         cfg = self.config
         # Overview-only frame: 198 image tokens + ~8 timestamp tokens = ~206 tokens/frame.
         # 1 high-res tile + overview: 410 image tokens + ~8 timestamp tokens = ~418 tokens/frame.
         tokens_per_frame = 208 if cfg.frame_max_crops == 0 else 420
         # Estimate text token budget so frames + text fit inside max_sequence_length.
         text_chars = sum(
-            len(str(b.get("prompt") or "")) + len(str(b.get("text") or ""))
-            for b in raw_branches
+            len(str(b.get("prompt") or "")) + len(str(b.get("text") or "")) for b in raw_branches
         )
         # Account for structured point events when text is rendered at load time.
         for b in raw_branches:
@@ -408,15 +509,43 @@ class VideoMidtrainingDataset(EpochSeededExamples):
         cfg = self.config
         fps, max_frames = self._resolve_profile(row)
         eff_max_frames = self._budget_max_frames(max_frames, raw_branches)
-        req_times = self._collect_required_times(raw_branches)
+        req_times, has_teacher_grid = self._collect_required_times(row, raw_branches)
         vpath = str(row.get(cfg.video_path_column) or "").strip()
         if not vpath:
             raise ValueError("row has empty video_path")
         start_sec = float(row.get(cfg.start_sec_column) or 0.0)
         end_sec = float(row.get(cfg.end_sec_column) or 0.0)
         if req_times:
+            exact_req = cfg.preserve_required_times_exact and has_teacher_grid
+            # Count unique required timestamps that must survive decoding.
+            n_req_unique = len({round(float(x), 3) for x in req_times})
+            if exact_req:
+                if n_req_unique > max_frames:
+                    raise OLMoConfigurationError(
+                        f"Video {vpath} requires {n_req_unique} exact teacher frames, exceeding "
+                        f"profile max_frames={max_frames} (row fps_mode={row.get(cfg.fps_mode_column)!r}, "
+                        f"default_fps_mode={cfg.default_fps_mode!r}, max_frames_override={cfg.max_frames_override!r}). "
+                        f"Set row fps_mode='long_horizon' or max_frames_override >= {n_req_unique}."
+                    )
+                if n_req_unique > eff_max_frames:
+                    raise OLMoConfigurationError(
+                        f"Video {vpath} requires {n_req_unique} exact teacher frames, exceeding "
+                        f"sequence-budgeted eff_max_frames={eff_max_frames} at "
+                        f"max_sequence_length={cfg.max_sequence_length}. "
+                        f"Increase max_sequence_length >= 16384 for long-horizon teacher frame parity."
+                    )
+            elif has_teacher_grid and n_req_unique > eff_max_frames and self._warned < 5:
+                self._warned += 1
+                log.warning(
+                    "Video %s requires %d teacher frames but max_sequence_length=%d budgets only %d "
+                    "frames (increase max_sequence_length >= 16384 for 48-frame long-horizon parity).",
+                    vpath,
+                    n_req_unique,
+                    cfg.max_sequence_length,
+                    eff_max_frames,
+                )
             try:
-                return self._frame_decoder(
+                frames, ts = self._frame_decoder(
                     vpath,
                     start_sec,
                     end_sec,
@@ -424,12 +553,29 @@ class VideoMidtrainingDataset(EpochSeededExamples):
                     eff_max_frames,
                     cfg.frame_max_side,
                     required_times=req_times,
+                    exact_required_times=exact_req,
                 )
             except TypeError:
-                # Backward compatibility for simple mock decoders in tests that take 6 positional args.
-                return self._frame_decoder(
-                    vpath, start_sec, end_sec, fps, eff_max_frames, cfg.frame_max_side
+                try:
+                    frames, ts = self._frame_decoder(
+                        vpath,
+                        start_sec,
+                        end_sec,
+                        fps,
+                        eff_max_frames,
+                        cfg.frame_max_side,
+                        required_times=req_times,
+                    )
+                except TypeError:
+                    # Backward compatibility for simple mock decoders in tests that take 6 positional args.
+                    frames, ts = self._frame_decoder(
+                        vpath, start_sec, end_sec, fps, eff_max_frames, cfg.frame_max_side
+                    )
+            if exact_req and len(frames) < n_req_unique:
+                raise ValueError(
+                    f"Video {vpath} decoded only {len(frames)}/{n_req_unique} exact teacher frames"
                 )
+            return frames, ts
         return self._frame_decoder(
             vpath, start_sec, end_sec, fps, eff_max_frames, cfg.frame_max_side
         )
