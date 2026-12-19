@@ -35,13 +35,15 @@ WORKSPACE = "ai2/olmo3p5-training"
 HOLMES_IMAGE = "akshitab/olmo-core-tch2130cu130-fa4-rma-2026-09-11"
 JUPITER_IMAGE = "akshitab/olmo-core-tch2130cu129-sm80-2026-09-11"
 
+PLATEAU_S = float(os.environ.get("POWER_CALIB_PLATEAU_S", "300.0"))
+
 STAGES = [
-    ("duty_0_pre", 0.00, 120.0),
-    ("duty_25", 0.25, 90.0),
-    ("duty_50", 0.50, 90.0),
-    ("duty_75", 0.75, 90.0),
-    ("duty_100", 1.00, 120.0),
-    ("duty_0_post", 0.00, 120.0),
+    ("duty_0_pre", 0.00, PLATEAU_S),
+    ("duty_25", 0.25, PLATEAU_S),
+    ("duty_50", 0.50, PLATEAU_S),
+    ("duty_75", 0.75, PLATEAU_S),
+    ("duty_100", 1.00, PLATEAU_S),
+    ("duty_0_post", 0.00, PLATEAU_S),
 ]
 
 
@@ -89,7 +91,7 @@ def _run_staircase(run_name: str) -> None:
 
     props = torch.cuda.get_device_properties(device)
     meta = {
-        "schema_version": 6,
+        "schema_version": 7,
         "telemetry_mode": os.environ.get("POWER_TELEMETRY_MODE", "tier1"),
         "rank": rank,
         "local_rank": local_rank,
@@ -195,7 +197,7 @@ def _run_staircase(run_name: str) -> None:
     dist.barrier()
     if local_rank == 0 and os.environ.get("POWER_POC_SIDECAR", "1") != "0":
         (host_dir / "STOP").write_text(str(time.time_ns()))
-        deadline = time.monotonic() + 120.0
+        deadline = time.monotonic() + 300.0
         while time.monotonic() < deadline and not (host_dir / "DONE").exists():
             time.sleep(1.0)
     dist.destroy_process_group()
@@ -226,7 +228,7 @@ def _launch(run_name: str, cluster: str, follow: bool = False) -> None:
         clusters=[cluster],
         shared_filesystem=True,
         priority="urgent",
-        preemptible=True,
+        preemptible=False,
         min_runtime="1h",
         host_networking=True,
         weka_buckets=[
@@ -235,9 +237,10 @@ def _launch(run_name: str, cluster: str, follow: bool = False) -> None:
         ],
         env_vars=[
             BeakerEnvVar(name="OMP_NUM_THREADS", value="8"),
+            BeakerEnvVar(name="POWER_CALIB_PLATEAU_S", value=str(PLATEAU_S)),
         ],
     )
-    configure_launch_telemetry(launch, telemetry_dir, mode="tier1")
+    configure_launch_telemetry(launch, telemetry_dir, mode="tier1", exclude_broken_bmc=True)
     launch.launch(follow=follow)
 
 

@@ -61,11 +61,16 @@ set -e
 
 echo "[fault_run] replica=${REPLICA_RANK} Phase 1 exited with rc=${P1_RC}"
 
-# Record clean idle-gap marker on each node's rank-0 timeline file (local rank 0 = replica_rank*8).
+# Record clean idle-gap marker on each node's lowest actual rank timeline file.
 HOST_DIR="${HOST_DIR}" P1_RC="${P1_RC}" python -c '
-import json, os, time
-rank = int(os.environ.get("BEAKER_REPLICA_RANK", "0")) * 8
-path = os.path.join(os.environ["HOST_DIR"], "timeline", f"rank{rank}.jsonl")
+import glob, json, os, re, time
+tl_dir = os.path.join(os.environ["HOST_DIR"], "timeline")
+cands = sorted(
+    (int(m.group(1)), p)
+    for p in glob.glob(os.path.join(tl_dir, "rank*.jsonl"))
+    if (m := re.search(r"rank(\d+)\.jsonl$", p))
+)
+path = cands[0][1] if cands else os.path.join(tl_dir, f"rank{int(os.environ.get(\"BEAKER_REPLICA_RANK\", \"0\")) * 8}.jsonl")
 rc = os.environ.get("P1_RC", "?")
 row = {
     "step": 14,
@@ -91,9 +96,14 @@ echo "[fault_run] replica=${REPLICA_RANK} sleeping 90s to capture load-shed clif
 sleep 90
 
 HOST_DIR="${HOST_DIR}" python -c '
-import json, os, time
-rank = int(os.environ.get("BEAKER_REPLICA_RANK", "0")) * 8
-path = os.path.join(os.environ["HOST_DIR"], "timeline", f"rank{rank}.jsonl")
+import glob, json, os, re, time
+tl_dir = os.path.join(os.environ["HOST_DIR"], "timeline")
+cands = sorted(
+    (int(m.group(1)), p)
+    for p in glob.glob(os.path.join(tl_dir, "rank*.jsonl"))
+    if (m := re.search(r"rank(\d+)\.jsonl$", p))
+)
+path = cands[0][1] if cands else os.path.join(tl_dir, f"rank{int(os.environ.get(\"BEAKER_REPLICA_RANK\", \"0\")) * 8}.jsonl")
 row = {
     "step": 8,
     "event": "fault_restart_start",
@@ -122,10 +132,13 @@ torchrun \
 
 echo "[fault_run] replica=${REPLICA_RANK} Phase 2 finished cleanly; signalling power_sampler STOP"
 date +%s%N > "${HOST_DIR}/STOP"
-for _ in $(seq 1 120); do
+for _ in $(seq 1 300); do
     if [[ -f "${HOST_DIR}/DONE" ]]; then
         break
     fi
     sleep 1
 done
+if [[ "${REPLICA_RANK}" == "0" && "${POWER_TELEMETRY_CLEANUP_CKPTS:-1}" != "0" ]]; then
+    rm -rf "${RUN_DIR}"/checkpoints/step* "${RUN_DIR}"/checkpoints/latest* "${RUN_DIR}/work"
+fi
 echo "[fault_run] replica=${REPLICA_RANK} DONE."

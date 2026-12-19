@@ -29,7 +29,10 @@ import logging
 import os
 import pickle
 import queue
+import shutil
 import socket
+import statistics
+import subprocess
 import threading
 import time
 from collections import deque
@@ -61,8 +64,61 @@ FR_RANKS_ENV = "POWER_TELEMETRY_FR_RANKS"
 FR_BUFFER_SIZE_ENV = "POWER_TELEMETRY_FR_BUFFER_SIZE"
 FAULT_STEP_ENV = "POWER_TELEMETRY_FAULT_STEP"
 FAULT_RANK_ENV = "POWER_TELEMETRY_FAULT_RANK"
+CLEANUP_CKPTS_ENV = "POWER_TELEMETRY_CLEANUP_CKPTS"
+EXCLUDE_BROKEN_BMC_ENV = "POWER_TELEMETRY_EXCLUDE_BROKEN_BMC"
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
+
+# Holmes nodes observed with frozen/unresponsive BMC DCMI power telemetry.
+HOLMES_BROKEN_BMC_HOSTS: tuple[str, ...] = (
+    "holmes-cs-aus-506.reviz.ai2.in",
+    "holmes-cs-aus-526.reviz.ai2.in",
+    "holmes-cs-aus-533.reviz.ai2.in",
+    "holmes-cs-aus-548.reviz.ai2.in",
+)
+
+
+def resolve_healthy_holmes_hostnames(
+    exclude: tuple[str, ...] = HOLMES_BROKEN_BMC_HOSTS,
+) -> Optional[list[str]]:
+    """Query Beaker for uncordoned Holmes hosts excluding known broken-BMC nodes."""
+    try:
+        out = subprocess.check_output(
+            ["beaker", "cluster", "nodes", "ai2/holmes", "--format", "json"],
+            text=True,
+            timeout=15,
+        )
+        nodes = json.loads(out)
+        bad = set(exclude)
+        healthy = [
+            n["hostname"]
+            for n in nodes
+            if isinstance(n, dict)
+            and n.get("hostname")
+            and not n.get("cordoned")
+            and n["hostname"] not in bad
+        ]
+        return healthy if healthy else None
+    except Exception as e:  # noqa: BLE001
+        log.warning("Could not query healthy Holmes hostnames via beaker CLI: %r", e)
+        return None
+
+
+def _git_sha_best_effort() -> Optional[str]:
+    for k in ("GANTRY_GIT_COMMIT", "BEAKER_GIT_COMMIT", "GIT_COMMIT"):
+        v = os.environ.get(k)
+        if v:
+            return v.strip()
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(Path(__file__).resolve().parent),
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        ).strip()
+    except Exception:  # noqa: BLE001
+        return None
 
 _DTYPE_BYTES = {
     "Bool": 1,
@@ -449,6 +505,12 @@ def _collect_run_metadata(trainer: Any, extra_meta: dict[str, Any]) -> dict[str,
     top_k = None
     n_layers = None
     d_model = None
+    vocab_size = None
+    tie_word_embeddings = None
+    n_heads = None
+    n_kv_heads = None
+    head_dim = None
+    intermediate_size = None
     compile_enabled = None
     for m in unwrapped:
         if m is None:
@@ -457,6 +519,10 @@ def _collect_run_metadata(trainer: Any, extra_meta: dict[str, Any]) -> dict[str,
             d_model = getattr(m, "d_model", None)
         if n_layers is None:
             n_layers = getattr(m, "n_layers", None)
+        if vocab_size is None:
+            vocab_size = getattr(m, "vocab_size", None)
+        if tie_word_embeddings is None:
+            tie_word_embeddings = getattr(m, "tie_word_embeddings", None)
         if compile_enabled is None:
             compile_enabled = getattr(m, "compile_enabled", None)
         lm_head = getattr(m, "lm_head", None)
@@ -477,11 +543,22 @@ def _collect_run_metadata(trainer: Any, extra_meta: dict[str, Any]) -> dict[str,
                         num_experts = getattr(router, "num_experts", None)
                     if top_k is None:
                         top_k = getattr(router, "top_k", None)
+                ff = getattr(blk, "feed_forward", None)
+                if ff is not None and intermediate_size is None:
+                    w1 = getattr(ff, "w1", None)
+                    if w1 is not None and hasattr(w1, "weight"):
+                        intermediate_size = int(w1.weight.shape[0])
                 attn = getattr(blk, "attention", None)
-                if attn is not None and attn_backend is None:
-                    be = getattr(attn, "backend", None)
-                    attn_backend = type(be).__name__ if be is not None else None
-                if attn_backend is not None and (ep_path is not None or num_experts is None):
+                if attn is not None:
+                    if attn_backend is None:
+                        be = getattr(attn, "backend", None)
+                        if be is not None:
+                            attn_backend = type(be).__name__
+                    if n_heads is None and hasattr(attn, "n_heads") and hasattr(attn, "n_kv_heads"):
+                        n_heads = getattr(attn, "n_heads", None)
+                        n_kv_heads = getattr(attn, "n_kv_heads", None)
+                        head_dim = getattr(attn, "head_dim", None)
+                if attn_backend is not None and n_heads is not None and (ep_path is not None or num_experts is None):
                     break
 
     ckpt_cb = None
@@ -561,14 +638,109 @@ def _collect_run_metadata(trainer: Any, extra_meta: dict[str, Any]) -> dict[str,
         "attn_backend": attn_backend,
         "d_model": d_model,
         "n_layers": n_layers,
+        "vocab_size": vocab_size,
+        "tie_word_embeddings": tie_word_embeddings,
+        "n_heads": n_heads,
+        "n_kv_heads": n_kv_heads,
+        "head_dim": head_dim,
+        "intermediate_size": intermediate_size,
         "num_experts": num_experts,
         "top_k": top_k,
+        "git_sha": _git_sha_best_effort(),
+        "beaker_experiment_id": os.environ.get("BEAKER_EXPERIMENT_ID"),
+        "beaker_image": os.environ.get("BEAKER_IMAGE"),
         "nccl_trace_buffer_size": os.environ.get("TORCH_FR_BUFFER_SIZE")
         or os.environ.get("TORCH_NCCL_TRACE_BUFFER_SIZE"),
         "nccl_enable_timing": os.environ.get("TORCH_NCCL_ENABLE_TIMING"),
     }
     meta.update(extra_meta)
     return meta
+
+
+@dataclass
+class TuneStatsCallback(Callback):
+    """
+    Lightweight throughput & VRAM tuning callback for short (e.g. 20-step) optimization sweeps.
+
+    Skips ``warmup_steps`` (default 5, covering ``torch.compile`` & allocator stabilization),
+    resets CUDA peak memory stats after step ``warmup_steps``, and prints a single
+    machine-parseable ``TUNE_SUMMARY {...}`` JSON line on rank 0 at ``post_train``.
+    """
+
+    warmup_steps: int = 5
+    active_params: int = 0
+    model_label: str = ""
+
+    _step_times_s = None
+    _last_step_t = None
+
+    def pre_train(self):
+        self._step_times_s = []
+        self._last_step_t = None
+
+    def post_step(self):
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        now = time.perf_counter()
+        if self.step == self.warmup_steps:
+            self._last_step_t = now
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
+        elif self.step > self.warmup_steps and self._last_step_t is not None:
+            self._step_times_s.append(now - self._last_step_t)
+            self._last_step_t = now
+
+    def post_train(self):
+        if get_rank() != 0 or not self._step_times_s:
+            return
+        ts = sorted(self._step_times_s)
+        med_s = statistics.median(ts)
+        p10_s = ts[max(0, int(0.1 * (len(ts) - 1)))]
+        p90_s = ts[min(len(ts) - 1, int(0.9 * (len(ts) - 1)))]
+        world_size = get_world_size() if is_distributed() else 1
+        gb_tok = int(getattr(self.trainer, "global_batch_size", 0) or 0)
+        tps_gpu = (gb_tok / world_size / med_s) if med_s > 0 else 0.0
+        peak_alloc_gb = (
+            torch.cuda.max_memory_allocated() / (1024**3) if torch.cuda.is_available() else 0.0
+        )
+        peak_res_gb = (
+            torch.cuda.max_memory_reserved() / (1024**3) if torch.cuda.is_available() else 0.0
+        )
+        total_vram_gb = (
+            torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024**3)
+            if torch.cuda.is_available()
+            else 0.0
+        )
+        gpu_name = (
+            torch.cuda.get_device_properties(torch.cuda.current_device()).name
+            if torch.cuda.is_available()
+            else "cpu"
+        )
+        # Approximate BF16/FP8 dense FLOPs (6 * N_active * tokens/s/GPU).
+        peak_tflops = 2250.0 if "B300" in gpu_name else (989.0 if "H100" in gpu_name else 1000.0)
+        est_tflops_gpu = (6.0 * self.active_params * tps_gpu) / 1e12 if self.active_params > 0 else 0.0
+        summary = {
+            "model": self.model_label,
+            "gpu": gpu_name,
+            "world_size": world_size,
+            "warmup_steps": self.warmup_steps,
+            "measured_steps": len(ts),
+            "global_batch_tokens": gb_tok,
+            "median_step_s": round(med_s, 4),
+            "p10_step_s": round(p10_s, 4),
+            "p90_step_s": round(p90_s, 4),
+            "tps_per_gpu": round(tps_gpu, 1),
+            "est_tflops_per_gpu": round(est_tflops_gpu, 1),
+            "est_mfu_bf16_pct": round(100.0 * est_tflops_gpu / peak_tflops, 2) if est_tflops_gpu else 0.0,
+            "peak_alloc_gib": round(peak_alloc_gb, 2),
+            "peak_reserved_gib": round(peak_res_gb, 2),
+            "total_vram_gib": round(total_vram_gb, 2),
+            "vram_alloc_pct": round(100.0 * peak_alloc_gb / total_vram_gb, 1) if total_vram_gb else 0.0,
+            "vram_reserved_pct": round(100.0 * peak_res_gb / total_vram_gb, 1) if total_vram_gb else 0.0,
+            "steps_for_60min": int(round(3600.0 / med_s)) if med_s > 0 else 0,
+            "steps_for_28min": int(round(1680.0 / med_s)) if med_s > 0 else 0,
+        }
+        print(f"TUNE_SUMMARY {json.dumps(summary, sort_keys=True)}", flush=True)
 
 
 @dataclass
@@ -583,7 +755,7 @@ class PowerTimelineCallback(Callback):
     priority: ClassVar[int] = 10
 
     flush_interval: int = 10
-    sampler_wait_s: float = 120.0
+    sampler_wait_s: float = 300.0
     fr_interval: int = 10
     fr_ranks: str = "all"
     extra_metadata_json: str = "{}"
@@ -653,7 +825,7 @@ class PowerTimelineCallback(Callback):
         ):
             # Controlled mid-step worker fault injection for emergency load-shed testing.
             self._resolve(block=False)
-            self._flush()
+            self._flush(include_pending=True)
             if self._path is not None:
                 fault_row = {
                     "step": self.step,
@@ -712,7 +884,7 @@ class PowerTimelineCallback(Callback):
             # Prepend unresolved events ahead of anything recorded concurrently.
             self._pending = still_pending + self._pending
 
-    def _flush(self):
+    def _flush(self, include_pending: bool = False):
         if self._rows is None or self._pending is None:
             return
         if self._path is None:
@@ -720,9 +892,13 @@ class PowerTimelineCallback(Callback):
                 self._rows = []
             return
         with self._lock:
-            pending_ids = {id(row) for row, *_ in self._pending}
-            done = [r for r in self._rows if id(r) not in pending_ids]
-            self._rows = [r for r in self._rows if id(r) in pending_ids]
+            if include_pending:
+                done = list(self._rows)
+                self._rows = []
+            else:
+                pending_ids = {id(row) for row, *_ in self._pending}
+                done = [r for r in self._rows if id(r) not in pending_ids]
+                self._rows = [r for r in self._rows if id(r) in pending_ids]
         if not done:
             return
         with open(self._path, "a") as f:
@@ -1359,6 +1535,38 @@ class PowerTimelineCallback(Callback):
 
         self._install_hooks()
 
+        # Pre-allocate reusable pinned, MADV_NOHUGEPAGE CPU staging buffers for OLMoDDP async
+        # checkpointing before step 1 so stale Linux page cache is reclaimed during startup instead
+        # of mid-training.
+        if os.environ.get("POWER_PREALLOC_CKPT_BUF", "1") != "0":
+            tm = getattr(self.trainer, "train_module", None)
+            ckpt_cb = next(
+                (
+                    cb
+                    for cb in getattr(self.trainer, "callbacks", {}).values()
+                    if isinstance(cb, CheckpointerCallback)
+                ),
+                None,
+            )
+            optim = getattr(tm, "optim", None)
+            if (
+                ckpt_cb is not None
+                and ckpt_cb.enabled
+                and ckpt_cb.save_async
+                and optim is not None
+                and hasattr(optim, "preallocate_cpu_staging_buffers")
+            ):
+                t0_pa = time.perf_counter()
+                nbytes = optim.preallocate_cpu_staging_buffers()
+                if is_distributed():
+                    dist.barrier()
+                if get_rank() == 0:
+                    log.info(
+                        "Pre-allocated async checkpoint CPU staging buffers: %.2f GiB/rank in %.2fs",
+                        nbytes / (1024**3),
+                        time.perf_counter() - t0_pa,
+                    )
+
         try:
             extra_meta = json.loads(self.extra_metadata_json) if self.extra_metadata_json else {}
         except json.JSONDecodeError:
@@ -1413,7 +1621,7 @@ class PowerTimelineCallback(Callback):
             self._flush()
 
     def post_checkpoint_saved(self, path):
-        self._mark("checkpoint_saved", path=str(path))
+        self._mark("checkpoint_saved", label=Path(str(path)).name)
 
     def log_metrics(self, step: int, metrics: dict[str, float]):
         """
@@ -1493,7 +1701,50 @@ class PowerTimelineCallback(Callback):
                 deadline = time.monotonic() + self.sampler_wait_s
                 while time.monotonic() < deadline and not (host_dir / "DONE").exists():
                     time.sleep(1.0)
+
+        # Clean up ephemeral model checkpoints & work dir AFTER power_sampler writes DONE
+        # so Weka deletion traffic never perturbs training or post-run cooldown telemetry.
+        if (
+            wait_for_sampler
+            and get_rank() == 0
+            and self._fault_step == 0
+            and os.environ.get(CLEANUP_CKPTS_ENV, "1") != "0"
+        ):
+            self._cleanup_ephemeral_artifacts()
+
         self._pending, self._rows = None, None
+
+    def _cleanup_ephemeral_artifacts(self):
+        save_folder = getattr(self.trainer, "save_folder", None)
+        work_dir = getattr(self.trainer, "work_dir", None)
+        removed = []
+        if save_folder:
+            sf = Path(str(save_folder))
+            if sf.is_dir():
+                for child in sorted(sf.iterdir()):
+                    # Preserve profiler traces; remove checkpoint step dirs & tmp files.
+                    if child.name == "profiler":
+                        continue
+                    if child.name.startswith(("step", "latest", "tmp")) or child.is_symlink():
+                        try:
+                            if child.is_dir() and not child.is_symlink():
+                                shutil.rmtree(child, ignore_errors=True)
+                            else:
+                                child.unlink(missing_ok=True)
+                            removed.append(str(child.name))
+                        except Exception as e:  # noqa: BLE001
+                            log.warning("Failed to remove checkpoint artifact %s: %r", child, e)
+        if work_dir:
+            wd = Path(str(work_dir))
+            # Only clean per-run work dirs (never a shared dataset-cache dir).
+            if wd.is_dir() and wd.name == "work":
+                try:
+                    shutil.rmtree(wd, ignore_errors=True)
+                    removed.append("work")
+                except Exception as e:  # noqa: BLE001
+                    log.warning("Failed to remove work_dir %s: %r", wd, e)
+        if removed:
+            log.info("Post-DONE ephemeral artifact cleanup removed: %s", ", ".join(removed))
 
 
 # ----------------------------------------------------------------------
@@ -1511,12 +1762,13 @@ def sampler_post_setup_cmd(
     ``power_sampler.py`` in the background before ``torchrun`` starts.
     """
     host_dir = f"{telemetry_dir}/${{BEAKER_NODE_HOSTNAME:-$(hostname)}}"
+    default_flags = "--flush-s 60 --cooldown-s 120 --max-hours 12"
     extra_flag = f" {sampler_extra_args.strip()}" if sampler_extra_args.strip() else ""
     sampler = (
-        "pip install -q -U nvidia-ml-py && "
+        '(python -c "import pynvml" 2>/dev/null || pip install -q "nvidia-ml-py>=12.560") && '
         f'mkdir -p "{host_dir}" && '
         "(nohup setsid python src/scripts/telemetry/power_sampler.py "
-        f'--out-dir "{host_dir}"{extra_flag} > "{host_dir}/sampler.log" 2>&1 &) && '
+        f'--out-dir "{host_dir}" {default_flags}{extra_flag} > "{host_dir}/sampler.log" 2>&1 &) && '
         f'sleep 10 && tail -n 5 "{host_dir}/sampler.log"'
     )
     if extra_post_setup:
@@ -1532,9 +1784,10 @@ def configure_launch_telemetry(
     fr_buffer_size: int = 16384,
     fr_interval: int = 10,
     fr_ranks: str = "all",
+    exclude_broken_bmc: Optional[bool] = None,
 ) -> None:
     """
-    Wire Schema 5 sidecar + Flight Recorder environment variables onto a :class:`BeakerLaunchConfig`.
+    Wire Schema 7 sidecar + Flight Recorder environment variables onto a :class:`BeakerLaunchConfig`.
     Preserves any existing ``launch.post_setup`` (e.g. ``olmo-ddp``'s ``symm_mem_vdev2d_ext`` build).
     """
     resolved_mode = (mode or telemetry_mode()).strip().lower()
@@ -1543,6 +1796,10 @@ def configure_launch_telemetry(
     env[TELEMETRY_DIR_ENV] = BeakerEnvVar(name=TELEMETRY_DIR_ENV, value=telemetry_dir)
     env[TELEMETRY_MODE_ENV] = BeakerEnvVar(name=TELEMETRY_MODE_ENV, value=resolved_mode)
     env[SIDECAR_ENV] = BeakerEnvVar(name=SIDECAR_ENV, value="1" if sidecar else "0")
+    if CLEANUP_CKPTS_ENV in os.environ:
+        env[CLEANUP_CKPTS_ENV] = BeakerEnvVar(
+            name=CLEANUP_CKPTS_ENV, value=os.environ[CLEANUP_CKPTS_ENV]
+        )
     env[FR_INTERVAL_ENV] = BeakerEnvVar(
         name=FR_INTERVAL_ENV, value=os.environ.get(FR_INTERVAL_ENV, str(fr_interval))
     )
@@ -1566,6 +1823,20 @@ def configure_launch_telemetry(
         env.pop("TORCH_NCCL_TRACE_BUFFER_SIZE", None)
         env.pop("TORCH_NCCL_ENABLE_TIMING", None)
     launch.env_vars = list(env.values())
+
+    # Optionally pin Holmes jobs away from the 4 hosts with frozen/unresponsive BMCs.
+    should_exclude = (
+        exclude_broken_bmc
+        if exclude_broken_bmc is not None
+        else (os.environ.get(EXCLUDE_BROKEN_BMC_ENV, "0") == "1")
+    )
+    is_holmes = any("holmes" in c.lower() for c in (launch.clusters or []))
+    if should_exclude and is_holmes and not launch.hostnames:
+        healthy = resolve_healthy_holmes_hostnames()
+        if healthy:
+            launch.hostnames = healthy
+            log.info("Pinned Holmes job to %d healthy-BMC hosts.", len(healthy))
+
     if sidecar:
         extra_args = os.environ.get(SAMPLER_EXTRA_ARGS_ENV, "")
         launch.post_setup = sampler_post_setup_cmd(telemetry_dir, launch.post_setup, extra_args)

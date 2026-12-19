@@ -29,6 +29,7 @@ if _SCRIPT_DIR not in sys.path:
 
 from timeline_callback import (
     PowerTimelineCallback,
+    TuneStatsCallback,
     configure_launch_telemetry,
     telemetry_mode,
 )
@@ -116,8 +117,11 @@ VARLEN_ENV = "POWER_32B_VARLEN"
 TP_DEGREE_ENV = "POWER_32B_TP_DEGREE"
 RESUME_ENV = "POWER_32B_RESUME"
 SIDECAR_ENV = "POWER_32B_SIDECAR"
+TUNE_MODE_ENV = "POWER_32B_TUNE_MODE"
+MIN_RUNTIME_ENV = "POWER_32B_MIN_RUNTIME"
 
 MODEL_NAME = os.environ.get(MODEL_ENV, "olmo3_32b").strip().lower()
+TUNE_MODE = os.environ.get(TUNE_MODE_ENV, "0") == "1"
 VARLEN_MODE = os.environ.get(VARLEN_ENV, "none").strip().lower()
 if VARLEN_MODE in ("1", "true"):
     VARLEN_MODE = "vsl"
@@ -125,32 +129,33 @@ elif VARLEN_MODE in ("0", "false", ""):
     VARLEN_MODE = "none"
 
 NUM_NODES = int(os.environ.get(NUM_NODES_ENV, "4"))
-MAX_STEPS = int(os.environ.get(MAX_STEPS_ENV, "100"))
+MAX_STEPS = int(os.environ.get(MAX_STEPS_ENV, "20" if TUNE_MODE else "100"))
 SAVE_INTERVAL = int(os.environ.get(SAVE_INTERVAL_ENV, "40"))
 SAVE_ASYNC = os.environ.get(SAVE_ASYNC_ENV, "1") == "1"
-NO_CHECKPOINTS = os.environ.get(NO_CHECKPOINTS_ENV, "0") == "1"
-EVAL_INTERVAL = int(os.environ.get(EVAL_INTERVAL_ENV, "0"))
+NO_CHECKPOINTS = True if TUNE_MODE else (os.environ.get(NO_CHECKPOINTS_ENV, "0") == "1")
+EVAL_INTERVAL = 0 if TUNE_MODE else int(os.environ.get(EVAL_INTERVAL_ENV, "0"))
 EVAL_BATCHES = int(os.environ.get(EVAL_BATCHES_ENV, "6"))
 FP8_MODE = os.environ.get(FP8_ENV, "none").strip().lower()
 OPTIM_NAME = os.environ.get(OPTIM_ENV, "adamw").strip().lower()
 CP_DEGREE = int(os.environ.get(CP_DEGREE_ENV, "1"))
 TP_DEGREE = int(os.environ.get(TP_DEGREE_ENV, "1"))
 SEQUENCE_LENGTH = int(os.environ.get(SEQ_LEN_ENV, "65536" if CP_DEGREE > 1 else "8192"))
-AC_BUDGET = float(os.environ.get(AC_BUDGET_ENV, "0.3" if CP_DEGREE > 1 else "0.5"))
+AC_BUDGET = float(os.environ.get(AC_BUDGET_ENV, "0.3" if (CP_DEGREE > 1 or SEQUENCE_LENGTH >= 65536) else "0.5"))
 DP_WORLD_SIZE = (NUM_NODES * 8) // (CP_DEGREE * TP_DEGREE)
 SHARD_DEGREE = int(os.environ.get(SHARD_DEGREE_ENV, str(min(32, DP_WORLD_SIZE))))
 ATTN_BACKEND = os.environ.get(ATTN_BACKEND_ENV, "flash_4").strip().lower()
 LOSS_IMPL = os.environ.get(LOSS_IMPL_ENV, "default").strip().lower()
-PROFILER_ENABLED = os.environ.get(PROFILER_ENV, "1") != "0"
-WANDB_ENABLED = os.environ.get(WANDB_ENV, "0") != "0"
+PROFILER_ENABLED = False if TUNE_MODE else (os.environ.get(PROFILER_ENV, "1") != "0")
+WANDB_ENABLED = False if TUNE_MODE else (os.environ.get(WANDB_ENV, "0") != "0")
 RESUME_ENABLED = os.environ.get(RESUME_ENV, "0") == "1"
-SIDECAR_ENABLED = os.environ.get(SIDECAR_ENV, "1") != "0"
+SIDECAR_ENABLED = False if TUNE_MODE else (os.environ.get(SIDECAR_ENV, "1") != "0")
+MIN_RUNTIME = os.environ.get(MIN_RUNTIME_ENV, "30m" if TUNE_MODE else "2h")
 
-# Default ~2M tokens/step on 4N (256 x 8k or 32 x 64k -> 8 seqs/DP rank, 4 MBs on B300 at mb=2).
-DEFAULT_GB_SEQS = (256 // (SEQUENCE_LENGTH // 8192)) * max(1, NUM_NODES // 4)
+# Default 4M tokens/step on 4N (512 x 8k or 64 x 64k).
+DEFAULT_GB_SEQS = (512 // (SEQUENCE_LENGTH // 8192)) * max(1, NUM_NODES // 4)
 GLOBAL_BATCH_SEQS = int(os.environ.get(GLOBAL_BATCH_SEQS_ENV, str(max(DP_WORLD_SIZE, DEFAULT_GB_SEQS))))
 GLOBAL_BATCH_SIZE = GLOBAL_BATCH_SEQS * SEQUENCE_LENGTH
-RANK_MB_SEQS = int(os.environ.get(RANK_MB_SEQS_ENV, "1" if CP_DEGREE > 1 else "2"))
+RANK_MB_SEQS = int(os.environ.get(RANK_MB_SEQS_ENV, "1" if (CP_DEGREE > 1 or SEQUENCE_LENGTH >= 65536) else "2"))
 
 LR = 6e-4 if OPTIM_NAME == "adamw" else 3e-3
 WARMUP_STEPS = 20
@@ -191,13 +196,26 @@ def build_model_config(common: CommonComponents) -> TransformerConfig:
     if MODEL_NAME == "olmo3_32b":
         cfg = TransformerConfig.olmo3_32B(vocab_size=vocab_size, attn_backend=attn_backend)
     elif MODEL_NAME == "qwen3_32b":
-        cfg = TransformerConfig.qwen3_32B(vocab_size=vocab_size, attn_backend=attn_backend)
+        # Match official Qwen/Qwen3-32B exactly: vocab_size=151936, n_heads=64, n_kv_heads=8,
+        # head_dim=128, intermediate_size=25600, tie_word_embeddings=False.
+        cfg = TransformerConfig.qwen3_32B(
+            vocab_size=151_936,
+            n_heads=64,
+            attn_backend=attn_backend,
+        )
     elif MODEL_NAME == "qwen3_5_27b":
-        cfg = TransformerConfig.qwen3_5_27B(vocab_size=vocab_size, attn_backend=attn_backend)
+        # Match official Qwen/Qwen3.5-27B exactly: vocab_size=248320, tie_word_embeddings=False,
+        # 64L (3:1 GDN:Attn), d_model=5120, n_heads=24, n_kv_heads=4, head_dim=256,
+        # intermediate_size=17408, linear_num_key_heads=16, linear_num_value_heads=48.
+        cfg = TransformerConfig.qwen3_5_27B(
+            vocab_size=248_320,
+            tie_word_embeddings=False,
+            attn_backend=attn_backend,
+        )
     elif MODEL_NAME == "llama3_70b":
         cfg = TransformerConfig.llama_like(
             d_model=8192,
-            vocab_size=vocab_size,
+            vocab_size=128_256,
             n_layers=80,
             n_heads=64,
             n_kv_heads=8,
@@ -210,7 +228,9 @@ def build_model_config(common: CommonComponents) -> TransformerConfig:
         raise ValueError(
             f"Unsupported {MODEL_ENV}={MODEL_NAME!r}; expected olmo3_32b|qwen3_32b|qwen3_5_27b|llama3_70b"
         )
-    if SEQUENCE_LENGTH > 8192:
+    # Apply YaRN RoPE scaling for long context on standard RoPE models (Qwen3.5-27B natively
+    # supports 262k context via rope_theta=10M and uses a dict block map).
+    if SEQUENCE_LENGTH > 8192 and not isinstance(cfg.block, dict):
         cfg = cfg.with_rope_scaling(
             YaRNRoPEScalingConfig(
                 factor=SEQUENCE_LENGTH // 8192,
@@ -268,6 +288,16 @@ def build_train_module_config(common: CommonComponents) -> TransformerTrainModul
 
     tp_config = TransformerTensorParallelConfig(degree=TP_DEGREE) if TP_DEGREE > 1 else None
 
+    ac_config = (
+        TransformerActivationCheckpointingConfig(
+            mode=TransformerActivationCheckpointingMode.budget,
+            activation_memory_budget=AC_BUDGET,
+            determinism_check="none" if MODEL_NAME == "qwen3_5_27b" else "default",
+        )
+        if AC_BUDGET < 1.0
+        else None
+    )
+
     return TransformerTrainModuleConfig(
         rank_microbatch_size=RANK_MB_SEQS * common.max_sequence_length,
         max_sequence_length=common.max_sequence_length,
@@ -282,11 +312,7 @@ def build_train_module_config(common: CommonComponents) -> TransformerTrainModul
         ),
         tp_config=tp_config,
         cp_config=cp_config,
-        ac_config=TransformerActivationCheckpointingConfig(
-            mode=TransformerActivationCheckpointingMode.budget,
-            activation_memory_budget=AC_BUDGET,
-            determinism_check="none" if MODEL_NAME == "qwen3_5_27b" else "default",
-        ),
+        ac_config=ac_config,
         float8_config=_build_float8_config(),
         z_loss_multiplier=1e-5,
         max_grad_norm=1.0,
@@ -403,11 +429,19 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
                 warmup=1,
                 active=2,
                 with_stack=False,
-                ranks="all",
+                ranks=None,
             ),
         )
 
-    if telemetry_mode() != "off":
+    if TUNE_MODE:
+        trainer = trainer.with_callback(
+            "tune_stats",
+            TuneStatsCallback(
+                warmup_steps=5,
+                model_label=f"{MODEL_NAME}-seq{SEQUENCE_LENGTH}-cp{CP_DEGREE}-ac{AC_BUDGET}-mb{RANK_MB_SEQS}-{FP8_MODE}",
+            ),
+        )
+    elif telemetry_mode() != "off":
         family_map = {
             "olmo3_32b": "olmo3_32B",
             "qwen3_32b": "qwen3_32B",
@@ -427,6 +461,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             "eval_interval": EVAL_INTERVAL,
             "eval_batches": EVAL_BATCHES if EVAL_INTERVAL > 0 else 0,
             "no_checkpoints": NO_CHECKPOINTS,
+            "beaker_image": BEAKER_IMAGE,
         }
         trainer = trainer.with_callback(
             "power_timeline",
@@ -442,13 +477,16 @@ def finalize_config(config: ExperimentConfig):
         meta["total_params"] = config.model.num_params
         meta["active_params"] = config.model.num_active_params
         cb.extra_metadata_json = json.dumps(meta)
+    tcb = config.trainer.callbacks.get("tune_stats")
+    if isinstance(tcb, TuneStatsCallback):
+        tcb.active_params = config.model.num_active_params
 
     telemetry_dir = f"{OUTPUT_ROOT}/runs/{config.run_name}/telemetry"
     if config.launch is None:
         return
     config.launch.priority = "urgent"
     config.launch.budget = "ai2/oe-other"
-    config.launch.min_runtime = "1h"
+    config.launch.min_runtime = MIN_RUNTIME
     config.launch.launch_timeout = None
     user = get_beaker_username()
     if user is not None:
@@ -471,15 +509,15 @@ def finalize_config(config: ExperimentConfig):
     extra_setup_cmds = []
     if OPTIM_NAME == "muon":
         extra_setup_cmds.append(
-            f'python -c "import dion" 2>/dev/null || pip install -q --no-deps "{DION_GIT_SPEC}"'
+            f'(python -c "import dion" 2>/dev/null || pip install -q --no-deps "{DION_GIT_SPEC}")'
         )
     if FP8_MODE not in ("none", "0", "off", "bf16"):
         extra_setup_cmds.append(
-            'python -c "import torchao" 2>/dev/null || pip install -q --no-deps "torchao==0.15.0"'
+            '(python -c "import torchao" 2>/dev/null || pip install -q --no-deps "torchao==0.15.0")'
         )
     if MODEL_NAME == "qwen3_5_27b":
         extra_setup_cmds.append(
-            'python -c "import fla" 2>/dev/null || pip install -q --no-deps "flash-linear-attention==0.5.2"'
+            '(python -c "import fla" 2>/dev/null || pip install -q --no-deps "flash-linear-attention==0.5.2")'
         )
     if extra_setup_cmds:
         joined = " && ".join(extra_setup_cmds)
@@ -514,11 +552,13 @@ def finalize_config(config: ExperimentConfig):
         (TP_DEGREE_ENV, str(TP_DEGREE)),
         (RESUME_ENV, "1" if RESUME_ENABLED else "0"),
         (SIDECAR_ENV, "1" if SIDECAR_ENABLED else "0"),
+        (TUNE_MODE_ENV, "1" if TUNE_MODE else "0"),
+        (MIN_RUNTIME_ENV, MIN_RUNTIME),
     ):
         env[k] = BeakerEnvVar(name=k, value=v)
     config.launch.env_vars = list(env.values())
 
-    if SIDECAR_ENABLED:
+    if SIDECAR_ENABLED and not TUNE_MODE:
         configure_launch_telemetry(config.launch, telemetry_dir)
 
 

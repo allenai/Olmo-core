@@ -64,8 +64,11 @@ import nvml_util as U
 # plus Tier 1/2 in-training markers & NCCL Flight Recorder collectives table;
 # 6: split dedicated GPM loop ('gpm-gN', 5-10 Hz) from slimmed 'slow-gN' (drops redundant 100 ms
 # NVLink/PCIe field queries on B300), bump 'mid-gN' to 20 Hz, parallelize IB port reads in 'host'
-# for 50 Hz cadence, and split dedicated 'host_io' (10 Hz Weka procio) from 1 Hz 'host_slow'.
-SCHEMA_VERSION = 6
+# for 50 Hz cadence, and split dedicated 'host_io' (10 Hz Weka procio) from 1 Hz 'host_slow';
+# 7: default --flush-s 60, local /tmp spool + single async Weka sync thread per node (eliminates
+# multi-node Weka metadata storms & checkpoint write stalls), drop 5 dead/static NVML fields,
+# resilient loop supervisor, and --max-hours 12.
+SCHEMA_VERSION = 7
 
 
 def log(msg: str):
@@ -191,8 +194,9 @@ def _loop_name(kind: str, gpus: list[int]) -> str:
 def _run_loop(name: str, hz: float, out_dir: Path, flush_s: float, stop, setup, sample, teardown=None):
     """Generic fixed-rate loop: ``sample(state, writer, t_mono, t_wall)`` is called each tick."""
     period_ns = int(1e9 / hz)
+    stats_flush_s = max(flush_s, 60.0)
     writer = ChunkWriter(out_dir, name, flush_s)
-    stats_writer = ChunkWriter(out_dir, f"stats_{name}", flush_s)
+    stats_writer = ChunkWriter(out_dir, f"stats_{name}", stats_flush_s)
     stats = LoopStats(period_ns)
     state = setup()
     next_t = time.monotonic_ns()
@@ -206,7 +210,7 @@ def _run_loop(name: str, hz: float, out_dir: Path, flush_s: float, stop, setup, 
                 log(f"{name}: sample error: {e!r}")
                 time.sleep(0.5)
             stats.tick(time.monotonic_ns() - t0)
-            if time.monotonic() - last_stats >= flush_s:
+            if time.monotonic() - last_stats >= stats_flush_s:
                 stats_writer.add(stats.row(name, writer))
                 last_stats = time.monotonic()
             writer.maybe_flush()
@@ -660,7 +664,8 @@ def host_inventory() -> dict:
         "perfquery_output": _run_cmd(["perfquery"]) if shutil.which("perfquery") else None,
         "proc_io_readable": _readable(f"/proc/{os.getppid()}/io"),
         "cpufreq_readable": _read_cpufreq_khz() is not None,
-        "mounts_masking_sys": _masked_sys_mounts(),
+        "mounts_masking_sys_count": len(_masked_sys_mounts()),
+        "mounts_masking_sys_sample": _masked_sys_mounts()[:10],
     }
 
 
@@ -921,7 +926,65 @@ def write_metadata(out_dir: Path, args: argparse.Namespace):
     (out_dir / "metadata.json").write_text(json.dumps(meta, indent=2, default=str))
     (out_dir / "nvidia-smi-q.txt").write_text(_run_cmd(["nvidia-smi", "-q"]))
     (out_dir / "nvidia-smi-topo.txt").write_text(_run_cmd(["nvidia-smi", "topo", "-m"]))
-    (out_dir / "chrony.txt").write_text(_run_cmd(["chronyc", "tracking"]))
+    if shutil.which("chronyc"):
+        (out_dir / "chrony.txt").write_text(_run_cmd(["chronyc", "tracking"]))
+
+
+class _SpoolSyncer:
+    """
+    Copies finalized Parquet/JSONL chunks from a fast local ``/tmp`` spool directory to the final
+    network ``out_dir`` on a single background thread per node, avoiding multi-process Weka
+    metadata storms and checkpoint-write stalls.
+    """
+
+    def __init__(self, spool_dir: Path, out_dir: Path, interval_s: float = 60.0):
+        self.spool_dir = spool_dir
+        self.out_dir = out_dir
+        self.interval_s = max(5.0, float(interval_s))
+        self._stop = threading.Event()
+        self.synced_files = 0
+        self.sync_errors = 0
+        self._thread = threading.Thread(target=self._run, name="spool-syncer", daemon=True)
+        self._thread.start()
+
+    def sync_once(self) -> int:
+        moved = 0
+        if not self.spool_dir.exists():
+            return 0
+        for p in sorted(self.spool_dir.iterdir()):
+            if not p.is_file():
+                continue
+            if p.suffix not in (".parquet", ".jsonl"):
+                continue
+            dst = self.out_dir / p.name
+            tmp = self.out_dir / f".{p.name}.sync.tmp"
+            try:
+                shutil.copyfile(p, tmp)
+                os.replace(tmp, dst)
+                p.unlink(missing_ok=True)
+                moved += 1
+                self.synced_files += 1
+            except Exception as e:  # noqa: BLE001
+                self.sync_errors += 1
+                log(f"spool-sync error on {p.name}: {e!r}")
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return moved
+
+    def _run(self):
+        while not self._stop.wait(self.interval_s):
+            self.sync_once()
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(timeout=120.0)
+        self.sync_once()
+        try:
+            shutil.rmtree(self.spool_dir, ignore_errors=True)
+        except OSError:
+            pass
 
 
 def main():
@@ -932,8 +995,8 @@ def main():
     # ``samples`` drains the 50 Hz (20 ms) driver power ring buffer at 2 Hz; ``fast`` tracks the
     # 100 ms energy counter at 10 Hz; ``mid`` tracks SM clocks/throttling/HBM at 20 Hz; ``gpm``
     # reads dedicated GPM compute/NVLink/DRAM-BW at 5 Hz (10 Hz on H100); ``slow`` tracks 2 Hz
-    # temps/VRAM/EDPp; ``host`` reads parallel IB + /proc at 50 Hz; ``host_io`` reads Weka procio
-    # at 10 Hz; ``host_slow`` reads 1 Hz hwmon temps + IB errors/ECN + cpufreq.
+    # temps/VRAM/PCIe; ``host`` reads parallel IB + /proc at 25 Hz; ``host_io`` reads Weka procio
+    # at 20 Hz; ``host_slow`` reads 1 Hz hwmon temps + IB errors/ECN + cpufreq.
     parser.add_argument("--samples-hz", type=float, default=2.0)
     parser.add_argument("--fast-hz", type=float, default=10.0)
     parser.add_argument("--mid-hz", type=float, default=20.0)
@@ -942,9 +1005,15 @@ def main():
     parser.add_argument("--host-hz", type=float, default=25.0)
     parser.add_argument("--host-io-hz", type=float, default=20.0)
     parser.add_argument("--host-slow-hz", type=float, default=1.0)
-    parser.add_argument("--flush-s", type=float, default=10.0)
-    parser.add_argument("--cooldown-s", type=float, default=60.0)
-    parser.add_argument("--max-hours", type=float, default=8.0)
+    parser.add_argument("--flush-s", type=float, default=60.0)
+    parser.add_argument("--cooldown-s", type=float, default=120.0)
+    parser.add_argument("--max-hours", type=float, default=12.0)
+    parser.add_argument(
+        "--local-spool",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Write chunks locally under /tmp and sync to --out-dir on a single background thread.",
+    )
     parser.add_argument("--num-cpus", type=int, default=8, help="Pin to the last N allowed CPUs.")
     args = parser.parse_args()
 
@@ -952,13 +1021,24 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     stop_file: Path = args.stop_file or (out_dir / "STOP")
 
+    spool_syncer: _SpoolSyncer | None = None
+    chunk_dir: Path = out_dir
+    if args.local_spool:
+        spool_dir = Path(f"/tmp/power_sampler_spool_{os.getpid()}")
+        spool_dir.mkdir(parents=True, exist_ok=True)
+        chunk_dir = spool_dir
+        spool_syncer = _SpoolSyncer(spool_dir, out_dir, interval_s=max(30.0, args.flush_s))
+
     # Stay out of the training job's way: lowest-numbered CPUs are left to training processes.
     cpus = sorted(os.sched_getaffinity(0))[-args.num_cpus :]
     os.sched_setaffinity(0, cpus)
     os.nice(10)
 
     write_metadata(out_dir, args)
-    log(f"writing to {out_dir}, pinned to CPUs {cpus}, stop file {stop_file}")
+    log(
+        f"writing to {out_dir} (chunks via {chunk_dir}, flush={args.flush_s:.0f}s), "
+        f"pinned to CPUs {cpus}, stop file {stop_file}"
+    )
 
     ctx = mp.get_context("spawn")
     stop = ctx.Event()
@@ -974,7 +1054,7 @@ def main():
         (host_slow_loop, args.host_slow_hz),
     ):
         if hz > 0:
-            procs.append(ctx.Process(target=target, args=(hz, str(out_dir), args.flush_s, stop)))
+            procs.append(ctx.Process(target=target, args=(hz, str(chunk_dir), args.flush_s, stop)))
     for g in range(num_gpus):
         for target, hz in (
             (samples_loop, args.samples_hz),
@@ -985,7 +1065,7 @@ def main():
         ):
             if hz > 0:
                 procs.append(
-                    ctx.Process(target=target, args=([g], hz, str(out_dir), args.flush_s, stop))
+                    ctx.Process(target=target, args=([g], hz, str(chunk_dir), args.flush_s, stop))
                 )
     for p in procs:
         p.start()
@@ -1001,6 +1081,7 @@ def main():
 
     deadline = time.monotonic() + args.max_hours * 3600
     reason = "max_hours"
+    logged_dead: set[int] = set()
     while time.monotonic() < deadline:
         if terminated["flag"]:
             reason = "signal"
@@ -1012,16 +1093,34 @@ def main():
             while time.monotonic() < t_end and not terminated["flag"]:
                 time.sleep(0.5)
             break
-        if not all(p.is_alive() for p in procs):
-            reason = "loop_died"
-            log("a sampling loop died; stopping")
+        dead = [p for p in procs if not p.is_alive()]
+        for p in dead:
+            if p.pid not in logged_dead:
+                logged_dead.add(p.pid)
+                log(f"WARNING: sampling loop pid={p.pid} exited with code={p.exitcode}")
+        if len(dead) > len(procs) // 2:
+            reason = "majority_loops_died"
+            log(f"majority of sampling loops died ({len(dead)}/{len(procs)}); stopping")
             break
         time.sleep(0.5)
 
     stop.set()
     for p in procs:
-        p.join(timeout=30)
-    (out_dir / "DONE").write_text(json.dumps({"reason": reason, "t_wall_ns": time.time_ns()}))
+        p.join(timeout=60)
+    if spool_syncer is not None:
+        spool_syncer.close()
+        log(f"spool sync complete: synced={spool_syncer.synced_files} errors={spool_syncer.sync_errors}")
+    (out_dir / "DONE").write_text(
+        json.dumps(
+            {
+                "reason": reason,
+                "t_wall_ns": time.time_ns(),
+                "dead_loops": len(logged_dead),
+                "synced_files": None if spool_syncer is None else spool_syncer.synced_files,
+                "sync_errors": None if spool_syncer is None else spool_syncer.sync_errors,
+            }
+        )
+    )
     log(f"done ({reason})")
 
 

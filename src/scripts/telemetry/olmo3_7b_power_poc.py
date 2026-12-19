@@ -39,6 +39,7 @@ Environment toggles (forwarded to the job automatically in :func:`finalize_confi
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 from functools import partial
@@ -57,6 +58,7 @@ from timeline_callback import (
     TELEMETRY_DIR_ENV,
     TELEMETRY_MODE_ENV,
     PowerTimelineCallback,
+    TuneStatsCallback,
     configure_launch_telemetry,
     telemetry_mode,
 )
@@ -81,9 +83,23 @@ from olmo_core.internal.experiment import (
     main,
 )
 from olmo_core.launch.beaker import BeakerEnvVar, BeakerWekaBucket
-from olmo_core.nn.attention import AttentionBackendName
-from olmo_core.nn.lm_head import LMLossImplementation
-from olmo_core.nn.transformer import TransformerConfig
+from olmo_core.nn.attention import (
+    AttentionBackendName,
+    AttentionConfig,
+    AttentionType,
+    GateConfig,
+    GateGranularity,
+)
+from olmo_core.nn.attention.recurrent import GatedDeltaNetConfig
+from olmo_core.nn.feed_forward import FeedForwardConfig
+from olmo_core.nn.layer_norm import LayerNormConfig, LayerNormType
+from olmo_core.nn.lm_head import LMHeadConfig, LMLossImplementation
+from olmo_core.nn.transformer import (
+    TransformerActivationCheckpointingMode,
+    TransformerBlockConfig,
+    TransformerBlockType,
+    TransformerConfig,
+)
 from olmo_core.optim import ConstantWithWarmup, OptimGroupOverride, SkipStepAdamWConfig
 from olmo_core.train import Duration, LoadStrategy, TrainerConfig
 from olmo_core.train.callbacks import (
@@ -93,6 +109,7 @@ from olmo_core.train.callbacks import (
     WandBCallback,
 )
 from olmo_core.train.train_module import (
+    TransformerActivationCheckpointingConfig,
     TransformerDataParallelConfig,
     TransformerDataParallelWrappingStrategy,
     TransformerTrainModuleConfig,
@@ -116,21 +133,29 @@ GLOBAL_BATCH_SEQS_ENV = "POWER_POC_GLOBAL_BATCH_SEQS"
 RESUME_ENV = "POWER_POC_RESUME"
 LOAD_CHECKPOINT_ENV = "POWER_POC_LOAD_CHECKPOINT"
 COMPILE_ENV = "POWER_POC_COMPILE"
+MODEL_ENV = "POWER_POC_MODEL"
+AC_BUDGET_ENV = "POWER_POC_AC_BUDGET"
+TUNE_MODE_ENV = "POWER_POC_TUNE_MODE"
+MIN_RUNTIME_ENV = "POWER_POC_MIN_RUNTIME"
 
+MODEL_NAME = os.environ.get(MODEL_ENV, "olmo3_7b").strip().lower()
+TUNE_MODE = os.environ.get(TUNE_MODE_ENV, "0") == "1"
 NUM_NODES = int(os.environ.get(NUM_NODES_ENV, "1"))
-SAVE_ASYNC = os.environ.get(SAVE_ASYNC_ENV, "0") == "1"
-NO_CHECKPOINTS = os.environ.get(NO_CHECKPOINTS_ENV, "0") == "1"
-MAX_STEPS = int(os.environ.get(MAX_STEPS_ENV, "220"))
+SAVE_ASYNC = os.environ.get(SAVE_ASYNC_ENV, "1") == "1"
+NO_CHECKPOINTS = True if TUNE_MODE else (os.environ.get(NO_CHECKPOINTS_ENV, "0") == "1")
+MAX_STEPS = int(os.environ.get(MAX_STEPS_ENV, "20" if TUNE_MODE else "220"))
 SAVE_INTERVAL = int(os.environ.get(SAVE_INTERVAL_ENV, "75"))
-EVAL_INTERVAL = int(os.environ.get(EVAL_INTERVAL_ENV, "0"))
+EVAL_INTERVAL = 0 if TUNE_MODE else int(os.environ.get(EVAL_INTERVAL_ENV, "0"))
 EVAL_BATCHES = int(os.environ.get(EVAL_BATCHES_ENV, "12"))
 LOSS_IMPL = os.environ.get(LOSS_IMPL_ENV, "default").strip().lower()
 DP_TYPE = os.environ.get(DP_TYPE_ENV, "hsdp").strip().lower()
 ATTN_BACKEND = os.environ.get(ATTN_BACKEND_ENV, "flash_4").strip().lower()
-PROFILER_ENABLED = os.environ.get(PROFILER_ENV, "1") != "0"
-WANDB_ENABLED = os.environ.get(WANDB_ENV, "1") != "0"
+PROFILER_ENABLED = False if TUNE_MODE else (os.environ.get(PROFILER_ENV, "1") != "0")
+WANDB_ENABLED = False if TUNE_MODE else (os.environ.get(WANDB_ENV, "0") != "0")
 RESUME_RUN = os.environ.get(RESUME_ENV, "0") == "1"
 COMPILE_MODEL = os.environ.get(COMPILE_ENV, "1") != "0"
+AC_BUDGET = float(os.environ.get(AC_BUDGET_ENV, "1.0"))
+MIN_RUNTIME = os.environ.get(MIN_RUNTIME_ENV, "30m" if TUNE_MODE else "2h")
 
 SEQUENCE_LENGTH = 8192
 # 16 sequences per GPU per step (128 sequences, ~1M tokens, per 8-GPU node) unless overridden.
@@ -177,12 +202,74 @@ class Dolma3p5Mix(DataMixBase):
 
 
 def build_model_config(common: CommonComponents) -> TransformerConfig:
-    cfg = TransformerConfig.olmo3_7B(
-        vocab_size=common.tokenizer.padded_vocab_size(),
-        attn_backend=AttentionBackendName(ATTN_BACKEND),
-    )
-    cfg.lm_head.loss_implementation = LMLossImplementation(LOSS_IMPL)
-    return cfg
+    if MODEL_NAME == "olmo3_7b":
+        cfg = TransformerConfig.olmo3_7B(
+            vocab_size=common.tokenizer.padded_vocab_size(),
+            attn_backend=AttentionBackendName(ATTN_BACKEND),
+        )
+        cfg.lm_head.loss_implementation = LMLossImplementation(LOSS_IMPL)
+        return cfg
+    if MODEL_NAME == "olmicro_2p7b":
+        # Exact public architecture of allenai/olmicro-2.7b-base:
+        # 30L peri-norm hybrid (24 GatedDeltaNet + 6 NoPE full attention, 4:1),
+        # d_model=1536, intermediate_size=12288, n_heads=16, n_kv_heads=8, head_dim=128,
+        # GDN n_heads=16, n_v_heads=16, head_dim=128, expand_v=2.0, allow_neg_eigval=True,
+        # conv_size=4, vocab_size=100352, untied embeddings with sqrt(d_model) scale + embedding_norm.
+        d_model = 1536
+        dtype = DType.float32
+        layer_norm = LayerNormConfig(name=LayerNormType.rms, eps=1e-6, bias=False, dtype=dtype)
+        gdn_block = TransformerBlockConfig(
+            name=TransformerBlockType.peri_norm,
+            sequence_mixer=GatedDeltaNetConfig(
+                n_heads=16,
+                n_v_heads=16,
+                head_dim=128,
+                expand_v=2.0,
+                allow_neg_eigval=True,
+                conv_size=4,
+                conv_bias=False,
+                norm_eps=1e-6,
+                dtype=dtype,
+            ),
+            feed_forward=FeedForwardConfig(hidden_size=12288, bias=False, dtype=dtype),
+            layer_norm=layer_norm,
+        )
+        attn_block = TransformerBlockConfig(
+            name=TransformerBlockType.peri_norm,
+            sequence_mixer=AttentionConfig(
+                name=AttentionType.default,
+                n_heads=16,
+                n_kv_heads=8,
+                head_dim=128,
+                bias=False,
+                rope=None,
+                gate=GateConfig(granularity=GateGranularity.elementwise),
+                qk_norm=layer_norm,
+                use_head_qk_norm=True,
+                backend=AttentionBackendName(ATTN_BACKEND),
+                dtype=dtype,
+            ),
+            feed_forward=FeedForwardConfig(hidden_size=12288, bias=False, dtype=dtype),
+            layer_norm=layer_norm,
+        )
+        return TransformerConfig(
+            d_model=d_model,
+            vocab_size=100_352,
+            n_layers=30,
+            block={"gdn": gdn_block, "attn": attn_block},
+            block_pattern=["gdn", "gdn", "gdn", "gdn", "attn"],
+            embed_scale=math.sqrt(d_model),
+            embedding_norm=layer_norm,
+            tie_word_embeddings=False,
+            lm_head=LMHeadConfig(
+                layer_norm=layer_norm,
+                bias=False,
+                dtype=dtype,
+                loss_implementation=LMLossImplementation(LOSS_IMPL),
+            ),
+            dtype=dtype,
+        )
+    raise ValueError(f"Unsupported {MODEL_ENV}={MODEL_NAME!r}; expected olmo3_7b|olmicro_2p7b")
 
 
 def build_train_module_config(common: CommonComponents) -> TransformerTrainModuleConfig:
@@ -201,6 +288,15 @@ def build_train_module_config(common: CommonComponents) -> TransformerTrainModul
         )
     else:
         raise ValueError(f"Unsupported {DP_TYPE_ENV}={DP_TYPE!r}; expected 'hsdp' or 'ddp'")
+    ac_config = (
+        TransformerActivationCheckpointingConfig(
+            mode=TransformerActivationCheckpointingMode.budget,
+            activation_memory_budget=AC_BUDGET,
+            determinism_check="none" if MODEL_NAME == "olmicro_2p7b" else "default",
+        )
+        if AC_BUDGET < 1.0
+        else None
+    )
     return TransformerTrainModuleConfig(
         rank_microbatch_size=RANK_MICROBATCH_SEQUENCES * common.max_sequence_length,
         max_sequence_length=common.max_sequence_length,
@@ -214,6 +310,7 @@ def build_train_module_config(common: CommonComponents) -> TransformerTrainModul
         ),
         compile_model=COMPILE_MODEL,
         dp_config=dp_config,
+        ac_config=ac_config,
         float8_config=Float8Config(enabled=False),
         z_loss_multiplier=1e-5,
         max_grad_norm=1.0,
@@ -245,7 +342,8 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
         load_trainer_state = True
         load_optim_state = True
     else:
-        load_path = None if os.environ.get(LOAD_CHECKPOINT_ENV, "1") == "0" else LOAD_PATH
+        default_load = "0" if (MODEL_NAME != "olmo3_7b" or TUNE_MODE) else "1"
+        load_path = None if os.environ.get(LOAD_CHECKPOINT_ENV, default_load) == "0" else LOAD_PATH
         load_strategy = LoadStrategy.never if load_path is None else LoadStrategy.always
         load_trainer_state = False
         load_optim_state = False
@@ -316,19 +414,26 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
                 warmup=1,
                 active=2,
                 with_stack=False,
-                ranks="all",
+                ranks=None,
             ),
         )
 
-    if telemetry_mode() != "off":
+    if TUNE_MODE:
+        trainer = trainer.with_callback(
+            "tune_stats",
+            TuneStatsCallback(warmup_steps=5, model_label=MODEL_NAME),
+        )
+    elif telemetry_mode() != "off":
         extra_meta = {
-            "model_family": "olmo3_7B",
+            "model_family": "olmicro_2p7B" if MODEL_NAME == "olmicro_2p7b" else "olmo3_7B",
             "num_nodes": NUM_NODES,
+            "ac_budget": AC_BUDGET,
             "eval_interval": EVAL_INTERVAL,
             "eval_batches": EVAL_BATCHES if EVAL_INTERVAL > 0 else 0,
             "no_checkpoints": NO_CHECKPOINTS,
             "compile_model": COMPILE_MODEL,
             "loss_impl": LOSS_IMPL,
+            "beaker_image": BEAKER_IMAGE,
         }
         trainer = trainer.with_callback(
             "power_timeline",
@@ -344,13 +449,16 @@ def finalize_config(config: ExperimentConfig):
         meta["total_params"] = config.model.num_params
         meta["active_params"] = config.model.num_active_params
         cb.extra_metadata_json = json.dumps(meta)
+    tcb = config.trainer.callbacks.get("tune_stats")
+    if isinstance(tcb, TuneStatsCallback):
+        tcb.active_params = config.model.num_active_params
 
     telemetry_dir = f"{OUTPUT_ROOT}/runs/{config.run_name}/telemetry"
     if config.launch is None:
         return
     config.launch.priority = "urgent"
     config.launch.budget = "ai2/oe-other"
-    config.launch.min_runtime = "1h"
+    config.launch.min_runtime = MIN_RUNTIME
     config.launch.launch_timeout = None
     user = get_beaker_username()
     if user is not None:
@@ -370,8 +478,20 @@ def finalize_config(config: ExperimentConfig):
         if bucket not in config.launch.weka_buckets:
             config.launch.weka_buckets.append(bucket)
 
+    if MODEL_NAME == "olmicro_2p7b":
+        fla_cmd = (
+            'python -c "import fla" 2>/dev/null || '
+            'pip install -q --no-deps "flash-linear-attention==0.5.2"'
+        )
+        config.launch.post_setup = (
+            f"({config.launch.post_setup}) && ({fla_cmd})"
+            if config.launch.post_setup
+            else f"({fla_cmd})"
+        )
+
     # Forward all script toggles into the remote container.
     env = {e.name: e for e in config.launch.env_vars}
+    default_load = "0" if (MODEL_NAME != "olmo3_7b" or TUNE_MODE) else "1"
     for k, v in (
         (NUM_NODES_ENV, str(NUM_NODES)),
         (SAVE_ASYNC_ENV, "1" if SAVE_ASYNC else "0"),
@@ -389,13 +509,22 @@ def finalize_config(config: ExperimentConfig):
         (RANK_MB_SEQS_ENV, str(RANK_MICROBATCH_SEQUENCES)),
         (GLOBAL_BATCH_SEQS_ENV, str(GLOBAL_BATCH_SEQS)),
         (RESUME_ENV, "1" if RESUME_RUN else "0"),
-        (LOAD_CHECKPOINT_ENV, os.environ.get(LOAD_CHECKPOINT_ENV, "1")),
+        (LOAD_CHECKPOINT_ENV, os.environ.get(LOAD_CHECKPOINT_ENV, default_load)),
         (COMPILE_ENV, "1" if COMPILE_MODEL else "0"),
+        (MODEL_ENV, MODEL_NAME),
+        (AC_BUDGET_ENV, str(AC_BUDGET)),
+        (TUNE_MODE_ENV, "1" if TUNE_MODE else "0"),
+        (MIN_RUNTIME_ENV, MIN_RUNTIME),
     ):
         env[k] = BeakerEnvVar(name=k, value=v)
     config.launch.env_vars = list(env.values())
 
-    configure_launch_telemetry(config.launch, telemetry_dir)
+    if not TUNE_MODE:
+        configure_launch_telemetry(
+            config.launch,
+            telemetry_dir,
+            exclude_broken_bmc=(NUM_NODES == 1),
+        )
 
 
 if __name__ == "__main__":

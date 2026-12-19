@@ -1284,6 +1284,7 @@ class OLMoDDPTrainModule(TrainModule):
             return 0.0
 
         start = timestamp()
+        stage_wall_start = time.perf_counter()
         timings: Dict[str, float] = {}
         optim = self._require_optimizer()
 
@@ -1337,8 +1338,29 @@ class OLMoDDPTrainModule(TrainModule):
             if profile:
                 timings["stage_buffers_seconds"] = timestamp() - phase_start
 
+        stage_elapsed = time.perf_counter() - stage_wall_start
         if profile:
-            timings["stage_total_seconds"] = timestamp() - start
+            timings["stage_total_seconds"] = stage_elapsed
+        if dist.is_available() and dist.is_initialized():
+            try:
+                t_max = torch.tensor([stage_elapsed], dtype=torch.float64, device="cpu")
+                pg_cpu = process_group if process_group is not None else None
+                if pg_cpu is not None and dist.get_backend(pg_cpu) == "gloo":
+                    dist.all_reduce(t_max, op=dist.ReduceOp.MAX, group=pg_cpu)
+                else:
+                    t_max_dev = t_max.to(self.device)
+                    dist.all_reduce(t_max_dev, op=dist.ReduceOp.MAX)
+                    t_max = t_max_dev.cpu()
+                if profile:
+                    timings["stage_max_rank_seconds"] = float(t_max.item())
+                if get_rank() == 0:
+                    log.info(
+                        "Async checkpoint CPU staging complete: rank0=%.2fs max_rank=%.2fs",
+                        stage_elapsed,
+                        float(t_max.item()),
+                    )
+            except Exception:  # noqa: BLE001
+                pass
 
         executor = ThreadPoolExecutor(max_workers=1)
 

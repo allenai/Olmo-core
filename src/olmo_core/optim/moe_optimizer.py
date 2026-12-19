@@ -2310,18 +2310,93 @@ class OLMoDDPOptimizer:
 
         return sd
 
-    @torch.no_grad()
+    @staticmethod
+    def _madvise_nohugepage(tensor: torch.Tensor) -> None:
+        """Best-effort MADV_NOHUGEPAGE on Linux to avoid THP-compaction stalls during staging."""
+        try:
+            import ctypes
+
+            MADV_NOHUGEPAGE = 15
+            nbytes = tensor.numel() * tensor.element_size()
+            if nbytes < 2 * 1024 * 1024:
+                return
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            page = 4096
+            addr = tensor.data_ptr()
+            aligned = addr & ~(page - 1)
+            length = ((addr - aligned) + nbytes + page - 1) & ~(page - 1)
+            libc.madvise(ctypes.c_void_p(aligned), ctypes.c_size_t(length), ctypes.c_int(MADV_NOHUGEPAGE))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _stage_tensor_to_cpu_cached(self, state_key: str, src: torch.Tensor) -> torch.Tensor:
+        """
+        Copy a GPU/CPU tensor (or DTensor) into a reusable pinned, MADV_NOHUGEPAGE CPU staging
+        buffer. Reusing a pre-allocated buffer avoids allocating hundreds of GiB of fresh pageable
+        RAM mid-training (which can trigger 3-minute Linux direct page-reclaim stalls on hosts
+        carrying stale page cache) and accelerates GPU->CPU D2H transfers.
+        """
+        cache: Dict[str, torch.Tensor] = getattr(self, "_cpu_stage_buffers", None)
+        if cache is None:
+            cache = {}
+            self._cpu_stage_buffers = cache
+
+        is_dt = isinstance(src, DTensor)
+        local = src._local_tensor.detach() if is_dt else src.detach()
+        buf = cache.get(state_key)
+        if buf is None or buf.shape != local.shape or buf.dtype != local.dtype:
+            use_pin = local.is_cuda and local.numel() > 0
+            try:
+                buf = torch.empty(local.shape, dtype=local.dtype, device="cpu", pin_memory=use_pin)
+            except RuntimeError:
+                buf = torch.empty(local.shape, dtype=local.dtype, device="cpu")
+            self._madvise_nohugepage(buf)
+            cache[state_key] = buf
+
+        if local.numel() > 0:
+            buf.copy_(local, non_blocking=local.is_cuda)
+
+        if is_dt:
+            return DTensor(buf, src._spec, requires_grad=False)
+        return buf
+
+    def preallocate_cpu_staging_buffers(self) -> int:
+        """
+        Warm-allocate reusable pinned CPU staging buffers before training begins so any stale Linux
+        page cache is reclaimed prior to step 1 instead of mid-training during async checkpointing.
+        Returns total bytes pre-allocated on this rank.
+        """
+        total_bytes = 0
+        for param_group in self.param_groups:
+            for name, param in param_group["named_params"].items():
+                if not param.requires_grad:
+                    continue
+                for suffix in self._state_suffixes_for_param(name):
+                    state_key = f"{name}.{suffix}"
+                    live_state_dt = self.states[state_key]
+                    if param_group["pg"] == "ep_dp" and suffix != "step":
+                        ckpt_dt = self._ep_dp_state_to_checkpoint(live_state_dt)
+                        staged = self._stage_tensor_to_cpu_cached(state_key, ckpt_dt)
+                        del ckpt_dt
+                    else:
+                        staged = self._stage_tensor_to_cpu_cached(state_key, live_state_dt)
+                    local = staged._local_tensor if isinstance(staged, DTensor) else staged
+                    total_bytes += local.numel() * local.element_size()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        return total_bytes
+
     def stage_state_dict_to_cpu(self) -> Dict[str, Any]:
         """
         Build a self-contained CPU snapshot of the checkpoint state dict without releasing or
         mutating live optimizer GPU storage.
 
-        Each parameter's state is staged to an independent CPU copy one entry at a time so
-        training can safely resume immediately on GPU while a background thread writes the
-        checkpoint to storage (and peak extra GPU memory stays bounded to at most a single
-        tensor even if an EP checkpoint view cannot share storage with the live shard).
+        Each parameter's state is staged into a reusable pinned, MADV_NOHUGEPAGE CPU buffer via
+        non-blocking D2H copies followed by a single CUDA synchronization so training can safely
+        resume immediately on GPU while a background thread writes the checkpoint to storage.
         """
         sd: Dict[str, Any] = {}
+        any_cuda = False
         for param_group in self.param_groups:
             for name, param in param_group["named_params"].items():
                 if not param.requires_grad:
@@ -2331,18 +2406,22 @@ class OLMoDDPOptimizer:
                     for suffix in all_suffixes:
                         state_key = f"{name}.{suffix}"
                         live_state_dt = self.states[state_key]
+                        any_cuda = any_cuda or live_state_dt.device.type == "cuda"
                         if suffix != "step":
                             ckpt_dt = self._ep_dp_state_to_checkpoint(live_state_dt)
-                            sd[state_key] = ckpt_dt.detach().to(device="cpu", copy=True)
+                            sd[state_key] = self._stage_tensor_to_cpu_cached(state_key, ckpt_dt)
                             del ckpt_dt
                         else:
-                            sd[state_key] = live_state_dt.detach().to(device="cpu", copy=True)
+                            sd[state_key] = self._stage_tensor_to_cpu_cached(state_key, live_state_dt)
                 else:
                     for suffix in all_suffixes:
                         state_key = f"{name}.{suffix}"
-                        sd[state_key] = self.states[state_key].detach().to(
-                            device="cpu", copy=True
-                        )
+                        live_state_dt = self.states[state_key]
+                        any_cuda = any_cuda or live_state_dt.device.type == "cuda"
+                        sd[state_key] = self._stage_tensor_to_cpu_cached(state_key, live_state_dt)
+
+        if any_cuda and torch.cuda.is_available():
+            torch.cuda.synchronize()
 
         assert set(sd.keys()) == set(
             self.states.keys()

@@ -59,8 +59,6 @@ THROTTLE_FIELDS = [
 SLOW_FIELDS = [
     ("mem_temp_c", N.NVML_FI_DEV_MEMORY_TEMP, 0),
     ("pcie_replay_counter", getattr(N, "NVML_FI_DEV_PCIE_REPLAY_COUNTER", 94), 0),
-    ("edpp_multiplier", getattr(N, "NVML_FI_DEV_EDPP_MULTIPLIER", 274), 0),
-    ("temp_slowdown_tlimit_c", getattr(N, "NVML_FI_DEV_TEMPERATURE_SLOWDOWN_TLIMIT", 194), 0),
 ]
 
 _OPTIONAL_GPM = [
@@ -68,9 +66,6 @@ _OPTIONAL_GPM = [
     ("gpm_fp32_util", "NVML_GPM_METRIC_FP32_UTIL"),
     ("gpm_fp64_util", "NVML_GPM_METRIC_FP64_UTIL"),
     ("gpm_int_util", "NVML_GPM_METRIC_INTEGER_UTIL"),
-    ("gpm_hmma_util", "NVML_GPM_METRIC_HMMA_UTIL"),
-    ("gpm_imma_util", "NVML_GPM_METRIC_IMMA_UTIL"),
-    ("gpm_fp8_util", "NVML_GPM_METRIC_FP8_UTIL"),
     ("gpm_graphics_util", "NVML_GPM_METRIC_GRAPHICS_UTIL"),
 ]
 
