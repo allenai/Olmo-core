@@ -379,3 +379,19 @@ def test_router_tp_accumulates_aux_losses_cpu():
         func_args=(torch.device("cpu"),),
         start_method="spawn",
     )
+
+
+def test_router_v2_compute_metrics_clones_assigned_tokens_before_reset():
+    """MoERouterV2.compute_metrics(reset=True) must clone per-expert token counts before reset_metrics() zeroes them."""
+    torch.manual_seed(0)
+    router = _build(top_k=2, num_experts=4, d_model=16, record_routing_batch_size=True)
+    x = torch.randn(2, 8, 16)
+    _, _, _, aux = router(x, False)
+    router.compute_aux_loss(*aux)
+    expected_counts = router.batch_size_per_expert.clone()
+
+    metrics = router.compute_metrics(reset=True)
+    returned_counts = torch.stack([metrics[f"expert {i} assigned tokens"][0] for i in range(4)])
+    torch.testing.assert_close(returned_counts, expected_counts)
+    assert returned_counts.sum().item() == 2 * 8 * 2
+    assert torch.all(router.batch_size_per_expert == 0)

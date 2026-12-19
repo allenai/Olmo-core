@@ -552,7 +552,7 @@ class MoERouterV2(nn.Module):
         if self.record_routing_batch_size:
             for i in range(self.num_experts):
                 out[f"expert {i} assigned tokens"] = (
-                    self.batch_size_per_expert[i],
+                    self.batch_size_per_expert[i].clone(),
                     ReduceType.mean,
                 )
 
