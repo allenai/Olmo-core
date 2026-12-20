@@ -764,6 +764,7 @@ def test_exponential_scheduler_integration(tiny_model):
     # Verify LR is correctly set in optimizer param group
     assert optimizer.param_groups[0]["lr"] == pytest.approx(lr_max, rel=1e-6)
 
+
 def test_cos_with_warmup_and_linear_decay_respects_t_max():
     initial_lr = 10.0
     scheduler = CosWithWarmupAndLinearDecay(
@@ -813,4 +814,3 @@ def test_linear_decay_schedulers_clamp_past_t_max():
         tensor_lr = scheduler.get_lr(torch.tensor(initial_lr), t_max + 500, t_max)
         assert isinstance(tensor_lr, torch.Tensor)
         assert tensor_lr.item() == pytest.approx(decay_min_lr)
-        
