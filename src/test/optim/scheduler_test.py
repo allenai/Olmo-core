@@ -3,13 +3,16 @@ import warnings
 from typing import List, Tuple, Type
 
 import pytest
+import torch
 
 import olmo_core.optim.scheduler as scheduler_module
 from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.optim import (
+    WSD,
     WSDS,
     ConstantWithWarmup,
     CosWithWarmup,
+    CosWithWarmupAndLinearDecay,
     ExponentialScheduler,
     InvSqrtWithWarmup,
     LinearWithWarmup,
@@ -760,3 +763,54 @@ def test_exponential_scheduler_integration(tiny_model):
 
     # Verify LR is correctly set in optimizer param group
     assert optimizer.param_groups[0]["lr"] == pytest.approx(lr_max, rel=1e-6)
+
+def test_cos_with_warmup_and_linear_decay_respects_t_max():
+    initial_lr = 10.0
+    scheduler = CosWithWarmupAndLinearDecay(
+        warmup=1_000,
+        t_max=10_000,
+        alpha_f=0.2,
+        decay_fraction=0.1,
+        decay_min_lr=0.5,
+    )
+    cosine_ref = CosWithWarmup(warmup=1_000, t_max=10_000, alpha_f=0.2)
+
+    # Caller passes a larger horizon (20_000), but scheduler.t_max (10_000) should govern
+    # both decay length (0.1 * 10_000 = 1_000) and decay window [9_000, 10_000].
+    caller_t_max = 20_000
+    assert scheduler.get_lr(initial_lr, 500, caller_t_max) == pytest.approx(5.0)
+    assert scheduler.get_lr(initial_lr, 5_000, caller_t_max) == pytest.approx(
+        cosine_ref.get_lr(initial_lr, 5_000, 10_000)
+    )
+
+    final_cosine_lr = cosine_ref.get_lr(initial_lr, 9_000, 10_000)
+    assert scheduler.get_lr(initial_lr, 9_000, caller_t_max) == pytest.approx(final_cosine_lr)
+    assert scheduler.get_lr(initial_lr, 9_500, caller_t_max) == pytest.approx(
+        0.5 + (final_cosine_lr - 0.5) * 0.5
+    )
+    assert scheduler.get_lr(initial_lr, 10_000, caller_t_max) == pytest.approx(0.5)
+    # Past self.t_max should clamp at decay_min_lr instead of going negative.
+    assert scheduler.get_lr(initial_lr, 12_000, caller_t_max) == pytest.approx(0.5)
+    assert scheduler.get_lr(initial_lr, 20_000, caller_t_max) == pytest.approx(0.5)
+
+
+def test_linear_decay_schedulers_clamp_past_t_max():
+    initial_lr = 10.0
+    t_max = 1_000
+    decay_min_lr = 0.5
+
+    schedulers = [
+        CosWithWarmupAndLinearDecay(
+            warmup=100, decay=200, decay_fraction=None, decay_min_lr=decay_min_lr
+        ),
+        WSD(warmup=100, decay=200, decay_fraction=None, decay_min_lr=decay_min_lr),
+        PowerLR(warmup=100, decay=200, decay_fraction=None, decay_min_lr=decay_min_lr),
+    ]
+    for scheduler in schedulers:
+        assert scheduler.get_lr(initial_lr, t_max, t_max) == pytest.approx(decay_min_lr)
+        assert scheduler.get_lr(initial_lr, t_max + 500, t_max) == pytest.approx(decay_min_lr)
+
+        tensor_lr = scheduler.get_lr(torch.tensor(initial_lr), t_max + 500, t_max)
+        assert isinstance(tensor_lr, torch.Tensor)
+        assert tensor_lr.item() == pytest.approx(decay_min_lr)
+        
