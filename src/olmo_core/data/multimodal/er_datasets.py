@@ -1065,6 +1065,7 @@ class ErDataset(EpochSeededExamples):
             branches,
             max_crops=cfg.max_crops,
             max_images=cfg.max_images,
+            p_high_res=cfg.p_high_res if len(images) == 1 else 0.0,
             loss_token_weighting=cfg.loss_token_weighting,
             message_weight=cfg.message_weight,
             token_ids=cfg.token_ids,
@@ -1091,6 +1092,10 @@ class _ErConfigBase(Config):
     """Require each source to have the row count ``er_v8`` was solved against and apply its row
     subset; ``False`` trains every row of whatever is on disk."""
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that a single-image example's image is cut into up to 24 crops instead of
+    ``max_crops`` (Molmo2's per-example high-resolution draw). Multi-image rows keep
+    ``max_crops``. 0 keeps every example at ``max_crops``."""
     max_images: int = 5
     """Images per example (mm_olmo stage 2's ``MAX_IMAGES_PER_EXAMPLE``); later images are cut."""
     loss_token_weighting: str = "root_subsegments_root_tokens"

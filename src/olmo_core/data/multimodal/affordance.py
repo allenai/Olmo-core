@@ -132,6 +132,10 @@ class AffordancePointsDatasetConfig(Config):
     """Text inside the points tag: the row's object (``"object"``) or its question
     (``"question"``, mm_olmo's text-format fallback)."""
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that an example's image is cut into up to 24 crops instead of ``max_crops``
+    (Molmo2's per-example high-resolution draw; see :class:`.academic_dataset.AcademicDatasetConfig`).
+    0 keeps every example at ``max_crops``."""
     loss_token_weighting: str = "none"
     message_weight: Optional[float] = None
     max_sequence_length: Optional[int] = None
@@ -261,6 +265,7 @@ class AffordancePointsDataset(EpochSeededExamples):
             self.load_image(index),
             [(question, answer)],
             max_crops=cfg.max_crops,
+            p_high_res=cfg.p_high_res,
             loss_token_weighting=cfg.loss_token_weighting,
             message_weight=cfg.message_weight,
             shuffle_rng=rng,

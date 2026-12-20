@@ -193,9 +193,9 @@ def main() -> None:
     parser.add_argument("--mixture", choices=("v1", "v4"), default="v1")
     parser.add_argument(
         "--variant",
-        choices=("base", "hires"),
+        choices=("base", "hires", "hires_all"),
         default="base",
-        help="v4 variant (olmo35_sft_mm_v4.VARIANTS); hires probes the 24-crop draws of H309",
+        help="v4 variant (olmo35_sft_mm_v4.VARIANTS); hires and hires_all probe the 24-crop draws of H309 and H310",
     )
     parser.add_argument("--n", type=int, default=N_PROBE, help="Rows drawn per source")
     parser.add_argument("--n-per-source", default="", help="name=N,... overrides of --n")

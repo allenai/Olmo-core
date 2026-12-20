@@ -247,6 +247,36 @@ def test_hires_variant_changes_only_the_crop_draw_of_doc_ocr_sources(name):
     assert hires.get("high_res_max_crops", v4.HIGH_RES_MAX_CROPS) == v4.HIGH_RES_MAX_CROPS
 
 
+@pytest.mark.parametrize("name", v4.SOURCES)
+def test_hires_all_variant_changes_only_the_crop_draw_of_all_high_res_sources(name):
+    base = v4.build_source_config(name).as_config_dict()
+    hires_all = v4.build_source_config(name, variant="hires_all").as_config_dict()
+    if name not in v4.ALL_HIGH_RES:
+        assert hires_all == base
+        return
+    changed = {k for k in base if base[k] != hires_all[k]}
+    assert changed == {"p_high_res"}
+    assert hires_all["p_high_res"] == v4.DOC_OCR_P_HIGH_RES
+    if name in v4.DOC_OCR_HIGH_RES:
+        assert hires_all == v4.build_source_config(name, variant="hires").as_config_dict()
+
+
+def test_hires_all_sources_are_single_image_and_disjoint_from_pointing():
+    assert not set(v4.SINGLE_IMAGE_HIGH_RES) & set(v4.DOC_OCR_HIGH_RES)
+    assert not set(v4.ALL_HIGH_RES) & set(v4.POINTING_HIGH_RES)
+    for name in v4.ALL_HIGH_RES:
+        assert v4.GROUPS[name] not in ("multi_image", "video_frames", "pointing")
+    assert "pixmo_multi_points_v2" not in v4.ALL_HIGH_RES
+
+
+def test_hires_all_means_replace_only_high_res_sources():
+    base, hires_all = v4.mean_tokens("base"), v4.mean_tokens("hires_all")
+    for name in v4.SOURCES:
+        if name not in v4.ALL_HIGH_RES:
+            assert hires_all[name] == base[name]
+    assert set(v4.missing_mean_tokens(hires_all)) <= set(v4.SINGLE_IMAGE_HIGH_RES)
+
+
 def test_unknown_variant_raises():
     with pytest.raises(ValueError):
         v4.build_source_config(v4.SOURCES[0], variant="lowres")

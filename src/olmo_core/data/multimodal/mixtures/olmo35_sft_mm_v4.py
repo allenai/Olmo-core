@@ -381,9 +381,10 @@ MEAN_LOSS_WEIGHTS: Dict[str, float] = {
 """Mean summed loss weight per example, same probes and coverage as :data:`MEAN_TOKENS`."""
 
 
-VARIANTS: Tuple[str, ...] = ("base", "hires")
+VARIANTS: Tuple[str, ...] = ("base", "hires", "hires_all")
 """Variants of the v4 mixture. ``base`` is H306's v4; ``hires`` (H309) draws 30% of the examples
-of :data:`DOC_OCR_HIGH_RES` at up to :data:`HIGH_RES_MAX_CROPS` crops, at the same token shares."""
+of :data:`DOC_OCR_HIGH_RES` at up to :data:`HIGH_RES_MAX_CROPS` crops, at the same token shares;
+``hires_all`` (H310) draws 30% of the examples of :data:`ALL_HIGH_RES` the same way."""
 
 DOC_OCR_P_HIGH_RES = 0.30
 """``p_high_res`` of the ``hires`` variant on :data:`DOC_OCR_HIGH_RES` (the pointing rate,
@@ -395,6 +396,54 @@ DOC_OCR_HIGH_RES: Tuple[str, ...] = (
 )
 """The document and chart QA sources and the OCR replay: the sources the ``hires`` variant draws
 at high resolution."""
+
+SINGLE_IMAGE_HIGH_RES: Tuple[str, ...] = (
+    *(name for name in SOURCES if GROUPS[name] in ("captions", "general_vqa", "math")),
+    "affordance_hova",
+    "affordance_reasonaff",
+    "er_robopoint",
+    "er_refspatial",
+    "er_spatial_qa",
+    "er_traces",
+    "er_fit_yesno",
+    "er_dopoints_mcq",
+)
+"""The single-image sources outside :data:`DOC_OCR_HIGH_RES` and the pointing sources that the
+``hires_all`` variant adds (H310). The 24-crop tiler does not upscale, so a source whose images
+are small (COCO, A-OKVQA, TallyQA, ScienceQA, TabMWP) builds the same crops either way. The ER
+loaders draw high resolution only on their single-image rows. Multi-image, video-frame and
+multi-view sources, and ``pixmo_multi_points_v2`` (no high-res draw in mm_olmo either), keep
+their crop budgets; the pointing sources keep :data:`POINTING_HIGH_RES`."""
+
+ALL_HIGH_RES: Tuple[str, ...] = (*DOC_OCR_HIGH_RES, *SINGLE_IMAGE_HIGH_RES)
+"""The sources the ``hires_all`` variant draws at high resolution."""
+
+_HIRES_ALL_MEAN_TOKENS: Dict[str, float] = {
+    "a_okvqa_da": 795.0,  # n=400
+    "a_okvqa_mc": 817.6,  # n=400
+    "affordance_hova": 1313.2,  # n=400
+    "affordance_reasonaff": 1030.7,  # n=400
+    "coco_2014_vqa_multi": 891.0,  # n=400
+    "cosyn_math_exp": 1528.6,  # n=400
+    "er_dopoints_mcq": 1156.4,  # n=400
+    "er_fit_yesno": 854.9,  # n=400
+    "er_refspatial": 1606.3,  # n=400
+    "er_robopoint": 860.5,  # n=400
+    "er_spatial_qa": 850.9,  # n=400
+    "er_traces": 1233.6,  # n=400
+    "okvqa": 787.1,  # n=400
+    "pixmo_ask_model_anything": 1400.9,  # n=400
+    "pixmo_cap": 1470.6,  # n=400
+    "pixmo_cap_qa_as_user_qa": 1577.4,  # n=400
+    "pixmo_clocks": 1243.1,  # n=400
+    "science_qa_img": 755.4,  # n=400
+    "tabwmp_da": 508.6,  # n=400
+    "tally_qa": 771.0,  # n=400
+}
+"""Mean tokens per example of :data:`SINGLE_IMAGE_HIGH_RES` under the ``hires_all`` variant
+(``src/scripts/olmo35_sft_mm_probe.py --mixture v4 --variant hires_all``, 2026-12-20, seed 0, epoch 0,
+400 rows per source; receipt
+``/weka/oe-training-default/jasonr/mmsft-v4-data/probe-v4-hires-all/probe.json``)."""
 
 _HIRES_MEAN_TOKENS: Dict[str, float] = {
     "ai2_diagram_v2_mix_transparent": 869.8,  # n=400
@@ -438,14 +487,18 @@ def _check_variant(variant: str) -> None:
 
 def mean_tokens(variant: str = "base") -> Dict[str, float]:
     """Measured mean tokens per example of every source under ``variant``: :data:`MEAN_TOKENS`,
-    with the ``hires`` measurements in place of the base ones for :data:`DOC_OCR_HIGH_RES`. A
+    with the ``hires`` (and ``hires_all``) measurements in place of the base ones for the sources
+    the variant draws at high resolution. A
     high-res source without a ``hires`` measurement is left out, so
     :func:`missing_mean_tokens` reports it."""
     _check_variant(variant)
     if variant == "base":
         return dict(MEAN_TOKENS)
-    out = {n: v for n, v in MEAN_TOKENS.items() if n not in DOC_OCR_HIGH_RES}
+    high_res = DOC_OCR_HIGH_RES if variant == "hires" else ALL_HIGH_RES
+    out = {n: v for n, v in MEAN_TOKENS.items() if n not in high_res}
     out.update(_HIRES_MEAN_TOKENS)
+    if variant == "hires_all":
+        out.update(_HIRES_ALL_MEAN_TOKENS)
     return out
 
 
@@ -562,7 +615,8 @@ def build_source_config(
         original locations. ``None`` keeps each loader's defaults.
     :param variant: One of :data:`VARIANTS`. ``hires`` sets ``p_high_res`` to
         :data:`DOC_OCR_P_HIGH_RES` (and ``high_res_max_crops`` to :data:`HIGH_RES_MAX_CROPS` where
-        the config has it) on :data:`DOC_OCR_HIGH_RES`; every other source is built as in ``base``.
+        the config has it) on :data:`DOC_OCR_HIGH_RES`, ``hires_all`` on :data:`ALL_HIGH_RES`; every
+        other source is built as in ``base``.
 
     :raises KeyError: If ``name`` is not a v4 source.
     :raises NotImplementedError: If the source's loader is not ported yet (:data:`PENDING_PORT`).
@@ -571,7 +625,9 @@ def build_source_config(
     config = _build_source_config(
         name, seed=seed, token_ids=token_ids, max_sequence_length=max_sequence_length
     )
-    if variant == "hires" and name in DOC_OCR_HIGH_RES:
+    if (variant == "hires" and name in DOC_OCR_HIGH_RES) or (
+        variant == "hires_all" and name in ALL_HIGH_RES
+    ):
         if not hasattr(config, "p_high_res"):
             raise AttributeError(f"{type(config).__name__} has no field 'p_high_res'")
         setattr(config, "p_high_res", DOC_OCR_P_HIGH_RES)
