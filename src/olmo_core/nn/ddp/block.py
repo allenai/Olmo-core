@@ -260,9 +260,14 @@ class OLMoDDPTransformerBlockConfig(TransformerBlockConfig):
         )
 
         if self.name == TransformerBlockType.moe_fused_v2:
-            return OLMoDDPTransformerBlock(**kwargs)
+            return self._build_block(**kwargs)
         else:
             raise NotImplementedError(self.name)
+
+    def _build_block(self, **kwargs) -> "OLMoDDPTransformerBlock":
+        """Construct the block from the resolved constructor kwargs; subclasses of this config
+        override it to build a subclass of :class:`OLMoDDPTransformerBlock`."""
+        return OLMoDDPTransformerBlock(**kwargs)
 
     def num_params(self, d_model: int) -> int:
         block_params = 0

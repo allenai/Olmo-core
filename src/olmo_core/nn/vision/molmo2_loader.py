@@ -49,12 +49,13 @@ Usage::
 """
 
 import logging
-from typing import Any, Dict, Optional, Tuple
+import math
+from typing import Any, Dict, Optional, Tuple, cast
 
 import torch
 
 from ...config import DType
-from ..transformer import TransformerConfig
+from ..transformer import TransformerBlockConfig, TransformerConfig
 from .config import VisionEncoderConfig, VisionEncoderType
 from .connector import ImagePoolingType, ImageProjectorType, VisionConnectorConfig
 from .multimodal import MultimodalLMConfig
@@ -504,24 +505,14 @@ def _build_lm_config(text_cfg, total_vocab_size: int, n_extra_vocab: int = 0) ->
             dtype=DType.float32,
         )
     if hidden_size == 4096 and n_layers == 32:
-        # Olmo3-7B layout (per-channel qk_norm).
-        rope_scaling_layers = getattr(text_cfg, "rope_scaling_layers", None)
-        if rope_scaling_layers is not None:
-            # Molmo2-O-7B uses per-layer YaRN attention scaling (attention_factor ≈ 1.208)
-            # on a subset of layers.  MultimodalLM currently applies a single global
-            # RoPE config, so the per-layer attention_factor is silently ignored.  Logit
-            # magnitudes will differ from HF's reference by ~3-4 nats for short sequences;
-            # predicted argmax still matches for text-only paths.
-            log.warning(
-                "Molmo2 text config has 'rope_scaling_layers=%s', indicating per-layer "
-                "YaRN attention scaling (attention_factor=%.4f).  "
-                "MultimodalLM does not support per-layer RoPE variants; "
-                "logit magnitudes may differ from the HF reference.",
-                rope_scaling_layers[:4],
-                text_cfg.rope_scaling.get("attention_factor", float("nan")),
-            )
-        return TransformerConfig.olmo3_7B(
+        # Olmo3-7B layout (per-channel qk_norm). Molmo2-O-7B applies YaRN only to the layers
+        # listed in `rope_scaling_layers`; `_apply_hf_rope_scaling` mirrors that per layer.
+        # No sliding window: OLMo3's [4096, 4096, 4096, -1] pattern is dropped because
+        # neither HF Molmo2 (`text_config.sliding_window` is None, plain causal mask) nor
+        # mm_olmo, which trained Molmo2-O-7B, ever applies one.
+        lm_cfg = TransformerConfig.olmo3_7B(
             vocab_size=total_vocab_size,
+            sliding_window=None,
             n_extra_vocab=n_extra_vocab,
             rope_theta=rope_theta,
             # mm_olmo's Molmo2 llm configs all set `rope_full_precision: true`.
@@ -529,10 +520,96 @@ def _build_lm_config(text_cfg, total_vocab_size: int, n_extra_vocab: int = 0) ->
             attn_backend=attn_backend,
             dtype=DType.float32,
         )
+        return _apply_hf_rope_scaling(lm_cfg, text_cfg)
     raise Molmo2LoaderError(
         f"No matching TransformerConfig factory for HF Molmo2 text_config: "
         f"hidden_size={hidden_size}, n_layers={n_layers}, qk_norm_type={qk_norm_type!r}"
     )
+
+
+def _apply_hf_rope_scaling(lm_cfg: TransformerConfig, text_cfg) -> TransformerConfig:
+    """Apply an HF Molmo2 ``text_config.rope_scaling`` to ``lm_cfg``.
+
+    HF Molmo2 keeps two rotary embeddings when ``rope_scaling_layers`` is set: the scaled
+    one for the listed layers and the unscaled default for the rest (Molmo2-O-7B scales
+    three of every four layers, the ones OLMo3 runs with a sliding window, and leaves every
+    fourth layer unscaled: the reverse of :meth:`TransformerConfig.with_rope_scaling`'s
+    default). Those layers get a
+    ``block_overrides`` entry whose RoPE carries the scaling; with no
+    ``rope_scaling_layers`` every layer is scaled.
+
+    :param lm_cfg: The LM config built from the HF dimensions, without RoPE scaling.
+    :param text_cfg: The HF Molmo2 ``text_config``.
+
+    :returns: ``lm_cfg`` unchanged when the checkpoint has no RoPE scaling, else a scaled copy.
+
+    :raises Molmo2LoaderError: For a scaling type other than YaRN, YaRN parameters that do
+        not reproduce HF's, or an ``lm_cfg`` that already has block overrides.
+    """
+    from olmo_core.nn.attention import AttentionConfig
+    from olmo_core.nn.rope import YaRNRoPEScalingConfig
+
+    rope_scaling = getattr(text_cfg, "rope_scaling", None)
+    if not rope_scaling:
+        return lm_cfg
+    rope_type = rope_scaling.get("rope_type", rope_scaling.get("type"))
+    if rope_type in (None, "default"):
+        return lm_cfg
+    if rope_type != "yarn":
+        raise Molmo2LoaderError(f"Unsupported Molmo2 rope_scaling type {rope_type!r}")
+
+    factor = float(rope_scaling["factor"])
+    old_context_len = int(rope_scaling.get("original_max_position_embeddings", 0) or 0)
+    if old_context_len:
+        # HF's YaRN init replaces `factor` with this ratio when the original length is given.
+        hf_factor = text_cfg.max_position_embeddings / old_context_len
+        if not math.isclose(hf_factor, factor):
+            raise Molmo2LoaderError(
+                f"YaRN factor {factor} disagrees with max_position_embeddings / "
+                f"original_max_position_embeddings = {hf_factor}"
+            )
+    else:
+        old_context_len = int(text_cfg.max_position_embeddings)
+    scaling = YaRNRoPEScalingConfig(
+        factor=factor,
+        beta_fast=int(rope_scaling.get("beta_fast", 32)),
+        beta_slow=int(rope_scaling.get("beta_slow", 1)),
+        old_context_len=old_context_len,
+    )
+    attention_factor = rope_scaling.get("attention_factor")
+    if attention_factor is not None and not math.isclose(
+        float(attention_factor), scaling.get_attention_rescale_factor(), rel_tol=1e-6
+    ):
+        raise Molmo2LoaderError(
+            f"YaRN attention_factor {attention_factor} differs from the m-scale value "
+            f"{scaling.get_attention_rescale_factor()} that YaRNRoPEScalingConfig applies"
+        )
+
+    layers = getattr(text_cfg, "rope_scaling_layers", None)
+    if layers is None:
+        return lm_cfg.with_rope_scaling(scaling, full_attn_layers_only=False)
+    if lm_cfg.block_overrides:
+        raise Molmo2LoaderError("Cannot apply per-layer RoPE scaling over existing block_overrides")
+    if isinstance(lm_cfg.block, dict):
+        raise Molmo2LoaderError("Per-layer RoPE scaling needs a single block config")
+
+    new_cfg = lm_cfg.copy()
+    overrides = {}
+    for layer in sorted(int(i) for i in layers):
+        if not 0 <= layer < new_cfg.n_layers:
+            raise Molmo2LoaderError(
+                f"rope_scaling_layers entry {layer} is out of range for {new_cfg.n_layers} layers"
+            )
+        block = cast(TransformerBlockConfig, new_cfg.block).copy()
+        attention = block.sequence_mixer
+        if not isinstance(attention, AttentionConfig) or attention.rope is None:
+            raise Molmo2LoaderError("Per-layer RoPE scaling needs attention blocks with RoPE")
+        rope = attention.rope.copy()
+        rope.scaling = scaling
+        attention.rope = rope
+        overrides[layer] = block
+    new_cfg.block_overrides = overrides
+    return new_cfg
 
 
 def _effective_vit_layers(vit_cfg, vit_layers: list[int]) -> int:

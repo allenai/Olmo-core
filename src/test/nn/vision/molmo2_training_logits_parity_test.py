@@ -41,16 +41,9 @@ from .multimodal_test import (
 @requires_gpu
 @pytest.mark.parametrize("model_id", MOLMO2_VARIANTS)
 def test_molmo2_training_loss_parity(model_id: str):
-    """Logits (all response positions) and the float-weighted loss match HF.
-
-    .. note::
-        Molmo2-O-7B uses per-layer YaRN attention scaling not yet implemented in
-        :class:`MultimodalLM`; skipped (same as the inference parity tests).
-    """
+    """Logits (all response positions) and the float-weighted loss match HF."""
     if not _hf_cache_has(model_id):
         pytest.skip(f"{model_id} not in HF cache")
-    if "O-7B" in model_id:
-        pytest.skip(f"{model_id} uses per-layer YaRN attention scaling; training parity skipped.")
 
     device = torch.device("cuda")
     dtype = torch.bfloat16
