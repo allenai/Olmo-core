@@ -78,7 +78,7 @@ def _patch_remote_code(model_cls) -> None:
         return mask.masked_fill(~allowed, torch.finfo(x.dtype).min)
 
     create_causal_mask._olmo_shim = True  # type: ignore[attr-defined]
-    mod.create_causal_mask = create_causal_mask
+    mod.create_causal_mask = create_causal_mask  # type: ignore[attr-defined]
 
 
 # The inter-chunk recurrence in the checkpoint's ``NemotronHMamba2Mixer.torch_forward``.
@@ -110,8 +110,11 @@ def _fix_remote_mamba_chunk_recurrence(mod) -> None:
     src = textwrap.dedent(inspect.getsource(mixer_cls.torch_forward))
     assert src.count(_REMOTE_CHUNK_BUG) == 1, "remote Mamba2 torch_forward changed; re-check fix"
     namespace: dict = {}
-    exec(compile(src.replace(_REMOTE_CHUNK_BUG, _REMOTE_CHUNK_FIX), mod.__file__, "exec"),
-         mod.__dict__, namespace)
+    exec(
+        compile(src.replace(_REMOTE_CHUNK_BUG, _REMOTE_CHUNK_FIX), mod.__file__, "exec"),
+        mod.__dict__,
+        namespace,
+    )
     fixed = namespace["torch_forward"]
     fixed._olmo_fixed = True
     mixer_cls.torch_forward = fixed
@@ -463,9 +466,9 @@ def _use_installed_mamba_kernels() -> None:
         # transformers resolves each op as a top-level attribute first; set them explicitly so
         # the lookup does not depend on submodule attributes being attached to the package.
         mamba_ssm = types.ModuleType("mamba_ssm_triton_ops")
-        mamba_ssm.selective_state_update = sst.selective_state_update
-        mamba_ssm.mamba_chunk_scan_combined = ssd.mamba_chunk_scan_combined
-        mamba_ssm.mamba_split_conv1d_scan_combined = ssd.mamba_split_conv1d_scan_combined
+        mamba_ssm.selective_state_update = sst.selective_state_update  # type: ignore[attr-defined]
+        mamba_ssm.mamba_chunk_scan_combined = ssd.mamba_chunk_scan_combined  # type: ignore[attr-defined]
+        mamba_ssm.mamba_split_conv1d_scan_combined = ssd.mamba_split_conv1d_scan_combined  # type: ignore[attr-defined]
     except Exception as e:  # noqa: BLE001
         pytest.skip(f"mamba_ssm / causal_conv1d kernels unavailable: {e}")
     from transformers.integrations import hub_kernels

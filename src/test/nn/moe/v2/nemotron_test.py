@@ -140,5 +140,7 @@ def test_nemotron_moe_grouped_cuda_matches_loop(monkeypatch, dtype):
         monkeypatch.setattr(nemotron_mod, "requires_host_side_split_sizes", lambda: True)
         loop = moe(x).float()
     rel = ((grouped - loop).norm() / loop.norm()).item()
-    print(f"{dtype}: grouped vs loop rel diff {rel:.3e}, max abs {(grouped - loop).abs().max():.3e}")
+    print(
+        f"{dtype}: grouped vs loop rel diff {rel:.3e}, max abs {(grouped - loop).abs().max():.3e}"
+    )
     assert rel < (1e-5 if dtype == DType.float32 else 2e-2)

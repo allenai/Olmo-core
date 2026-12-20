@@ -58,6 +58,7 @@ def _olmo_model(hf_config, device: str = "cpu"):
     return config.build(init_device=device).eval()
 
 
+@requires_fla
 def test_qwen3_5_moe_convert_strict_load():
     hf_model = _tiny_hf_model()
     hf_state = dict(hf_model.state_dict())

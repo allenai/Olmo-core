@@ -186,9 +186,10 @@ def _mamba2_sequential_reference(module, x: torch.Tensor) -> torch.Tensor:
     ys = []
     for t in range(T):
         dA = torch.exp(dt[:, t] * A)
-        state = state * dA[:, :, None, None] + (dt[:, t, :, None] * xs[:, t])[..., None] * B[
-            :, t, :, None, :
-        ]
+        state = (
+            state * dA[:, :, None, None]
+            + (dt[:, t, :, None] * xs[:, t])[..., None] * B[:, t, :, None, :]
+        )
         y = torch.einsum("bhpn,bhn->bhp", state, C[:, t]) + m.D.double()[None, :, None] * xs[:, t]
         ys.append(y)
     return torch.stack(ys, dim=1).reshape(x.shape[0], T, -1)
@@ -219,7 +220,7 @@ def test_nemotron_mamba2_chunked_scan_matches_sequential_recurrence(seq_len, n_g
         module.dt_bias.uniform_(-2.0, 1.0)
         module.D.uniform_(0.0, 0.2)
     x = torch.randn(2, seq_len, d_model)
-    captured = {}
+    captured: dict[str, torch.Tensor] = {}
     hook = module.norm.register_forward_hook(lambda m, a, o: captured.__setitem__("y", a[0]))
     with torch.no_grad():
         module(x)

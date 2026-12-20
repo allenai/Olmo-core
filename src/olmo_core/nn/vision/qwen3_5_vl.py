@@ -851,7 +851,9 @@ def _cached_gdn_forward(gdn: nn.Module, slot: _Slot):
     ``kernel_size - 1`` inputs. Prefill runs the chunked kernel; single-token decode steps run
     fla's fused recurrent kernel when available.
     """
-    from olmo_core.nn.attention.flash_linear_attn_api import dispatch_chunk_gated_delta_rule
+    from olmo_core.nn.attention.flash_linear_attn_api import (
+        dispatch_chunk_gated_delta_rule,
+    )
 
     step_kernel = _recurrent_step_kernel()
 

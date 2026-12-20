@@ -34,7 +34,10 @@ from torch import nn
 from olmo_core.config import Config, DType
 from olmo_core.nn.attention import Attention
 from olmo_core.nn.attention.recurrent import GatedDeltaNetConfig
-from olmo_core.nn.ddp.block import OLMoDDPTransformerBlock, OLMoDDPTransformerBlockConfig
+from olmo_core.nn.ddp.block import (
+    OLMoDDPTransformerBlock,
+    OLMoDDPTransformerBlockConfig,
+)
 from olmo_core.nn.transformer.config import OLMoDDPModelConfig, TransformerBlockConfig
 
 __all__ = [
@@ -801,7 +804,10 @@ def build_qwen4_moe_config_from_hf_config(
 
     :returns: ``(lm_config, qwen4_options)``.
     """
-    from olmo_core.nn.moe.v2.qwen import build_qwen3_moe_config, get_qwen3_moe_text_config_overrides
+    from olmo_core.nn.moe.v2.qwen import (
+        build_qwen3_moe_config,
+        get_qwen3_moe_text_config_overrides,
+    )
 
     text = dict(hf_config.get("text_config", hf_config))
     if text.get("layer_types") is not None:

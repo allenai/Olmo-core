@@ -15,8 +15,14 @@ from olmo_core.distributed.parallel.context_parallel import (
     all_to_all_single_hp2cp,
 )
 from olmo_core.nn.attention.base import SequenceMixer, SequenceMixerConfig
-from olmo_core.nn.attention.flash_linear_attn_api import dispatch_chunk_gated_delta_rule, has_fla
-from olmo_core.nn.attention.ring import RingContextParallelStyle, UlyssesContextParallelStyle
+from olmo_core.nn.attention.flash_linear_attn_api import (
+    dispatch_chunk_gated_delta_rule,
+    has_fla,
+)
+from olmo_core.nn.attention.ring import (
+    RingContextParallelStyle,
+    UlyssesContextParallelStyle,
+)
 from olmo_core.nn.buffer_cache import BufferCache
 from olmo_core.nn.convolution import CausalConv1d
 from olmo_core.nn.feed_forward import ActivationFunction
@@ -251,7 +257,11 @@ class GatedDeltaNet(SequenceMixer):
         std: float = 0.02,
         generator: Optional[torch.Generator] = None,
     ) -> None:
-        from olmo_core.nn.transformer.init import InitMethod, init_linear, init_linear_nanochat
+        from olmo_core.nn.transformer.init import (
+            InitMethod,
+            init_linear,
+            init_linear_nanochat,
+        )
 
         if init_method == InitMethod.fan_in:
             raise NotImplementedError(

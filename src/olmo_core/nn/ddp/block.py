@@ -34,9 +34,14 @@ from ..moe.v2.activation_debug import (
     EP_NO_SYNC_SAVED_ACTIVATIONS_DEBUG_ENABLED,
     maybe_dump_ep_no_sync_saved_activations,
 )
-from ..moe.v2.checkpointing import get_rowwise_checkpoint_state, is_checkpoint_recomputing
+from ..moe.v2.checkpointing import (
+    get_rowwise_checkpoint_state,
+    is_checkpoint_recomputing,
+)
 from ..moe.v2.ep_config import ExpertParallelConfig, ExpertParallelPath
-from ..moe.v2.ep_no_sync_1d import combined_forward_ep_no_sync_1d as _combined_forward_ep_no_sync_1d
+from ..moe.v2.ep_no_sync_1d import (
+    combined_forward_ep_no_sync_1d as _combined_forward_ep_no_sync_1d,
+)
 from ..moe.v2.ep_no_sync_buffers import (
     _NoSyncSymmSharedPool,
     resolve_ep_no_sync_rowwise_symm_options,
