@@ -597,6 +597,7 @@ class CosWithWarmupAndLinearDecay(CosWithWarmup):
     def get_lr(
         self, initial_lr: Union[float, torch.Tensor], current: int, t_max: int
     ) -> Union[float, torch.Tensor]:
+        t_max = t_max if self.t_max is None else self.t_max
         if self.decay is None:
             assert self.decay_fraction is not None
             decay = round(t_max * self.decay_fraction)
@@ -850,7 +851,7 @@ def _linear_decay(
     if isinstance(initial_lr, float):  # not worth the potential host-device sync if it's a tensor
         assert 0 <= decay_min_lr < initial_lr
 
-    return decay_min_lr + (initial_lr - decay_min_lr) * min(step_from_end, decay) / decay
+    return decay_min_lr + (initial_lr - decay_min_lr) * min(max(step_from_end, 0), decay) / decay
 
 
 @Scheduler.register("sequential")
