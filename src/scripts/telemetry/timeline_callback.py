@@ -1772,7 +1772,7 @@ def sampler_post_setup_cmd(
         f'sleep 10 && tail -n 5 "{host_dir}/sampler.log"'
     )
     if extra_post_setup:
-        return f"({extra_post_setup}) && {sampler}"
+        return f"{{ {extra_post_setup}; }} && {sampler}"
     return sampler
 
 

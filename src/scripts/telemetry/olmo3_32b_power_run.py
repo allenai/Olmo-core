@@ -546,7 +546,7 @@ def finalize_config(config: ExperimentConfig):
     if extra_setup_cmds:
         joined = " && ".join(extra_setup_cmds)
         config.launch.post_setup = (
-            f"({config.launch.post_setup}) && {joined}" if config.launch.post_setup else joined
+            f"{{ {config.launch.post_setup}; }} && {joined}" if config.launch.post_setup else joined
         )
 
     env = {e.name: e for e in config.launch.env_vars}

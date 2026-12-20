@@ -484,9 +484,9 @@ def finalize_config(config: ExperimentConfig):
             'pip install -q --no-deps "flash-linear-attention==0.5.2"'
         )
         config.launch.post_setup = (
-            f"({config.launch.post_setup}) && ({fla_cmd})"
+            f"{{ {config.launch.post_setup}; }} && {{ {fla_cmd}; }}"
             if config.launch.post_setup
-            else f"({fla_cmd})"
+            else f"{{ {fla_cmd}; }}"
         )
 
     # Forward all script toggles into the remote container.
