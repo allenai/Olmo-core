@@ -1852,7 +1852,7 @@ def test_video_exact_mode_invalid_bounds_missing_media_conflicting_grids_and_dri
     )
 
     def _build_pair(
-        name: str, row0: dict, *, decoder=None, tol: float = 0.15
+        name: str, row0: dict, *, decoder=None, tol: float | None = None
     ) -> VideoMidtrainingDataset:
         row1 = {
             "id": "safe_row1",
@@ -1867,8 +1867,13 @@ def test_video_exact_mode_invalid_bounds_missing_media_conflicting_grids_and_dri
             ],
         }
         d = _write_indexed_arrow(tmp_path / name, [row0, row1], schema)
-        cfg = build_regenerated_video_source(str(d), sequence_length=16384)
-        cfg.exact_time_tol_sec = tol
+        cfg = (
+            build_regenerated_video_source(str(d), sequence_length=16384)
+            if tol is None
+            else build_regenerated_video_source(
+                str(d), sequence_length=16384, exact_time_tol_sec=tol
+            )
+        )
         return VideoMidtrainingDataset(cfg, tok, frame_decoder=decoder)
 
     base_row = {
@@ -1951,8 +1956,20 @@ def test_video_exact_mode_invalid_bounds_missing_media_conflicting_grids_and_dri
     ex_ok = ds_same_grid[0]
     assert "ROW0_TARGET" in tok.decode(ex_ok["input_ids"])
 
-    # 4. Excessive decoding drift (positive +0.20s AND negative -0.20s) MUST raise OLMoConfigurationError!
-    def _drifting_decoder_pos(
+    # 4. Production build_regenerated_video_source() default MUST enforce strict 55 ms tolerance
+    #    (rejecting decoded 0.91s for requested 0.70s, +0.06s, and -0.06s WITHOUT manual overrides!).
+    cfg_default = build_regenerated_video_source(
+        str(tmp_path / "identical_row_branch_grid"), sequence_length=16384
+    )
+    assert cfg_default.exact_time_tol_sec == pytest.approx(0.055)
+    with pytest.raises(OLMoConfigurationError, match="exact_time_tol_sec"):
+        build_regenerated_video_source(
+            str(tmp_path / "identical_row_branch_grid"),
+            sequence_length=16384,
+            exact_time_tol_sec=0.25,
+        )
+
+    def _drifting_decoder_091(
         vpath,
         s0,
         s1,
@@ -1961,11 +1978,12 @@ def test_video_exact_mode_invalid_bounds_missing_media_conflicting_grids_and_dri
         max_s,
         required_times=None,
         exact_required_times=False,
-        exact_time_tol_sec=0.15,
+        exact_time_tol_sec=0.055,
     ):
-        return [Image.new("RGB", (32, 32)), Image.new("RGB", (32, 32))], [0.0, 0.90]
+        # Exact auditor reproduction: requested 0.70s, decoded 0.91s (+210 ms drift).
+        return [Image.new("RGB", (32, 32)), Image.new("RGB", (32, 32))], [0.0, 0.91]
 
-    def _drifting_decoder_neg(
+    def _drifting_decoder_pos_60ms(
         vpath,
         s0,
         s1,
@@ -1974,11 +1992,28 @@ def test_video_exact_mode_invalid_bounds_missing_media_conflicting_grids_and_dri
         max_s,
         required_times=None,
         exact_required_times=False,
-        exact_time_tol_sec=0.15,
+        exact_time_tol_sec=0.055,
     ):
-        return [Image.new("RGB", (32, 32)), Image.new("RGB", (32, 32))], [-0.20, 0.70]
+        return [Image.new("RGB", (32, 32)), Image.new("RGB", (32, 32))], [0.0, 0.76]
 
-    for tag, dec in [("pos_drift", _drifting_decoder_pos), ("neg_drift", _drifting_decoder_neg)]:
-        ds_drift = _build_pair(f"drift_{tag}", base_row, decoder=dec, tol=0.15)
+    def _drifting_decoder_neg_60ms(
+        vpath,
+        s0,
+        s1,
+        fps,
+        max_f,
+        max_s,
+        required_times=None,
+        exact_required_times=False,
+        exact_time_tol_sec=0.055,
+    ):
+        return [Image.new("RGB", (32, 32)), Image.new("RGB", (32, 32))], [-0.06, 0.70]
+
+    for tag, dec in [
+        ("pos_091_default", _drifting_decoder_091),
+        ("pos_60ms_default", _drifting_decoder_pos_60ms),
+        ("neg_60ms_default", _drifting_decoder_neg_60ms),
+    ]:
+        ds_drift = _build_pair(f"drift_{tag}", base_row, decoder=dec)
         with pytest.raises(OLMoConfigurationError, match="drift exceeded tolerance"):
             _ = ds_drift[0]

@@ -444,6 +444,13 @@ def build_stage1_v9_sources(
     return {k: all_builders[k] for k in sorted(wanted)}
 
 
+#: Strict per-frame decoded PTS drift tolerance (seconds) enforced by default for
+#: teacher-regenerated video sources (empirically 11x the observed 5.0 ms max drift on
+#: exact physical timestamps across 250 real MP4s, while strictly rejecting >= 2-frame drift).
+REGENERATED_VIDEO_EXACT_TIME_TOL_SEC: float = 0.055
+REGENERATED_VIDEO_MAX_EXACT_TIME_TOL_SEC: float = 0.10
+
+
 def build_regenerated_video_source(
     dataset_path: str,
     *,
@@ -452,25 +459,39 @@ def build_regenerated_video_source(
     message_format: SftMessageFormat = "document",
     annotation_sampling: AnnotationSampling = "all",
     max_frames_override: Optional[int] = None,
+    exact_time_tol_sec: float = REGENERATED_VIDEO_EXACT_TIME_TOL_SEC,
 ) -> VideoMidtrainingDatasetConfig:
     """Build a production :class:`VideoMidtrainingDatasetConfig` for teacher-regenerated video
     datasets (e.g., Track T2 Koala, Track T3a Action100M).
 
-    Enforces ``preserve_required_times_exact=True``, ``default_fps_mode='long_horizon'`` (up to
-    64 exact teacher frames), and ``max_sequence_length >= 16384`` so regenerated video training
-    cannot silently drop, clamp, or drift off teacher-sampled frames.
+    Enforces ``preserve_required_times_exact=True``, strict ``exact_time_tol_sec=0.055`` (55 ms,
+    capped at 100 ms), ``default_fps_mode='long_horizon'`` (up to 64 exact teacher frames), and
+    ``max_sequence_length >= 16384`` so regenerated video training cannot silently drop, clamp,
+    or drift off teacher-sampled frames.
     """
+    import math
+
     validate_coord_format(coord_format)
     if sequence_length < 16384:
         raise OLMoConfigurationError(
             f"Regenerated video sources require sequence_length >= 16384 for long-horizon exact "
             f"teacher-frame parity, got {sequence_length}."
         )
+    if (
+        isinstance(exact_time_tol_sec, bool)
+        or not math.isfinite(float(exact_time_tol_sec))
+        or not (0.0 < float(exact_time_tol_sec) <= REGENERATED_VIDEO_MAX_EXACT_TIME_TOL_SEC)
+    ):
+        raise OLMoConfigurationError(
+            f"Regenerated video sources require exact_time_tol_sec in "
+            f"(0.0, {REGENERATED_VIDEO_MAX_EXACT_TIME_TOL_SEC}], got {exact_time_tol_sec!r}."
+        )
     return VideoMidtrainingDatasetConfig(
         dataset_path=dataset_path,
         default_fps_mode="long_horizon",
         max_frames_override=max_frames_override,
         preserve_required_times_exact=True,
+        exact_time_tol_sec=float(exact_time_tol_sec),
         frame_max_crops=0,
         coord_format=coord_format,
         max_sequence_length=sequence_length,
