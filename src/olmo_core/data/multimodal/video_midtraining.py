@@ -15,6 +15,7 @@ Expected prepared Arrow manifest schema:
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
@@ -195,6 +196,26 @@ def decode_video_frames_pyav(
     """
     import av
 
+    if exact_required_times:
+        if isinstance(start_sec, bool) or isinstance(end_sec, bool):
+            raise ValueError(
+                f"Boolean clip bounds in exact mode: start_sec={start_sec!r}, end_sec={end_sec!r}"
+            )
+        if not math.isfinite(float(start_sec)) or not math.isfinite(float(end_sec)):
+            raise ValueError(
+                f"Non-finite clip bounds in exact mode: start_sec={start_sec!r}, end_sec={end_sec!r}"
+            )
+        if float(start_sec) < 0.0:
+            raise ValueError(f"Negative start_sec={start_sec} not allowed in exact mode")
+        if float(end_sec) < 0.0:
+            raise ValueError(f"Negative end_sec={end_sec} not allowed in exact mode")
+        if float(end_sec) > 0.0 and float(end_sec) <= float(start_sec):
+            raise ValueError(
+                f"Invalid clip bounds in exact mode: end_sec={end_sec} <= start_sec={start_sec}"
+            )
+        if not math.isfinite(float(exact_time_tol_sec)) or float(exact_time_tol_sec) <= 0.0:
+            raise ValueError(f"exact_time_tol_sec must be > 0, got {exact_time_tol_sec!r}")
+
     if not os.path.isfile(video_path):
         raise FileNotFoundError(f"Video file not found: {video_path}")
 
@@ -215,6 +236,11 @@ def decode_video_frames_pyav(
         if dur > 0.0:
             if t0 >= dur - 1e-2:
                 raise ValueError(f"start_sec={t0:.2f} >= video duration={dur:.2f} for {video_path}")
+            if exact_required_times and float(end_sec) > 0.0 and float(end_sec) > dur + 0.25:
+                raise ValueError(
+                    f"end_sec={float(end_sec):.3f}s exceeds video duration={dur:.3f}s for {video_path} "
+                    "in exact_required_times mode (refusing to silently clamp)"
+                )
             t1 = min(t1, dur)
 
         targets = _build_target_times(
@@ -302,7 +328,8 @@ def decode_video_frames_pyav(
             chosen_pil, chosen_t = (p_pil, p_t) if use_prev else (c_pil, c_t)
             assert chosen_pil is not None and chosen_t is not None
             frames_out.append(chosen_pil)
-            ts_out.append(max(0.0, chosen_t - t0))
+            # In exact mode, NEVER clamp `chosen_t - t0` to 0.0 (which would mask pre-clip drift!).
+            ts_out.append((chosen_t - t0) if exact_required_times else max(0.0, chosen_t - t0))
             last_emitted_t = chosen_t
 
         while ti < len(targets):
@@ -359,7 +386,7 @@ def decode_video_frames_pyav(
                         and abs(eof_t - targets[ti]) <= exact_time_tol_sec
                     ):
                         frames_out.append(eof_pil)
-                        ts_out.append(max(0.0, eof_t - t0))
+                        ts_out.append(eof_t - t0)
                         last_emitted_t = eof_t
                         ti += 1
                     else:
@@ -419,6 +446,8 @@ class VideoMidtrainingDatasetConfig(Config):
     preserve_required_times_exact: bool = False
     """When ``True`` and a row/branch provides ``>= 2`` teacher-sampled ``required_times``, decode
     ONLY those exact timestamps (subject to ``eff_max_frames``) without injecting extra filler frames."""
+    exact_time_tol_sec: float = 0.25
+    """Maximum allowed per-frame timestamp drift (seconds) when ``preserve_required_times_exact=True``."""
     style: Optional[str] = None
     default_fps_mode: str = "narrative"
     fps_override: Optional[float] = None
@@ -463,6 +492,12 @@ class VideoMidtrainingDatasetConfig(Config):
                 f"max_frames_override must be >= 1, got {self.max_frames_override!r}"
             )
         if self.preserve_required_times_exact:
+            if not math.isfinite(float(self.exact_time_tol_sec)) or not (
+                0.0 < float(self.exact_time_tol_sec) <= 0.25
+            ):
+                raise OLMoConfigurationError(
+                    f"exact_time_tol_sec must be in (0.0, 0.25], got {self.exact_time_tol_sec!r}"
+                )
             configured_max_frames = (
                 self.max_frames_override
                 if self.max_frames_override is not None
@@ -611,18 +646,19 @@ class VideoMidtrainingDataset(EpochSeededExamples):
         """
         cfg = self.config
         strict = bool(cfg.preserve_required_times_exact)
-        req: List[float] = []
-        has_teacher_grid = False
+        teacher_grids: List[Tuple[str, List[float]]] = []
 
+        seen_row_cols: List[str] = []
         for col in (cfg.required_times_column, "teacher_frame_times"):
-            if col and row.get(col) is not None:
+            if not col or col in seen_row_cols:
+                continue
+            seen_row_cols.append(col)
+            if row.get(col) is not None:
                 parsed = self._parse_float_seq(row.get(col), strict=strict)
                 if parsed:
-                    req.extend(parsed)
-                    has_teacher_grid = True
-                    break
+                    teacher_grids.append((f"row.{col}", parsed))
 
-        for b in raw_branches:
+        for bi, b in enumerate(raw_branches):
             meta = self._parse_branch_meta(b)
             if not meta:
                 continue
@@ -630,10 +666,28 @@ class VideoMidtrainingDataset(EpochSeededExamples):
                 if meta.get(key) is not None:
                     parsed = self._parse_float_seq(meta.get(key), strict=strict)
                     if parsed:
-                        req.extend(parsed)
-                        has_teacher_grid = True
-        if has_teacher_grid and cfg.preserve_required_times_exact:
+                        teacher_grids.append((f"branch[{bi}].{key}", parsed))
+
+        if teacher_grids:
+            if strict:
+                ref_src, ref_grid = teacher_grids[0]
+                for other_src, other_grid in teacher_grids[1:]:
+                    if len(other_grid) != len(ref_grid) or any(
+                        abs(a - b) > 1e-4 for a, b in zip(ref_grid, other_grid)
+                    ):
+                        raise OLMoConfigurationError(
+                            f"Conflicting teacher timestamp grids between {ref_src} "
+                            f"(len={len(ref_grid)}, first={ref_grid[:3]}) and {other_src} "
+                            f"(len={len(other_grid)}, first={other_grid[:3]})"
+                        )
+                return list(ref_grid), True
+            req: List[float] = []
+            for _, g in teacher_grids:
+                req.extend(g)
             return req, True
+
+        req = []
+        has_teacher_grid = False
 
         for b in raw_branches:
             meta = self._parse_branch_meta(b)
@@ -693,10 +747,16 @@ class VideoMidtrainingDataset(EpochSeededExamples):
         req_times, has_teacher_grid = self._collect_required_times(row, raw_branches)
         vpath = str(row.get(cfg.video_path_column) or "").strip()
         if not vpath:
+            if cfg.preserve_required_times_exact:
+                raise OLMoConfigurationError("row has empty video_path in exact mode")
             raise ValueError("row has empty video_path")
+        raw_start = row.get(cfg.start_sec_column)
+        raw_end = row.get(cfg.end_sec_column)
         try:
-            start_sec = float(row.get(cfg.start_sec_column) or 0.0)
-            end_sec = float(row.get(cfg.end_sec_column) or 0.0)
+            if isinstance(raw_start, bool) or isinstance(raw_end, bool):
+                raise ValueError(f"boolean bounds: start={raw_start!r}, end={raw_end!r}")
+            start_sec = 0.0 if raw_start is None else float(raw_start)
+            end_sec = 0.0 if raw_end is None else float(raw_end)
         except (TypeError, ValueError) as exc:
             if cfg.preserve_required_times_exact:
                 raise OLMoConfigurationError(
@@ -704,6 +764,18 @@ class VideoMidtrainingDataset(EpochSeededExamples):
                 ) from exc
             raise
         if cfg.preserve_required_times_exact:
+            if not math.isfinite(start_sec) or not math.isfinite(end_sec):
+                raise OLMoConfigurationError(
+                    f"Video {vpath} has non-finite bounds: start_sec={start_sec!r}, end_sec={end_sec!r}"
+                )
+            if start_sec < 0.0 or end_sec < 0.0:
+                raise OLMoConfigurationError(
+                    f"Video {vpath} has negative bounds: start_sec={start_sec}, end_sec={end_sec}"
+                )
+            if end_sec > 0.0 and end_sec <= start_sec:
+                raise OLMoConfigurationError(
+                    f"Video {vpath} has invalid bounds end_sec={end_sec} <= start_sec={start_sec}"
+                )
             if not has_teacher_grid or len(req_times) < 2:
                 raise OLMoConfigurationError(
                     f"preserve_required_times_exact=True requires a valid teacher frame grid "
@@ -749,9 +821,21 @@ class VideoMidtrainingDataset(EpochSeededExamples):
                         f"max_sequence_length={cfg.max_sequence_length}. "
                         f"Increase max_sequence_length >= 16384 for long-horizon teacher frame parity."
                     )
-                # In exact mode, NEVER fall back past TypeError (which could drop the teacher grid)
-                # and ALWAYS route parity/metadata ValueErrors to OLMoConfigurationError so
-                # sft_common row skipping cannot silently substitute another training example!
+                # In exact mode, NEVER fall back past TypeError or missing media (which could drop
+                # the teacher grid or silently substitute another training example via row skipping)!
+                exact_tol = float(cfg.exact_time_tol_sec)
+                dec_kwargs: Dict[str, Any] = {
+                    "required_times": req_times,
+                    "exact_required_times": True,
+                }
+                try:
+                    sig_params = inspect.signature(self._frame_decoder).parameters
+                    if "exact_time_tol_sec" in sig_params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                    ):
+                        dec_kwargs["exact_time_tol_sec"] = exact_tol
+                except (TypeError, ValueError):
+                    pass
                 try:
                     frames, ts = self._frame_decoder(
                         vpath,
@@ -760,12 +844,11 @@ class VideoMidtrainingDataset(EpochSeededExamples):
                         fps,
                         eff_max_frames,
                         cfg.frame_max_side,
-                        required_times=req_times,
-                        exact_required_times=True,
+                        **dec_kwargs,
                     )
                 except OLMoConfigurationError:
                     raise
-                except (TypeError, ValueError) as exc:
+                except Exception as exc:
                     raise OLMoConfigurationError(
                         f"Exact teacher-frame parity decoding failed for {vpath}: {exc}"
                     ) from exc
@@ -779,12 +862,15 @@ class VideoMidtrainingDataset(EpochSeededExamples):
                             f"Video {vpath} exact decoding returned duplicate or non-increasing "
                             f"PTS: {ts[ti_idx - 1]:.4f}s -> {ts[ti_idx]:.4f}s"
                         )
-                exact_tol = 0.25
                 for ti_idx, (got_t, req_t) in enumerate(zip(ts, req_times)):
-                    if abs(float(got_t) - float(req_t)) > exact_tol:
+                    if (
+                        not math.isfinite(float(got_t))
+                        or float(got_t) < -exact_tol
+                        or abs(float(got_t) - float(req_t)) > exact_tol
+                    ):
                         raise OLMoConfigurationError(
-                            f"Video {vpath} exact timestamp mismatch at frame {ti_idx}: "
-                            f"requested {req_t:.3f}s, decoded {got_t:.3f}s (tol={exact_tol:.3f}s)"
+                            f"Video {vpath} exact timestamp drift exceeded tolerance at frame {ti_idx}: "
+                            f"requested {req_t:.3f}s, decoded {got_t:.3f}s (|dt|={abs(float(got_t) - float(req_t)):.3f}s > tol={exact_tol:.3f}s)"
                         )
                 return frames, ts
             if has_teacher_grid and n_req_unique > eff_max_frames and self._warned < 5:
@@ -966,4 +1052,14 @@ class VideoMidtrainingDataset(EpochSeededExamples):
         return truncate_for_format(seq, cfg.max_sequence_length, cfg.token_ids, cfg.message_format)
 
     def __getitem__(self, index: int) -> Dict[str, np.ndarray]:
+        if self.config.preserve_required_times_exact:
+            # Exact-parity regenerated video datasets NEVER silently substitute another example!
+            try:
+                return self._build(index)
+            except OLMoConfigurationError:
+                raise
+            except Exception as exc:
+                raise OLMoConfigurationError(
+                    f"Exact-mode video row {index} failed without substitution: {exc}"
+                ) from exc
         return get_example_with_skip(self, index, len(self))

@@ -1796,3 +1796,189 @@ def test_video_exact_mode_adversarial_two_row_controls_and_regen_config(tmp_path
     # Production factory rejects <16384 sequence length
     with pytest.raises(OLMoConfigurationError):
         build_regenerated_video_source(str(tmp_path), sequence_length=8192)
+
+
+def test_video_exact_mode_invalid_bounds_missing_media_conflicting_grids_and_drift(
+    tmp_path: Path,
+) -> None:
+    """Negative controls for the four remaining video-loader audit findings:
+    1. Invalid bounds (start_sec < 0, end_sec < 0, end_sec <= start_sec, end_sec > duration, NaN).
+    2. Missing media file MUST raise OLMoConfigurationError (NEVER substitute row 1!).
+    3. Conflicting timestamp grids (row.required_times vs row.teacher_frame_times or branch meta) MUST raise.
+    4. Excessive decoding drift (including negative pre-t0 drift!) MUST raise OLMoConfigurationError.
+    """
+    import av
+    import json as _json
+    from olmo_core.internal.vision_v9_data import build_regenerated_video_source
+
+    mp4_1s = tmp_path / "one_sec_drift_test.mp4"
+    with av.open(str(mp4_1s), mode="w") as container:
+        stream = container.add_stream("mpeg4", rate=30)
+        stream.width = 64
+        stream.height = 64
+        stream.pix_fmt = "yuv420p"
+        for i in range(30):
+            arr = np.full((64, 64, 3), min(255, i * 8), dtype=np.uint8)
+            fr = av.VideoFrame.from_ndarray(arr, format="rgb24")
+            for pkt in stream.encode(fr):
+                container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+
+    tok = _ReversibleTokenizer()
+    schema = pa.schema(
+        [
+            pa.field("id", pa.string()),
+            pa.field("video_path", pa.string()),
+            pa.field("start_sec", pa.float64()),
+            pa.field("end_sec", pa.float64()),
+            pa.field("fps_mode", pa.string()),
+            pa.field("required_times", pa.string()),
+            pa.field("teacher_frame_times", pa.string()),
+            pa.field(
+                "branches",
+                pa.list_(
+                    pa.struct(
+                        [
+                            pa.field("style", pa.string()),
+                            pa.field("prompt", pa.string()),
+                            pa.field("text", pa.string()),
+                            pa.field("meta_json", pa.string()),
+                        ]
+                    )
+                ),
+            ),
+        ]
+    )
+
+    def _build_pair(
+        name: str, row0: dict, *, decoder=None, tol: float = 0.15
+    ) -> VideoMidtrainingDataset:
+        row1 = {
+            "id": "safe_row1",
+            "video_path": str(mp4_1s),
+            "start_sec": 0.0,
+            "end_sec": 1.0,
+            "fps_mode": "long_horizon",
+            "required_times": "",
+            "teacher_frame_times": _json.dumps([0.0, 0.7]),
+            "branches": [
+                {"style": "", "prompt": "P1", "text": "ROW1_DO_NOT_SUBSTITUTE", "meta_json": ""}
+            ],
+        }
+        d = _write_indexed_arrow(tmp_path / name, [row0, row1], schema)
+        cfg = build_regenerated_video_source(str(d), sequence_length=16384)
+        cfg.exact_time_tol_sec = tol
+        return VideoMidtrainingDataset(cfg, tok, frame_decoder=decoder)
+
+    base_row = {
+        "id": "row0",
+        "video_path": str(mp4_1s),
+        "start_sec": 0.0,
+        "end_sec": 1.0,
+        "fps_mode": "long_horizon",
+        "required_times": "",
+        "teacher_frame_times": _json.dumps([0.0, 0.7]),
+        "branches": [{"style": "", "prompt": "P0", "text": "ROW0_TARGET", "meta_json": ""}],
+    }
+
+    # 1. Invalid bounds MUST raise OLMoConfigurationError (never silently clamp or swap to row 1!)
+    for tag, bounds in [
+        ("neg_start", {"start_sec": -0.5, "end_sec": 0.9}),
+        ("neg_end", {"start_sec": 0.0, "end_sec": -1.0}),
+        ("end_le_start", {"start_sec": 0.6, "end_sec": 0.4}),
+        ("end_eq_start", {"start_sec": 0.5, "end_sec": 0.5}),
+        ("end_gt_dur", {"start_sec": 0.0, "end_sec": 5.0}),
+        ("nan_start", {"start_sec": float("nan"), "end_sec": 1.0}),
+    ]:
+        r0 = {**base_row, **bounds}
+        ds = _build_pair(f"bounds_{tag}", r0)
+        with pytest.raises(OLMoConfigurationError):
+            _ = ds[0]
+
+    # 2. Missing media file MUST raise OLMoConfigurationError (NEVER silently substitute row 1!)
+    ds_missing = _build_pair(
+        "missing_media", {**base_row, "video_path": str(tmp_path / "does_not_exist.mp4")}
+    )
+    with pytest.raises(OLMoConfigurationError):
+        _ = ds_missing[0]
+
+    # 3a. Conflicting row.required_times vs row.teacher_frame_times MUST raise!
+    ds_conf_row = _build_pair(
+        "conflict_row_cols",
+        {
+            **base_row,
+            "required_times": _json.dumps([0.0, 0.4]),
+            "teacher_frame_times": _json.dumps([0.0, 0.7]),
+        },
+    )
+    with pytest.raises(OLMoConfigurationError, match="Conflicting teacher timestamp grids"):
+        _ = ds_conf_row[0]
+
+    # 3b. Conflicting branch meta grid vs row grid MUST raise!
+    ds_conf_br = _build_pair(
+        "conflict_branch_meta",
+        {
+            **base_row,
+            "branches": [
+                {
+                    "style": "",
+                    "prompt": "P0",
+                    "text": "ROW0_TARGET",
+                    "meta_json": _json.dumps({"teacher_frame_times": [0.1, 0.8]}),
+                }
+            ],
+        },
+    )
+    with pytest.raises(OLMoConfigurationError, match="Conflicting teacher timestamp grids"):
+        _ = ds_conf_br[0]
+
+    # 3c. Identical duplicate grids across row & branch MUST succeed cleanly (no false duplicate error)!
+    ds_same_grid = _build_pair(
+        "identical_row_branch_grid",
+        {
+            **base_row,
+            "branches": [
+                {
+                    "style": "",
+                    "prompt": "P0",
+                    "text": "ROW0_TARGET",
+                    "meta_json": _json.dumps({"teacher_frame_times": [0.0, 0.7]}),
+                }
+            ],
+        },
+    )
+    ex_ok = ds_same_grid[0]
+    assert "ROW0_TARGET" in tok.decode(ex_ok["input_ids"])
+
+    # 4. Excessive decoding drift (positive +0.20s AND negative -0.20s) MUST raise OLMoConfigurationError!
+    def _drifting_decoder_pos(
+        vpath,
+        s0,
+        s1,
+        fps,
+        max_f,
+        max_s,
+        required_times=None,
+        exact_required_times=False,
+        exact_time_tol_sec=0.15,
+    ):
+        return [Image.new("RGB", (32, 32)), Image.new("RGB", (32, 32))], [0.0, 0.90]
+
+    def _drifting_decoder_neg(
+        vpath,
+        s0,
+        s1,
+        fps,
+        max_f,
+        max_s,
+        required_times=None,
+        exact_required_times=False,
+        exact_time_tol_sec=0.15,
+    ):
+        return [Image.new("RGB", (32, 32)), Image.new("RGB", (32, 32))], [-0.20, 0.70]
+
+    for tag, dec in [("pos_drift", _drifting_decoder_pos), ("neg_drift", _drifting_decoder_neg)]:
+        ds_drift = _build_pair(f"drift_{tag}", base_row, decoder=dec, tol=0.15)
+        with pytest.raises(OLMoConfigurationError, match="drift exceeded tolerance"):
+            _ = ds_drift[0]
