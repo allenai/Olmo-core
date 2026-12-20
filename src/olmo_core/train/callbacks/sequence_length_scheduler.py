@@ -47,7 +47,6 @@ class SequenceLengthSchedulerCallback(Callback):
     keep_multiple_of: int = 128
     enabled: bool = True
 
-    _og_rank_microbatch_size: Optional[int] = None
     _last_seq_len: Optional[int] = None
 
     def pre_train(self):
@@ -68,7 +67,7 @@ class SequenceLengthSchedulerCallback(Callback):
         dataset = self.trainer.data_loader.dataset
         assert isinstance(dataset, NumpyFSLDataset)
 
-        if self.truncate and (
+        if not self.truncate and (
             dataset.sequence_length % self.min_sequence_length != 0
             or (math.log(dataset.sequence_length // self.min_sequence_length, 2) % 1 != 0)
         ):
@@ -80,8 +79,6 @@ class SequenceLengthSchedulerCallback(Callback):
             raise OLMoConfigurationError(
                 "train sequence length must be greater than 'min_sequence_length'"
             )
-
-        self._og_rank_microbatch_size = self.trainer.train_module.rank_microbatch_size
 
     def pre_step(self, batch: Dict[str, Any]):
         if not self.enabled:
@@ -124,27 +121,17 @@ class SequenceLengthSchedulerCallback(Callback):
             ).items():
                 batch[key] = value
 
-            # Increase micro-batch size proportionally to maintain the same number of tokens
-            # in each micro-batch.
-            assert self._og_rank_microbatch_size is not None
-            new_rank_microbatch_size = self._og_rank_microbatch_size * (
-                dataset.sequence_length // new_seq_len
-            )
-            self.trainer.train_module.rank_microbatch_size = new_rank_microbatch_size
+            # NOTE: 'rank_microbatch_size' is measured in tokens, and the train module splits
+            # batches into micro-batches of 'rank_microbatch_size // seq_len' instances. Melting
+            # the batch into proportionally more, shorter instances therefore already keeps the
+            # same number of tokens in each micro-batch, so the micro-batch size must not be
+            # scaled here.
 
         if new_seq_len != self._last_seq_len:
             log.info(f"Changing sequence length to {new_seq_len} per warm-up schedule")
             self._last_seq_len = new_seq_len
             # Empty CUDA cache since shapes have now changed.
             gc_cuda()
-
-    def post_train_batch(self):
-        if not self.enabled or self.step > self.warmup_steps + 1:
-            return
-
-        assert isinstance(self.trainer.train_module, TransformerTrainModule)
-        assert self._og_rank_microbatch_size is not None
-        self.trainer.train_module.rank_microbatch_size = self._og_rank_microbatch_size
 
 
 def _get_split_sequence_length(
