@@ -49,6 +49,7 @@ def main():
         item['doc_lens']=get_document_lengths(ids,248044,bos_token_id=None)
         batch=DataCollator(pad_token_id=248044)([item]);regular=get_labels(batch);labels,out=get_leaky_labels(batch)
         masked=mask_cpt_boundaries(labels,out,batch['cpt_boundary_mask'])
+        assert torch.equal(regular!=-100,out)
         assert torch.equal(regular[regular!=-100],masked[out])
         assert int((regular!=-100).sum())==int(out.sum())
     report['independent_verification']=dict(passed=True,windows_checked=report['packed_windows'],shifted_sft_windows_checked=64,totals=totals)
