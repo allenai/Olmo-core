@@ -1026,6 +1026,94 @@ def convert_gemma4_state_from_hf(
     return lm, vision, embedder
 
 
+def convert_muse_glimmer_state_from_hf(
+    config: Mapping[str, Any],
+    hf_state: Mapping[str, Any],
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    """
+    Convert an HF Muse Glimmer checkpoint (``model_type: muse_glimmer``, e.g.
+    ``meta-models/Muse-Glimmer-1.5-30B``) to
+    :class:`~olmo_core.nn.vision.muse_glimmer_vl.MuseGlimmerVL`'s parts.
+
+    All tensors copy unchanged (the centered norms keep HF's ``1 + weight`` parameterization);
+    only names change. Any unused key raises.
+
+    :param config: The checkpoint's ``config.json`` mapping.
+    :param hf_state: Checkpoint tensors (``model.language_model.*``, ``model.vision_tower.*``,
+        ``model.vision_adapter.*``, ``model.vision_projection.*``, ``lm_head.*``).
+
+    :returns: ``(lm_state, vision_state, projector_state)``.
+    """
+    tc = config["text_config"]
+    used: set[str] = set()
+    state = hf_state
+    tied = config.get("tie_word_embeddings", tc.get("tie_word_embeddings", False))
+    if "lm_head.weight" in state and tied:
+        used.add("lm_head.weight")
+
+    lm: Dict[str, Any] = {}
+    p = "model.language_model."
+    lm["embeddings.weight"] = _take(state, used, f"{p}embed_tokens.weight")
+    lm["norm.weight"] = _take(state, used, f"{p}norm.weight")
+    if not tied:
+        lm["w_out.weight"] = _take(state, used, "lm_head.weight")
+    linears = {
+        "self_attn.q_proj": "attention.w_q",
+        "self_attn.k_proj": "attention.w_k",
+        "self_attn.v_proj": "attention.w_v",
+        "self_attn.gate_proj": "attention.w_gate",
+        "self_attn.o_proj": "attention.w_out",
+        "mlp.gate_proj": "feed_forward.w1",
+        "mlp.down_proj": "feed_forward.w2",
+        "mlp.up_proj": "feed_forward.w3",
+        "input_layernorm": "attention_norm",
+        "post_attention_layernorm": "post_attention_norm",
+        "pre_feedforward_layernorm": "feed_forward_norm",
+        "post_feedforward_layernorm": "post_feed_forward_norm",
+    }
+    for i in range(tc["num_hidden_layers"]):
+        for hf_name, olmo_name in linears.items():
+            lm[f"blocks.{i}.{olmo_name}.weight"] = _take(
+                state, used, f"{p}layers.{i}.{hf_name}.weight"
+            )
+
+    vision: Dict[str, Any] = {}
+    vp = "model.vision_tower."
+    vision["patch_embedding.weight"] = _take(
+        state, used, f"{vp}patch_embedder.patch_embedding.weight"
+    )
+    vision["position_embedding.weight"] = _take(
+        state, used, f"{vp}patch_embedder.position_embedding_table.weight"
+    )
+    for name in ("ln_pre", "ln_post"):
+        for kind in ("weight", "bias"):
+            vision[f"{name}.{kind}"] = _take(state, used, f"{vp}{name}.{kind}")
+    vparams = {
+        "attn.q_proj": "attention.w_q",
+        "attn.k_proj": "attention.w_k",
+        "attn.v_proj": "attention.w_v",
+        "attn.proj": "attention.w_out",
+        "mlp.fc1": "fc1",
+        "mlp.fc2": "fc2",
+        "norm1": "norm1",
+        "norm2": "norm2",
+    }
+    for i in range(config["vision_config"]["num_hidden_layers"]):
+        for hf_name, olmo_name in vparams.items():
+            for kind in ("weight", "bias"):
+                vision[f"blocks.{i}.{olmo_name}.{kind}"] = _take(
+                    state, used, f"{vp}layers.{i}.{hf_name}.{kind}"
+                )
+
+    projector = {
+        "fc1.weight": _take(state, used, "model.vision_adapter.fc1.weight"),
+        "fc2.weight": _take(state, used, "model.vision_adapter.fc2.weight"),
+        "projection.weight": _take(state, used, "model.vision_projection.weight"),
+    }
+    _require_exact_state_keys(state, used, state_name="Muse Glimmer checkpoint")
+    return lm, vision, projector
+
+
 def convert_nemotron_h_state_from_hf(
     config: Mapping[str, Any],
     hf_state: Mapping[str, Any],
