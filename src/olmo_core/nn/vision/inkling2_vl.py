@@ -1200,7 +1200,8 @@ def dequantize_inkling2_experts(
         block_scale = scale[sl].float()
         if not nvfp4:
             values = weight[sl].float().view(*block_scale.shape, 32)
-            values = values * torch.exp2(block_scale - 127)[..., None]
+            # pow, not exp2: exp2 is a jiterator kernel and NVRTC in some images rejects sm_103.
+            values = values * torch.pow(2.0, block_scale - 127)[..., None]
         else:
             codes = weight[sl].to(torch.uint8).long()
             values = byte_to_values[codes].view(*block_scale.shape, 16) * block_scale[..., None]
