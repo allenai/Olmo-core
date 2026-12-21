@@ -559,10 +559,18 @@ NEMOTRON_VARIANT_SHARES: Dict[str, Dict[str, float]] = {
 }
 """Percent of the image tokens each added Nemotron source takes; v4's shares are scaled to fill the rest."""
 
-_NEMOTRON_MEAN_TOKENS: Dict[str, float] = {}
+_NEMOTRON_MEAN_TOKENS: Dict[str, float] = {
+    "nemotron_coco_count_spatial_qa": 803.2578125,
+    "nemotron_mindcube_spatial_qa": 2917.1953125,
+    "nemotron_sat_spatial_qa": 850.703125,
+}
 """Mean tokens per example of the Nemotron sources (H313 probe)."""
 
-_NEMOTRON_MEAN_LOSS_WEIGHTS: Dict[str, float] = {}
+_NEMOTRON_MEAN_LOSS_WEIGHTS: Dict[str, float] = {
+    "nemotron_coco_count_spatial_qa": 4.0,
+    "nemotron_mindcube_spatial_qa": 3.0,
+    "nemotron_sat_spatial_qa": 4.4765625,
+}
 """Mean summed loss weight per example of the Nemotron sources (H313 probe)."""
 
 

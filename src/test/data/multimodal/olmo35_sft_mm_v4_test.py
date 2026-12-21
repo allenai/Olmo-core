@@ -286,7 +286,7 @@ def test_unknown_variant_raises():
 
 def test_hires_means_replace_only_doc_ocr_sources():
     base, hires = v4.mean_tokens("base"), v4.mean_tokens("hires")
-    assert base == v4.MEAN_TOKENS
+    assert base == {**v4.MEAN_TOKENS, **v4._NEMOTRON_MEAN_TOKENS}
     for name in v4.SOURCES:
         if name not in v4.DOC_OCR_HIGH_RES:
             assert hires[name] == base[name]
