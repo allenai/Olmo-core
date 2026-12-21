@@ -11,7 +11,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'leaky_sft'))
 from _qwen35_contradiction_common import build_leaky_experiment, BASE_CHECKPOINT
 from olmo_core.data.composable.prepared_sft_instance_source import PreparedSFTInstanceSourceConfig
 
-ROOT='/weka/oe-training-default/amandab/leakysft/multitask-filter32k-20261221'
+ROOT='/weka/oe-training-default/amandab/leakysft/multitask-filter32k-20261221-r2'
 ARMS={'sft':(None,False),'masked-a01':(.1,True),'masked-a03':(.3,True),'masked-a05':(.5,True),'unmasked-a03':(.3,False)}
 WEIGHTS={'contradiction':2.,'nq':1.,'oolong':1.,'rerank':1.5,'outlier':1.5}
 RATIOS={k:.75*v/sum(WEIGHTS.values()) for k,v in WEIGHTS.items()};RATIOS['dolci']=.25

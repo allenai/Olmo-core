@@ -34,6 +34,8 @@ class Instance(TypedDict):
     """An optional mask indicating which tokens should contribute to the SFT loss."""
     loss_valid_mask: NotRequired[Sequence[bool]]
     """Real prediction targets, including prompts but excluding structural/padding positions."""
+    cpt_boundary_mask: NotRequired[Sequence[bool]]
+    """Prepared unshifted targets excluded from CPT only; SFT targets stay unchanged."""
     doc_lens: NotRequired[Sequence[int]]
     """Optional explicit per-document lengths within this instance (they must sum to the instance
     length). When present, the data loader uses these for intra-document masking instead of deriving

@@ -18,7 +18,8 @@ rank=dist.get_rank(); device=torch.device('cuda',int(os.environ['LOCAL_RANK']))
 bf16=os.environ.get("AUDIT_BF16")=="1"
 normalized=os.environ.get("AUDIT_NORMALIZED")=="1"
 additive=os.environ.get("AUDIT_ADDITIVE")=="1"
-boundary_masked=os.environ.get("AUDIT_CLAIM_MASK")=="1"
+prepared=os.environ.get("AUDIT_PREPARED_MASK")=="1"
+boundary_masked=os.environ.get("AUDIT_CLAIM_MASK")=="1" or prepared
 assert not (additive or boundary_masked) or normalized
 results=[]
 legacy_grad=None
@@ -37,7 +38,8 @@ for alpha in [None,0.,.1,.3,.5,.7,1.]:
         if normalized:
             if additive:module.additive_leaky_sft_alpha=alpha
             else:module.normalized_leaky_sft_alpha=alpha
-            if boundary_masked:module.cpt_claim_boundary_tokenizer="audit"
+            if prepared:module.cpt_boundary_mask=True
+            elif boundary_masked:module.cpt_claim_boundary_tokenizer="audit"
         else:
             module.cpt_loss_scaler=alpha
     cfg.lm_head.loss_implementation=LMLossImplementation.default
@@ -79,7 +81,8 @@ for alpha in [None,0.,.1,.3,.5,.7,1.]:
     per_rank=2 if normalized else 1
     sl=slice(rank*per_rank,(rank+1)*per_rank)
     module.train_batch(dict(input_ids=ids[sl],label_mask=output[sl],
-        loss_valid_mask=torch.ones_like(output[sl])))
+        loss_valid_mask=torch.ones_like(output[sl]),
+        **({"cpt_boundary_mask":boundary[sl]} if prepared and alpha is not None else {})))
     worst=0.
     actual_grads=[]
     for (name,p),(other,q) in zip(module.model.named_parameters(),ref.named_parameters()):

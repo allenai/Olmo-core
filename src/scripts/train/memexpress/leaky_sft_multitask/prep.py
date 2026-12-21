@@ -1,5 +1,5 @@
 """Filter whole examples, fix a six-source mixture, and audit every boundary sidecar."""
-import collections, concurrent.futures, hashlib, json, os
+import collections, concurrent.futures, hashlib, json, os, re
 from pathlib import Path
 from dataclasses import replace
 import numpy as np
@@ -20,8 +20,10 @@ def filter_task(task):
     tok=AutoTokenizer.from_pretrained('Qwen/Qwen3.5-0.8B',use_fast=True) if task!='dolci' else None
     docmeta={};counts=collections.Counter();samples=[]
     with (dest/'token_ids_part_000.npy').open('wb') as out,(dest/'labels_mask_000.npy').open('wb') as masks:
-        for path in sorted(source.glob('token_ids_part_*.npy')):
-            maskpath=path.with_name(path.name.replace('token_ids_part_','labels_mask_'))
+        paths=sorted(source.glob('token_ids_part_*.npy'));maskpaths=sorted(source.glob('labels_mask_*.npy'))
+        assert paths and len(paths)==len(maskpaths),(str(source),len(paths),len(maskpaths))
+        for path,maskpath in zip(paths,maskpaths):
+            assert re.search(r'(\d+)\.npy$',path.name)[1]==re.search(r'(\d+)\.npy$',maskpath.name)[1]
             ids=np.memmap(path,dtype=np.uint32,mode='r');labels=np.memmap(maskpath,dtype=np.bool_,mode='r');assert len(ids)==len(labels)
             start=0
             for end in np.flatnonzero(ids==248044)+1:
@@ -37,6 +39,7 @@ def filter_task(task):
                     if len(samples)<3 and task!='dolci':
                         text=tok.decode(doc.tolist(),skip_special_tokens=False);samples.append(dict(length=length,boundaries=len(indices),head=text[:1600],tail=text[-500:]))
                 start=end
+                if counts['retained_examples'] and counts['retained_examples']%5000==0:print(task,'retained',counts['retained_examples'],flush=True)
             assert start==len(ids),(str(path),'unterminated source document')
     assert counts['retained_examples']>0
     metadata=(source/'metadata.json').read_bytes();report=dict(source=str(source),source_metadata=json.loads(metadata),metadata_sha256=hashlib.sha256(metadata).hexdigest(),counts=dict(counts),samples=samples)
