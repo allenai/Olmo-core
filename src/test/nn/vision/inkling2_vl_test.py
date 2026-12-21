@@ -244,8 +244,8 @@ def _real_hf_reference(ids, pv, grid, n_new: int, dtype: torch.dtype):
         dtype=dtype,
         attn_implementation="eager",
         experts_implementation="eager",
-        device_map="cuda",
-    ).eval()
+    )
+    hf = hf.to("cuda").eval()
     print(
         "HF dtypes:",
         sorted({(n.rsplit(".", 1)[-1], str(p.dtype)) for n, p in hf.named_parameters()})[:40],

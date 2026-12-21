@@ -449,11 +449,13 @@ class _LayerCache:
             k = torch.cat([self.k, k], dim=2)
             v = torch.cat([self.v, v], dim=2)
             kpos = torch.cat([self.kpos, kpos], dim=1)
-        if window is not None and k.shape[2] > window:
-            # A sliding layer never looks further back than ``window`` keys; every row's keys are
-            # right-aligned, so the last ``window`` columns hold all of them.
-            k, v, kpos = k[:, :, -window:], v[:, :, -window:], kpos[:, -window:]
         self.k, self.v, self.kpos = k, v, kpos
+        if window is not None and k.shape[2] > window:
+            # Later queries of a sliding layer never look further back than ``window`` keys;
+            # every row's keys are right-aligned, so the last ``window`` columns hold all of them.
+            # (This call's own queries still see every key.)
+            self.k, self.v = k[:, :, -window:], v[:, :, -window:]
+            self.kpos = kpos[:, -window:]
         return k, v, kpos
 
     def select(self, idx: torch.Tensor) -> None:
