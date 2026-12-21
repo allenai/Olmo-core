@@ -67,7 +67,7 @@ def main():
     mixed=MixingDocumentSourceConfig(source_specs=specs,seed=34521,num_tokens=target,label='six-source')
     packed=PackingInstanceSourceConfig(sources=[mixed],sequence_length=SEQ,tokenizer=tokenizer,long_doc_strategy=LongDocStrategy.exclude,source_group_size=1000000).build(root/'packing-cache')
     dest=root/'packed';dest.mkdir();count=len(packed);assert count>0
-    # If odd, append one all-padding window so two-rank training drops no real data.
+    # If odd, reserve a slot to split a multi-example window without dropping data.
     padded_count=count+(count%2)
     arrays={k:np.lib.format.open_memmap(dest/(k+'.npy'),mode='w+',dtype=d,shape=(padded_count,SEQ)) for k,d in [('input_ids',np.uint32),('label_mask',np.bool_),('loss_valid_mask',np.bool_),('cpt_boundary_mask',np.bool_)]}
     realized={k:collections.Counter() for k in RATIOS}
@@ -82,8 +82,18 @@ def main():
         assert start==length and not (bound&lm).any() and not (bound&~valid).any()
         for k,v in [('input_ids',ids),('label_mask',lm),('loss_valid_mask',valid),('cpt_boundary_mask',bound)]:arrays[k][i]=v
         if i%1000==0:print('packed audit',i,'/',count,flush=True)
+    split_window=None
     if padded_count>count:
-        for k,a in arrays.items():a[count]=248044 if k=='input_ids' else False
+        for row in range(count-1,-1,-1):
+            length=int(arrays['loss_valid_mask'][row].sum())
+            ends=np.flatnonzero(arrays['input_ids'][row,:length]==248044)+1
+            if len(ends)>=2:
+                cut=int(ends[len(ends)//2-1]);split_window=dict(row=row,cut=cut)
+                for key,a in arrays.items():
+                    second=np.array(a[row,cut:length]);a[count]=248044 if key=='input_ids' else False
+                    a[count,:len(second)]=second;a[row,cut:]=248044 if key=='input_ids' else False
+                break
+        assert split_window is not None,'Cannot make an even stream without dropping examples'
     for a in arrays.values():a.flush()
     total=sum(v['tokens'] for v in realized.values())
     for task,v in realized.items():
@@ -94,7 +104,7 @@ def main():
         with (dest/(key+'.npy')).open('rb') as f:
             for chunk in iter(lambda:f.read(8*1024*1024),b''):h.update(chunk)
         hashes[key]=h.hexdigest()
-    report=dict(validated=True,sequence_length=SEQ,packed_windows=padded_count,real_windows=count,padding_only_windows=padded_count-count,steps_per_epoch=padded_count//2,seed=34521,target_tokens=target,realized=realized,ratios=RATIOS,source_reports=reports,packed_fingerprint=packed.fingerprint,sha256=hashes,base_checkpoint=BASE_CHECKPOINT)
+    report=dict(validated=True,sequence_length=SEQ,packed_windows=padded_count,real_windows=padded_count,padding_only_windows=0,split_window=split_window,steps_per_epoch=padded_count//2,seed=34521,target_tokens=target,realized=realized,ratios=RATIOS,source_reports=reports,packed_fingerprint=packed.fingerprint,sha256=hashes,base_checkpoint=BASE_CHECKPOINT)
     (dest/'manifest.json').write_text(json.dumps(report,indent=2));Path('/results/manifest.json').write_text(json.dumps(report,indent=2));print(json.dumps({k:v for k,v in report.items() if k!='source_reports'},indent=2),flush=True)
 
 if __name__=='__main__':main()
