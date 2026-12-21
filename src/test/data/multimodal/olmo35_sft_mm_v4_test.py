@@ -335,3 +335,17 @@ def test_share_variants_sum_to_100_and_change_only_shares(variant):
 def test_base_shares_unchanged():
     assert v4.token_shares("base") == v4.TOKEN_SHARES
     assert v4.expected_examples(1e9) == v4.expected_examples(1e9, variant="base")
+
+
+@pytest.mark.parametrize("variant", sorted(v4.NEMOTRON_VARIANT_SHARES))
+def test_nemotron_variants_scale_v4_and_add_sources(variant):
+    shares = v4.token_shares(variant)
+    added = v4.NEMOTRON_VARIANT_SHARES[variant]
+    assert abs(sum(shares.values()) - 100.0) < 1e-9
+    scale = (100.0 - sum(added.values())) / 100.0
+    for name, share in v4.TOKEN_SHARES.items():
+        assert shares[name] == pytest.approx(share * scale)
+    for name in added:
+        assert name in v4.NEMOTRON_SOURCES
+        cfg = v4.build_source_config(name, variant=variant)
+        assert cfg.jsonl_path.endswith(f"prepared/{name}.jsonl")

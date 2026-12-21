@@ -381,7 +381,7 @@ MEAN_LOSS_WEIGHTS: Dict[str, float] = {
 """Mean summed loss weight per example, same probes and coverage as :data:`MEAN_TOKENS`."""
 
 
-VARIANTS: Tuple[str, ...] = ("base", "hires", "hires_all", "ratio")
+VARIANTS: Tuple[str, ...] = ("base", "hires", "hires_all", "ratio", "n1")
 """Variants of the v4 mixture. ``base`` is H306's v4; ``hires`` (H309) draws 30% of the examples
 of :data:`DOC_OCR_HIGH_RES` at up to :data:`HIGH_RES_MAX_CROPS` crops, at the same token shares;
 ``hires_all`` (H312) draws 30% of the examples of :data:`ALL_HIGH_RES` the same way; ``ratio``
@@ -493,8 +493,8 @@ def mean_tokens(variant: str = "base") -> Dict[str, float]:
     high-res source without a ``hires`` measurement is left out, so
     :func:`missing_mean_tokens` reports it."""
     _check_variant(variant)
-    if variant not in ("hires", "hires_all"):  # share variants build every source as base
-        return dict(MEAN_TOKENS)
+    if variant not in ("hires", "hires_all"):  # share variants build every v4 source as base
+        return {**MEAN_TOKENS, **_NEMOTRON_MEAN_TOKENS}
     high_res = DOC_OCR_HIGH_RES if variant == "hires" else ALL_HIGH_RES
     out = {n: v for n, v in MEAN_TOKENS.items() if n not in high_res}
     out.update(_HIRES_MEAN_TOKENS)
@@ -510,7 +510,7 @@ def mean_loss_weights(variant: str = "base") -> Dict[str, float]:
     exactly; its readings of the academic sources differ from the 128-row v1 probe by sampling
     noise only, and are not used so that only the crop draw differs between the variants)."""
     _check_variant(variant)
-    return dict(MEAN_LOSS_WEIGHTS)
+    return {**MEAN_LOSS_WEIGHTS, **_NEMOTRON_MEAN_LOSS_WEIGHTS}
 
 
 def missing_mean_tokens(mean_tokens: Optional[Mapping[str, float]] = None) -> Tuple[str, ...]:
@@ -537,10 +537,43 @@ SHARE_DELTAS: Dict[str, Dict[str, float]] = {
 """Token-share changes (percentage points) of the share variants; each sums to 0."""
 
 
+NEMOTRON_ROOT = "/weka/oe-training-default/jasonr/nemotron-vl"
+"""Nemotron VL releases, rebuilt images and prepared JSONLs (:mod:`olmo_core.data.multimodal.nemotron_vl`)."""
+
+NEMOTRON_SOURCES: Dict[str, Dict[str, Any]] = {
+    # name: prepared JSONL stem, image root (relative to NEMOTRON_ROOT unless absolute), loader overrides
+    "nemotron_sat_spatial_qa": dict(image_root="images/sat"),
+    "nemotron_coco_count_spatial_qa": dict(
+        image_root="/weka/oe-training-default/mm-olmo/images/coco"
+    ),
+    "nemotron_mindcube_spatial_qa": dict(image_root="sources/mindcube"),
+}
+"""The Nemotron VL subsets H313 adds, with where their images live."""
+
+NEMOTRON_VARIANT_SHARES: Dict[str, Dict[str, float]] = {
+    # H313 N1: Nemotron spatial and counting QA at 10% of image tokens; v4's sources scaled by 0.9.
+    "n1": {
+        "nemotron_sat_spatial_qa": 6.0,
+        "nemotron_coco_count_spatial_qa": 2.0,
+        "nemotron_mindcube_spatial_qa": 2.0,
+    },
+}
+"""Percent of the image tokens each added Nemotron source takes; v4's shares are scaled to fill the rest."""
+
+_NEMOTRON_MEAN_TOKENS: Dict[str, float] = {}
+"""Mean tokens per example of the Nemotron sources (H313 probe)."""
+
+_NEMOTRON_MEAN_LOSS_WEIGHTS: Dict[str, float] = {}
+"""Mean summed loss weight per example of the Nemotron sources (H313 probe)."""
+
+
 def token_shares(variant: str = "base") -> Dict[str, float]:
     """Percent of the image-data tokens each source takes under ``variant`` (sums to 100)."""
     _check_variant(variant)
-    out = dict(TOKEN_SHARES)
+    added = NEMOTRON_VARIANT_SHARES.get(variant, {})
+    scale = (100.0 - sum(added.values())) / 100.0
+    out = {name: share * scale for name, share in TOKEN_SHARES.items()}
+    out.update(added)
     for name, delta in SHARE_DELTAS.get(variant, {}).items():
         out[name] = out[name] + delta
         if out[name] <= 0:
@@ -568,15 +601,14 @@ def expected_examples(
     :raises ValueError: If a source has no mean-token measurement.
     """
     means = MEAN_TOKENS if mean_tokens is None else mean_tokens
-    missing = missing_mean_tokens(means)
+    tokens = expected_tokens(dose_tokens, variant)
+    missing = tuple(name for name in tokens if name not in means)
     if missing:
         raise ValueError(
             f"no mean-token measurement for {len(missing)} v4 sources {list(missing)}; "
             "run src/scripts/olmo35_sft_mm_probe.py on them first"
         )
-    return {
-        name: tokens / means[name] for name, tokens in expected_tokens(dose_tokens, variant).items()
-    }
+    return {name: t / means[name] for name, t in tokens.items()}
 
 
 def visual_loss_mass(
@@ -682,11 +714,13 @@ def _build_source_config(
     token_ids: Molmo2TokenIds,
     max_sequence_length: int,
 ) -> Config:
-    if name not in TOKEN_SHARES:
+    if name not in TOKEN_SHARES and name not in NEMOTRON_SOURCES:
         raise KeyError(f"{name} is not a v4 source")
     if name in PENDING_PORT:
         raise NotImplementedError(f"v4 source {name} has no OLMo-core loader yet")
     common: Dict[str, Any] = dict(seed=seed, token_ids=token_ids, message_format="olmo35")
+    if name in NEMOTRON_SOURCES:
+        return _nemotron_config(name, max_sequence_length=max_sequence_length, **common)
     if name in V1_SOURCES:
         return v1.build_source_config(
             name, seed=seed, token_ids=token_ids, max_sequence_length=max_sequence_length
@@ -729,6 +763,23 @@ def _build_source_config(
 
         return SpatialCorpusV3DatasetConfig(max_sequence_length=max_sequence_length, **common)
     return _pointing_v2_config(name, max_sequence_length=max_sequence_length, **common)
+
+
+def _nemotron_config(name: str, *, max_sequence_length: int, **common) -> Config:
+    import os
+
+    from olmo_core.data.multimodal.nemotron_vl import NemotronVlDatasetConfig
+
+    spec = dict(NEMOTRON_SOURCES[name])
+    root = spec.pop("image_root")
+    return NemotronVlDatasetConfig(
+        name=name,
+        jsonl_path=os.path.join(NEMOTRON_ROOT, "prepared", f"{name}.jsonl"),
+        image_root=root if os.path.isabs(root) else os.path.join(NEMOTRON_ROOT, root),
+        max_sequence_length=max_sequence_length,
+        **spec,
+        **common,
+    )
 
 
 ER_SOURCES: Tuple[str, ...] = (
