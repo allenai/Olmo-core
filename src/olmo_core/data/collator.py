@@ -52,6 +52,7 @@ class DataCollator:
         all_attention_bias = []
         all_label_mask = []
         all_loss_valid_mask = []
+        all_cpt_boundary_mask = []
         all_indices = []
         all_metadata = []
         all_instance_mask = []
@@ -136,6 +137,12 @@ class DataCollator:
                     F.pad(torch.as_tensor(valid_mask, dtype=torch.bool), pad_shape, value=False)
                 )
 
+            boundaries = x.get("cpt_boundary_mask") if isinstance(x, dict) else None
+            if boundaries is not None:
+                if len(boundaries) != len(input_ids):
+                    raise ValueError("CPT boundary mask length mismatch")
+                all_cpt_boundary_mask.append(F.pad(torch.as_tensor(boundaries, dtype=torch.bool), pad_shape, value=False))
+
             # Indices.
             index = x.get("index") if isinstance(x, dict) else None
             if index is not None:
@@ -181,6 +188,10 @@ class DataCollator:
             if len(all_loss_valid_mask) != len(items):
                 raise ValueError("loss_valid_mask must be supplied for every instance in a batch")
             out["loss_valid_mask"] = torch.stack(all_loss_valid_mask)
+        if all_cpt_boundary_mask:
+            if len(all_cpt_boundary_mask) != len(items):
+                raise ValueError("CPT boundary mask must be supplied for every instance")
+            out["cpt_boundary_mask"] = torch.stack(all_cpt_boundary_mask)
         if all_indices:
             out["index"] = torch.stack(all_indices)
         if all_instance_mask:

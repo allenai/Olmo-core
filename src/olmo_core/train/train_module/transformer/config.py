@@ -344,6 +344,8 @@ class TransformerTrainModuleConfig(TrainModuleConfig):
     Uses rank-local optimizer-batch means, then DP averaging. Mutually exclusive
     with historical and normalized LeakySFT. Alpha=1 does NOT reduce to CPT.
     """
+    cpt_boundary_mask: bool = False
+    """Use a prepared, unshifted CPT-only boundary mask supplied by the data source."""
     cpt_claim_boundary_tokenizer: Optional[str] = None
     """Opt into claim-boundary masking for normalized/additive LeakySFT.
 

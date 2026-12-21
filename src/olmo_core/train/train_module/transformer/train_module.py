@@ -127,6 +127,7 @@ class TransformerTrainModule(TrainModule):
         normalized_leaky_sft_alpha: Optional[float] = None,
         additive_leaky_sft_alpha: Optional[float] = None,
         cpt_claim_boundary_tokenizer: Optional[str] = None,
+        cpt_boundary_mask: bool = False,
     ):
         super().__init__()
 
@@ -157,6 +158,9 @@ class TransformerTrainModule(TrainModule):
         self.normalized_leaky_sft_alpha = normalized_leaky_sft_alpha
         self.additive_leaky_sft_alpha = additive_leaky_sft_alpha
         self.cpt_claim_boundary_tokenizer = cpt_claim_boundary_tokenizer
+        self.cpt_boundary_mask = cpt_boundary_mask
+        if cpt_boundary_mask and (additive_leaky_sft_alpha is None or cpt_claim_boundary_tokenizer is not None):
+            raise ValueError("Prepared boundary masks require additive CPT and no runtime claim masker")
 
         # Validate some options.
         if rank_microbatch_size % max_sequence_length != 0:
@@ -545,6 +549,11 @@ class TransformerTrainModule(TrainModule):
             shifted = torch.cat([boundaries[:, 1:], torch.zeros_like(boundaries[:, :1])], dim=1)
             # Boundary exclusions affect CPT only, never remove an SFT target.
             labels = labels.masked_fill(shifted & ~output_mask, self.label_ignore_index)
+        if self.cpt_boundary_mask:
+            from olmo_core.data.multitask_boundaries import mask_cpt_boundaries
+            if "cpt_boundary_mask" not in batch:
+                raise ValueError("Prepared CPT boundary mask missing from batch")
+            labels = mask_cpt_boundaries(labels, output_mask, batch["cpt_boundary_mask"].to(labels.device), self.label_ignore_index)
         batch["labels"], batch["output_mask"] = labels, output_mask
         valid = labels != self.label_ignore_index
         counts = torch.stack([(valid & output_mask).sum(), (valid & ~output_mask).sum()])
@@ -805,6 +814,7 @@ class TransformerTrainModule(TrainModule):
     def _prepare_batch(
         self, batch: Dict[str, Any], labels: Optional[torch.Tensor] = None
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Dict[str, Any]]:
+        batch.pop("cpt_boundary_mask", None)
         input_ids = batch.pop("input_ids")
         labels = labels if labels is not None else batch.pop("labels", None)
         if "doc_lens" in batch and "max_doc_lens" in batch:

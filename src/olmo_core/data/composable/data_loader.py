@@ -489,6 +489,9 @@ class ComposableDataLoader(TextDataLoaderBase):
                 if (valid_mask := instance.get("loss_valid_mask")) is not None:
                     out["loss_valid_mask"] = as_tensor(valid_mask)
 
+                if (boundaries := instance.get("cpt_boundary_mask")) is not None:
+                    out["cpt_boundary_mask"] = as_tensor(boundaries)
+
                 # A source may emit explicit document lengths (e.g. block-aligned landmark packing);
                 # those take precedence over EOS-derived boundaries.
                 if (doc_lens := instance.get("doc_lens")) is not None:
