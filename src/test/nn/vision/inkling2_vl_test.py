@@ -242,7 +242,9 @@ def _real_hf_reference(ids, pv, grid, n_new: int, dtype: torch.dtype):
     hf = AutoModelForImageTextToText.from_pretrained(
         MODEL_ID,
         dtype=dtype,
-        attn_implementation="eager",
+        # Eager is the only attention the LM supports; the ViT keeps its default (sdpa), which
+        # is also what ours runs.
+        attn_implementation={"": "eager", "text_config": "eager", "vision_config": "sdpa"},
         experts_implementation="eager",
     )
     hf = hf.to("cuda").eval()
