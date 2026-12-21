@@ -543,9 +543,8 @@ NEMOTRON_ROOT = "/weka/oe-training-default/jasonr/nemotron-vl"
 NEMOTRON_SOURCES: Dict[str, Dict[str, Any]] = {
     # name: prepared JSONL stem, image root (relative to NEMOTRON_ROOT unless absolute), loader overrides
     "nemotron_sat_spatial_qa": dict(image_root="images/sat"),
-    "nemotron_coco_count_spatial_qa": dict(
-        image_root="/weka/oe-training-default/mm-olmo/images/coco"
-    ),
+    # The referenced COCO train2017 files, copied (the mm-olmo COCO tree is not in the TPU data mirror).
+    "nemotron_coco_count_spatial_qa": dict(image_root="images/coco"),
     "nemotron_mindcube_spatial_qa": dict(image_root="sources/mindcube"),
 }
 """The Nemotron VL subsets H313 adds, with where their images live."""
