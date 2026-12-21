@@ -381,10 +381,11 @@ MEAN_LOSS_WEIGHTS: Dict[str, float] = {
 """Mean summed loss weight per example, same probes and coverage as :data:`MEAN_TOKENS`."""
 
 
-VARIANTS: Tuple[str, ...] = ("base", "hires", "hires_all")
+VARIANTS: Tuple[str, ...] = ("base", "hires", "hires_all", "ratio")
 """Variants of the v4 mixture. ``base`` is H306's v4; ``hires`` (H309) draws 30% of the examples
 of :data:`DOC_OCR_HIGH_RES` at up to :data:`HIGH_RES_MAX_CROPS` crops, at the same token shares;
-``hires_all`` (H310) draws 30% of the examples of :data:`ALL_HIGH_RES` the same way."""
+``hires_all`` (H312) draws 30% of the examples of :data:`ALL_HIGH_RES` the same way; ``ratio``
+(H313 N6) keeps ``base``'s builds and changes only the token shares (:data:`SHARE_DELTAS`)."""
 
 DOC_OCR_P_HIGH_RES = 0.30
 """``p_high_res`` of the ``hires`` variant on :data:`DOC_OCR_HIGH_RES` (the pointing rate,
@@ -492,7 +493,7 @@ def mean_tokens(variant: str = "base") -> Dict[str, float]:
     high-res source without a ``hires`` measurement is left out, so
     :func:`missing_mean_tokens` reports it."""
     _check_variant(variant)
-    if variant == "base":
+    if variant not in ("hires", "hires_all"):  # share variants build every source as base
         return dict(MEAN_TOKENS)
     high_res = DOC_OCR_HIGH_RES if variant == "hires" else ALL_HIGH_RES
     out = {n: v for n, v in MEAN_TOKENS.items() if n not in high_res}
@@ -519,19 +520,50 @@ def missing_mean_tokens(mean_tokens: Optional[Mapping[str, float]] = None) -> Tu
     return tuple(name for name in SOURCES if name not in means)
 
 
-def expected_tokens(dose_tokens: float = C18_DOSE_TOKENS) -> Dict[str, float]:
-    """Image-data tokens each v4 source contributes at ``dose_tokens``."""
-    return {name: dose_tokens * share / 100.0 for name, share in TOKEN_SHARES.items()}
+SHARE_DELTAS: Dict[str, Dict[str, float]] = {
+    "ratio": {
+        # H313 N6: 8 points of image tokens from the two caption-QA sources (the largest loss share) to
+        # multi-image and spatial v4 sources; no new data.
+        "pixmo_cap_qa_as_user_qa": -4.0,
+        "pixmo_ask_model_anything": -4.0,
+        "mantis_instruct_nlvr2_multi_only": +1.5,
+        "correction_qa_multi_only_max5": +1.0,
+        "mvp_2d": +2.0,
+        "spatial_corpus_v3": +1.5,
+        "er_spatial_qa": +1.0,
+        "er_refspatial": +1.0,
+    },
+}
+"""Token-share changes (percentage points) of the share variants; each sums to 0."""
+
+
+def token_shares(variant: str = "base") -> Dict[str, float]:
+    """Percent of the image-data tokens each source takes under ``variant`` (sums to 100)."""
+    _check_variant(variant)
+    out = dict(TOKEN_SHARES)
+    for name, delta in SHARE_DELTAS.get(variant, {}).items():
+        out[name] = out[name] + delta
+        if out[name] <= 0:
+            raise ValueError(f"variant {variant!r} leaves {name} with share {out[name]}")
+    return out
+
+
+def expected_tokens(
+    dose_tokens: float = C18_DOSE_TOKENS, variant: str = "base"
+) -> Dict[str, float]:
+    """Image-data tokens each v4 source contributes at ``dose_tokens`` under ``variant``."""
+    return {name: dose_tokens * share / 100.0 for name, share in token_shares(variant).items()}
 
 
 def expected_examples(
     dose_tokens: float = C18_DOSE_TOKENS,
     *,
     mean_tokens: Optional[Mapping[str, float]] = None,
+    variant: str = "base",
 ) -> Dict[str, float]:
     """Expected examples each v4 source contributes at ``dose_tokens`` image-data tokens: its
-    token share of the dose over its mean tokens per example. Pass the result as the mixture's
-    ``visual_example_weights``.
+    token share of the dose (under ``variant``) over its mean tokens per example. Pass the result
+    as the mixture's ``visual_example_weights``.
 
     :raises ValueError: If a source has no mean-token measurement.
     """
@@ -542,7 +574,9 @@ def expected_examples(
             f"no mean-token measurement for {len(missing)} v4 sources {list(missing)}; "
             "run src/scripts/olmo35_sft_mm_probe.py on them first"
         )
-    return {name: tokens / means[name] for name, tokens in expected_tokens(dose_tokens).items()}
+    return {
+        name: tokens / means[name] for name, tokens in expected_tokens(dose_tokens, variant).items()
+    }
 
 
 def visual_loss_mass(

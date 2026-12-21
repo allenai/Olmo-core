@@ -317,3 +317,21 @@ def test_ocr_high_res_on_the_real_builds(name):
     assert max(crops(low, i) for i in range(8)) <= 9
     assert any(crops(high, i) > 9 for i in range(8))
     assert len(hires) == len(low)
+
+
+@pytest.mark.parametrize("variant", sorted(v4.SHARE_DELTAS))
+def test_share_variants_sum_to_100_and_change_only_shares(variant):
+    shares = v4.token_shares(variant)
+    assert abs(sum(shares.values()) - 100.0) < 1e-9
+    assert abs(sum(v4.SHARE_DELTAS[variant].values())) < 1e-9
+    assert v4.mean_tokens(variant) == v4.mean_tokens("base")
+    for name in v4.SOURCES:
+        assert (
+            v4.build_source_config(name, variant=variant).as_config_dict()
+            == v4.build_source_config(name).as_config_dict()
+        )
+
+
+def test_base_shares_unchanged():
+    assert v4.token_shares("base") == v4.TOKEN_SHARES
+    assert v4.expected_examples(1e9) == v4.expected_examples(1e9, variant="base")
