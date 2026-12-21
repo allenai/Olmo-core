@@ -497,6 +497,7 @@ def mean_tokens(variant: str = "base") -> Dict[str, float]:
         return {**MEAN_TOKENS, **_NEMOTRON_MEAN_TOKENS}
     high_res = DOC_OCR_HIGH_RES if variant == "hires" else ALL_HIGH_RES
     out = {n: v for n, v in MEAN_TOKENS.items() if n not in high_res}
+    out.update(_NEMOTRON_MEAN_TOKENS)
     out.update(_HIRES_MEAN_TOKENS)
     if variant == "hires_all":
         out.update(_HIRES_ALL_MEAN_TOKENS)
