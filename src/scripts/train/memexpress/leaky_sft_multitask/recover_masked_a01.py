@@ -1,4 +1,4 @@
-"""Full-state recovery of masked alpha=.1; only checkpoint I/O becomes synchronous."""
+"""Full-state recovery of masked alpha=.1; asynchronous saves with a longer finalization wait."""
 import json, os, sys
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parent))
@@ -38,7 +38,9 @@ def validate_checkpoint(path):
 def build_experiment_config(context):
     assert context.run_name==RUN,'Recovery must keep the original save folder and run name'
     cfg=build(context,'masked-a01')
-    cfg.trainer.callbacks['checkpointer'].save_async=False
+    cfg.trainer.callbacks['checkpointer'].save_async=True
+    cfg.trainer.callbacks['checkpointer'].final_save_async=True
+    cfg.trainer.callbacks['checkpointer'].finalize_timeout=600.0
     cfg.trainer.load_optim_state=True
     cfg.trainer.load_trainer_state=True
     # Never silently restart from the CPT base if no resumable checkpoint exists.

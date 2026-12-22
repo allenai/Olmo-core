@@ -84,6 +84,12 @@ class CheckpointerCallback(Callback):
     Defaults to ``True`` if there is one.
     """
 
+    finalize_timeout: float = 10.0
+    """Seconds to wait for an asynchronous checkpoint's completion marker."""
+
+    final_save_async: bool = False
+    """Save the final checkpoint asynchronously, then await completion before exiting."""
+
     remove: CheckpointRemovalStrategy = CheckpointRemovalStrategy.ephemeral_only
     """
     The strategy for removing old checkpoints found in the save folder.
@@ -160,6 +166,7 @@ class CheckpointerCallback(Callback):
                     wait_for(
                         lambda: self.checkpointer.dir_is_checkpoint(self._latest_checkpoint_path),
                         "waiting to finalize checkpoint",
+                        timeout=self.finalize_timeout,
                     )
                 self._future = None
                 return fut
@@ -319,7 +326,7 @@ class CheckpointerCallback(Callback):
             return
 
         if self.step > self._latest_checkpoint_step:
-            self._checkpoints.append(self._save_checkpoint(save_async=False))
+            self._checkpoints.append(self._save_checkpoint(save_async=self.final_save_async))
             self._trim_checkpoints()
 
         self._await_last_checkpoint()
