@@ -1,5 +1,6 @@
 import dataclasses
 import functools as ft
+import hashlib
 import logging
 import math
 from dataclasses import dataclass
@@ -512,12 +513,22 @@ class ComposableDataLoader(TextDataLoaderBase):
 
     @property
     def global_indices_file(self) -> Path:
+        # These shuffles use per-source offsets, which can change without changing the epoch size.
+        layout = None
+        if self.shuffle_strategy in (
+            ShuffleStrategy.intra_source,
+            ShuffleStrategy.interleaved_source,
+        ):
+            lengths = ",".join(str(len(source)) for source in self.sources_for_this_epoch)
+            layout = hashlib.sha256(lengths.encode()).hexdigest()[:32]
+
         global_indices_fname = format_fname_from_fields(
             "global_indices",
             seed=self.seed if self.shuffle else None,
             epoch=self.epoch if self.shuffle else None,
             shuffle=self.shuffle_strategy if self.shuffle else None,
             size=self.total_instances,
+            layout=layout,
             seq_len=self.sequence_length,
             max_seq_len=self.max_sequence_length,
             v=1,  # tick if logic changes
