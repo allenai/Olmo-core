@@ -2,6 +2,7 @@ import concurrent.futures
 import logging
 import math
 import signal
+import threading
 import time
 import uuid
 import warnings
@@ -311,6 +312,11 @@ class Trainer:
 
     _metrics: Dict[int, Dict[str, torch.Tensor]] = field(default_factory=OrderedDict)
     _metrics_reduce_type: Dict[str, Optional[ReduceType]] = field(default_factory=dict)
+    _metrics_lock: threading.Lock = field(repr=False, default_factory=threading.Lock)
+    """
+    Guards ``_metrics`` and ``_metrics_reduce_type``, which are written from background threads
+    (like an async checkpoint's done-callback) as well as the main thread.
+    """
     _canceled: bool = False
     _cancel_reason: Optional[str] = None
     _canceling_rank: Optional[int] = None
@@ -1267,38 +1273,43 @@ class Trainer:
 
         value = _metric_value_to_tensor(value)
 
-        if self.global_step not in self._metrics:
-            self._metrics[self.global_step] = OrderedDict()
+        with self._metrics_lock:
+            if self.global_step not in self._metrics:
+                self._metrics[self.global_step] = OrderedDict()
 
-        step_metrics = self._metrics[self.global_step]
+            step_metrics = self._metrics[self.global_step]
 
-        if name not in step_metrics or merge_strategy == MetricMergeStrategy.latest:
-            step_metrics[name] = value
-        elif merge_strategy == MetricMergeStrategy.sum:
-            step_metrics[name] = step_metrics[name] + value
-        elif merge_strategy == MetricMergeStrategy.mean:
-            step_metrics[name] = (step_metrics[name] + value) / 2
-        elif merge_strategy == MetricMergeStrategy.max:
-            step_metrics[name] = torch.max(step_metrics[name], value.to(step_metrics[name].device))
-        elif merge_strategy == MetricMergeStrategy.min:
-            step_metrics[name] = torch.min(step_metrics[name], value.to(step_metrics[name].device))
-        elif merge_strategy == MetricMergeStrategy.warn:
-            log.warning(
-                f"Attempting to log duplicate metric '{name}' for step {(self.global_step)}. "
-                "The latest value will be ignored."
-            )
-        elif merge_strategy == MetricMergeStrategy.oldest:
-            pass
-        else:
-            raise NotImplementedError(merge_strategy)
+            if name not in step_metrics or merge_strategy == MetricMergeStrategy.latest:
+                step_metrics[name] = value
+            elif merge_strategy == MetricMergeStrategy.sum:
+                step_metrics[name] = step_metrics[name] + value
+            elif merge_strategy == MetricMergeStrategy.mean:
+                step_metrics[name] = (step_metrics[name] + value) / 2
+            elif merge_strategy == MetricMergeStrategy.max:
+                step_metrics[name] = torch.max(
+                    step_metrics[name], value.to(step_metrics[name].device)
+                )
+            elif merge_strategy == MetricMergeStrategy.min:
+                step_metrics[name] = torch.min(
+                    step_metrics[name], value.to(step_metrics[name].device)
+                )
+            elif merge_strategy == MetricMergeStrategy.warn:
+                log.warning(
+                    f"Attempting to log duplicate metric '{name}' for step {(self.global_step)}. "
+                    "The latest value will be ignored."
+                )
+            elif merge_strategy == MetricMergeStrategy.oldest:
+                pass
+            else:
+                raise NotImplementedError(merge_strategy)
 
-        # reduce type must be consistent to avoid issues
-        if name in self._metrics_reduce_type and self._metrics_reduce_type[name] != reduce_type:
-            raise RuntimeError(
-                f"expected '{self._metrics_reduce_type[name]}' reduce type for metric '{name}' "
-                f"based on last record, but got '{reduce_type}' this time"
-            )
-        self._metrics_reduce_type[name] = reduce_type
+            # reduce type must be consistent to avoid issues
+            if name in self._metrics_reduce_type and self._metrics_reduce_type[name] != reduce_type:
+                raise RuntimeError(
+                    f"expected '{self._metrics_reduce_type[name]}' reduce type for metric '{name}' "
+                    f"based on last record, but got '{reduce_type}' this time"
+                )
+            self._metrics_reduce_type[name] = reduce_type
 
     def record_ce_loss(
         self, value: Union[float, torch.Tensor], reduce_type: Optional[ReduceType] = None
@@ -1596,20 +1607,28 @@ class Trainer:
                 log.warning(f"Run canceled from rank {canceling_rank}. Reason: {cancel_reason}")
 
     def _log_metrics(self):
-        if not self._metrics:
-            return
+        # NOTE: in a distributed run every rank has to join the reduction, even with no metrics of
+        # its own. Metrics recorded from background threads (like async checkpoint callbacks) can
+        # land on some ranks but not others by the time this is called, and skipping here on only
+        # some ranks would leave the others waiting on the reduction forever.
+        # Take the metrics buffer and a copy of the reduce types under the lock, so a metric
+        # recorded from a background thread lands either in this batch or in the next one.
+        with self._metrics_lock:
+            if not self._metrics and not is_distributed():
+                return
+            metrics, self._metrics = self._metrics, OrderedDict()
+            metrics_reduce_type = dict(self._metrics_reduce_type)
 
         # Prep metrics to reduce by moving to bookkeeping device all at once.
         # NOTE: if training on GPU and `bookkeeping_device` is CPU, this triggers
         # host-device sync. It's unavoidable to have a host-device at some point, but we
         # prefer to do that early and then finish processing the metrics in a separate thread
         # so CUDA training can continue.
-        metrics_to_reduce = move_metrics(self._metrics, self.bookkeeping_device)
-        self._metrics.clear()
+        metrics_to_reduce = move_metrics(metrics, self.bookkeeping_device)
 
         if self._metrics_consistent is None:
             self._metrics_consistent = check_metrics_consistent(
-                self._metrics_reduce_type,
+                metrics_reduce_type,
                 process_group=self.bookkeeping_pg,
             )
             if not self._metrics_consistent:
@@ -1624,7 +1643,7 @@ class Trainer:
         self.run_bookkeeping_op(
             reduce_metrics,
             metrics_to_reduce,
-            self._metrics_reduce_type,
+            metrics_reduce_type,
             self.bookkeeping_device,
             process_group=self.bookkeeping_pg,
             metrics_consistent=self._metrics_consistent,
