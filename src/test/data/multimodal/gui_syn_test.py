@@ -13,7 +13,7 @@ import pytest
 
 from olmo_core.data.multimodal import GuiSynDatasetConfig
 from olmo_core.data.multimodal.gui_syn import GUI_POINT_STYLE, GUI_SYN_REVISION
-from olmo_core.data.multimodal.pixmo_points_v2 import STAGE1_PROMPT_FAMILY
+from olmo_core.data.multimodal.pixmo_points_v2 import SFT_PROMPT_FAMILY, STAGE1_PROMPT_FAMILY
 from olmo_core.data.multimodal.sft_formatter import SftFormatter
 from olmo_core.exceptions import OLMoConfigurationError
 
@@ -305,3 +305,18 @@ def test_high_res_share_draws_the_larger_crop_budget(tmp_path, monkeypatch):
     assert_high_res_sampling(lambda **kw: _cfg(cache, **common, **kw).build(_Tok()))
     with pytest.raises(OLMoConfigurationError, match="p_high_res"):
         _cfg(cache, p_high_res=2.0).validate()
+
+
+def test_sft_family_end_to_end_has_no_gui_point_tag(tmp_path):
+    """SFT mixtures pass the SFT family: the demo pointing style then carries no tag."""
+    cache = _cache(tmp_path)
+    tok = _PromptTok()
+    ds = _cfg(cache, p_intent=1.0, **SFT_PROMPT_FAMILY).build(tok)
+    ds[0]
+    assert tok.prompts and not any(p.startswith("gui_point:") for p in tok.prompts)
+
+
+def test_prompt_family_is_validated(tmp_path):
+    for knob in ("prompt_templates", "system_prompt"):
+        with pytest.raises(OLMoConfigurationError):
+            GuiSynDatasetConfig(**{knob: "x"}).validate()
