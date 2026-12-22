@@ -76,6 +76,7 @@ from .sft_formatter import SftFormatter
 
 __all__ = [
     "STAGE1_PROMPT_FAMILY",
+    "SFT_PROMPT_FAMILY",
     "POINTS_V2_HELDOUT_PATHS",
     "COUNT_V2_HELDOUT_PATHS",
     "FAILED_AUDIT_RESULTS",
@@ -94,6 +95,16 @@ log = logging.getLogger(__name__)
 #: renders pointing styles identically. These are stage-1 sources, so no other family is
 #: reachable from here.
 STAGE1_PROMPT_FAMILY = {"prompt_templates": "none", "system_prompt": "style_and_length_v2"}
+
+#: The SFT prompt family (mm_olmo ``train_image_video_sft.py``, Molmo2 SFT; Molmo3 stage 2 differs
+#: only by ``demo_or_style_v3``, which renders these sources identically): a natural-language
+#: template, and no ``"<style>:"`` tag on the demo styles (pointing / counting). SFT mixtures pass
+#: this to the sources here, so they render like the stage-2 v1 sources and the evals' prompts.
+SFT_PROMPT_FAMILY = {"prompt_templates": "uber_model_v2", "system_prompt": "demo_or_style_v2"}
+
+#: The values the sources here accept: the two families above (no other is tested on them).
+PROMPT_TEMPLATE_FAMILIES = frozenset({"none", "uber_model_v2"})
+SYSTEM_PROMPT_FAMILIES = frozenset({"style_and_length_v2", "demo_or_style_v2"})
 
 #: Held-out sets the v2 points source must share no image with: the validation splits of the
 #: two v1 PixMo-Points builds it was regrouped from, and the pointing eval set. See
@@ -252,7 +263,25 @@ class PixMoPointsV2DatasetConfig(Config):
     ``qwen3`` / ``"all"`` path, which keeps the released stage-1 example exactly."""
     seed: int = 0
 
+    prompt_templates: str = STAGE1_PROMPT_FAMILY["prompt_templates"]
+    """mm_olmo ``data_formatter.prompt_templates`` for this source. The default is stage 1's
+    (``"none"``: the bare label). SFT mixtures pass ``"uber_model_v2"`` (natural-language
+    templates), as Molmo2 SFT and Molmo3 stage 2 format these same sources."""
+
+    system_prompt: str = STAGE1_PROMPT_FAMILY["system_prompt"]
+    """mm_olmo ``data_formatter.system_prompt`` for this source. The default is stage 1's
+    (``"style_and_length_v2"``: a ``"point_count:"`` / ``"pointing:"`` tag). SFT mixtures pass
+    ``"demo_or_style_v2"``, under which the pointing styles are demo styles and carry no tag."""
+
     def validate(self):
+        if self.prompt_templates not in PROMPT_TEMPLATE_FAMILIES:
+            raise OLMoConfigurationError(
+                f"prompt_templates must be one of {sorted(PROMPT_TEMPLATE_FAMILIES)}, got {self.prompt_templates!r}"
+            )
+        if self.system_prompt not in SYSTEM_PROMPT_FAMILIES:
+            raise OLMoConfigurationError(
+                f"system_prompt must be one of {sorted(SYSTEM_PROMPT_FAMILIES)}, got {self.system_prompt!r}"
+            )
         if self.kind not in _KIND_TO_SOURCE:
             raise OLMoConfigurationError(
                 f"kind={self.kind!r} is not one of {tuple(_KIND_TO_SOURCE)}"
@@ -495,7 +524,9 @@ class PixMoPointsV2Dataset(EpochSeededExamples):
         # Per (row, epoch): the negative sub-sampling in `format_row` has to rotate across epochs.
         rng = self.epoch_rng(i, epoch)
         messages, weights = self.format_row(row, rng)
-        fmt = SftFormatter(seed=cfg.seed, **STAGE1_PROMPT_FAMILY)
+        fmt = SftFormatter(
+            seed=cfg.seed, prompt_templates=cfg.prompt_templates, system_prompt=cfg.system_prompt
+        )
         if _released_layout(cfg):
             branches = [fmt.format_turns(msg, index=i, rng=rng)[0] for msg in messages]
             return _build_example(
@@ -573,7 +604,25 @@ class PixMoCountV2DatasetConfig(Config):
     ``qwen3`` / ``"all"`` path, which keeps the released stage-1 example exactly."""
     seed: int = 0
 
+    prompt_templates: str = STAGE1_PROMPT_FAMILY["prompt_templates"]
+    """mm_olmo ``data_formatter.prompt_templates`` for this source. The default is stage 1's
+    (``"none"``: the bare label). SFT mixtures pass ``"uber_model_v2"`` (natural-language
+    templates), as Molmo2 SFT and Molmo3 stage 2 format these same sources."""
+
+    system_prompt: str = STAGE1_PROMPT_FAMILY["system_prompt"]
+    """mm_olmo ``data_formatter.system_prompt`` for this source. The default is stage 1's
+    (``"style_and_length_v2"``: a ``"point_count:"`` / ``"pointing:"`` tag). SFT mixtures pass
+    ``"demo_or_style_v2"``, under which the pointing styles are demo styles and carry no tag."""
+
     def validate(self):
+        if self.prompt_templates not in PROMPT_TEMPLATE_FAMILIES:
+            raise OLMoConfigurationError(
+                f"prompt_templates must be one of {sorted(PROMPT_TEMPLATE_FAMILIES)}, got {self.prompt_templates!r}"
+            )
+        if self.system_prompt not in SYSTEM_PROMPT_FAMILIES:
+            raise OLMoConfigurationError(
+                f"system_prompt must be one of {sorted(SYSTEM_PROMPT_FAMILIES)}, got {self.system_prompt!r}"
+            )
         if not self.style:
             raise OLMoConfigurationError("style must name at least one style")
         if self.audit_style is not None and not self.audit_style:
@@ -689,7 +738,9 @@ class PixMoCountV2Dataset(EpochSeededExamples):
         rng = self.epoch_rng(i, epoch)
         pil = _open_image(row["image"])
         messages = self.format_row(row, rng, pil.size)
-        fmt = SftFormatter(seed=cfg.seed, **STAGE1_PROMPT_FAMILY)
+        fmt = SftFormatter(
+            seed=cfg.seed, prompt_templates=cfg.prompt_templates, system_prompt=cfg.system_prompt
+        )
         if _released_layout(cfg):
             branches = [fmt.format_turns(msg, index=i, rng=rng)[0] for msg in messages]
             return _build_example(

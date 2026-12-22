@@ -56,7 +56,9 @@ from .pixmo_points import (
     _validate_annotation_sampling,
 )
 from .pixmo_points_v2 import (
+    PROMPT_TEMPLATE_FAMILIES,
     STAGE1_PROMPT_FAMILY,
+    SYSTEM_PROMPT_FAMILIES,
     _build_selected_example,
     _released_layout,
     _rows_with_any,
@@ -156,7 +158,25 @@ class GuiSynDatasetConfig(Config):
     ``"all"`` path)."""
     seed: int = 0
 
+    prompt_templates: str = STAGE1_PROMPT_FAMILY["prompt_templates"]
+    """mm_olmo ``data_formatter.prompt_templates`` for this source. The default is stage 1's
+    (``"none"``: the bare label). SFT mixtures pass ``"uber_model_v2"`` (natural-language
+    templates), as Molmo2 SFT and Molmo3 stage 2 format these same sources."""
+
+    system_prompt: str = STAGE1_PROMPT_FAMILY["system_prompt"]
+    """mm_olmo ``data_formatter.system_prompt`` for this source. The default is stage 1's
+    (``"style_and_length_v2"``: a ``"point_count:"`` / ``"pointing:"`` tag). SFT mixtures pass
+    ``"demo_or_style_v2"``, under which the pointing styles are demo styles and carry no tag."""
+
     def validate(self):
+        if self.prompt_templates not in PROMPT_TEMPLATE_FAMILIES:
+            raise OLMoConfigurationError(
+                f"prompt_templates must be one of {sorted(PROMPT_TEMPLATE_FAMILIES)}, got {self.prompt_templates!r}"
+            )
+        if self.system_prompt not in SYSTEM_PROMPT_FAMILIES:
+            raise OLMoConfigurationError(
+                f"system_prompt must be one of {sorted(SYSTEM_PROMPT_FAMILIES)}, got {self.system_prompt!r}"
+            )
         if not self.parts:
             raise OLMoConfigurationError("parts must name at least one GUISyn part")
         unknown = [p for p in self.parts if p not in GUI_SYN_PARTS]
@@ -261,7 +281,9 @@ class GuiSynDataset(EpochSeededExamples):
         # Per (row, epoch): the element sample has to rotate across epochs.
         rng = self.epoch_rng(i, epoch)
         messages = self.format_row(row["annotation"], image.size, rng)
-        fmt = SftFormatter(seed=cfg.seed, **STAGE1_PROMPT_FAMILY)
+        fmt = SftFormatter(
+            seed=cfg.seed, prompt_templates=cfg.prompt_templates, system_prompt=cfg.system_prompt
+        )
         if _released_layout(cfg):
             branches = [fmt.format_turns(msg, index=i, rng=rng)[0] for msg in messages]
             return _build_example(
