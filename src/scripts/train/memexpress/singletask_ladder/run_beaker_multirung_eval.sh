@@ -30,6 +30,7 @@ WEKA_LLM="${WEKA_LLM:?set WEKA_LLM=<weka ai2-llm root>}"
 STEP="${STEP:-}"
 MAX_TEST="${MAX_TEST:-500}"
 MAX_LENGTH="${MAX_LENGTH:-40960}"
+REQUESTED_MAX_LENGTH="$MAX_LENGTH"
 BATCH_SIZE="${BATCH_SIZE:-8}"
 NGPU="${NGPU:-8}"
 NUM_SUMMARY_TOKENS="${NUM_SUMMARY_TOKENS:-5}"
@@ -366,6 +367,10 @@ if [ "$LADDER_XLONG" = "1" ]; then
         # silence the error, since that trades the error for the OOM it was chosen to avoid.
         *)        MAX_LENGTH=68608  ;;
       esac
+      # Rung defaults must not lower an explicitly requested prompt/generation cap.
+      if [ "$VARIANT" = "dense" ] && [ "$REQUESTED_MAX_LENGTH" -gt "$MAX_LENGTH" ]; then
+        MAX_LENGTH="$REQUESTED_MAX_LENGTH"
+      fi
       # torchrun inherits the environment, and eval_lc_native.py defaults --prefill-chunk-size from
       # PREFILL_CHUNK_SIZE, so this must be exported rather than left a plain shell variable.
       [ -n "${PREFILL_CHUNK_SIZE:-}" ] && export PREFILL_CHUNK_SIZE
