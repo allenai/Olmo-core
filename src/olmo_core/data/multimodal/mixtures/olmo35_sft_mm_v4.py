@@ -41,6 +41,7 @@ thinking off. Sources in :data:`PENDING_PORT` have no OLMo-core loader yet;
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from olmo_core.config import Config
@@ -63,6 +64,7 @@ __all__ = [
     "VARIANTS",
     "mean_tokens",
     "mean_loss_weights",
+    "ImageSourcePlan",
     "ER_SOURCES",
     "AFFORDANCE_SOURCES",
     "FRAME_SOURCES",
@@ -74,6 +76,7 @@ __all__ = [
     "data_root_overrides",
     "expected_examples",
     "expected_tokens",
+    "image_source_plan",
     "missing_mean_tokens",
     "visual_loss_mass",
 ]
@@ -585,6 +588,77 @@ def build_source_config(
     return config
 
 
+# image_source_plan's mean_tokens / mean_loss_weights parameters shadow these functions.
+_variant_mean_tokens = mean_tokens
+_variant_mean_loss_weights = mean_loss_weights
+
+
+@dataclass(frozen=True)
+class ImageSourcePlan:
+    """One v4 source as a training run uses it: its config and its share of the image loss."""
+
+    config: Config
+    """The source config (:func:`build_source_config`)."""
+    loss_mass: float
+    """Expected examples at the dose times the mean loss weight: the source's (unnormalized)
+    target loss mass, so the mixture draws the expected examples."""
+    mean_loss_weight: float
+    mean_tokens: float
+    examples: float
+
+
+def image_source_plan(
+    dose_tokens: float,
+    *,
+    max_sequence_length: int = v1.SEQUENCE_LENGTH,
+    data_root: Optional[str] = MMSFT_V4_DATA,
+    seed: int = 0,
+    variant: str = "base",
+    mean_tokens: Optional[Mapping[str, float]] = None,
+    mean_loss_weights: Optional[Mapping[str, float]] = None,
+) -> Dict[str, ImageSourcePlan]:
+    """The v4 image data of a run at ``dose_tokens``: every source's config and loss mass.
+
+    The one definition of the v4 mixture that both SFT paths train: the GPU recipe
+    (:func:`olmo_core.internal.olmo35_mm_sft.stage2_v4_image_sources`, ``image_data="stage2_v4"``)
+    and the TPU path (MaxText's ``make_small_mm_image_config.py --mixture v4``, which writes the
+    configs and normalized masses into its OLMo-core mixture JSON). A change to a source (e.g. its
+    prompt family) therefore reaches both.
+
+    :param data_root: The copied v4 data tree (:func:`data_root_overrides`); ``None`` keeps each
+        loader's defaults.
+    :param variant: One of :data:`VARIANTS` (``hires``: H309's 24-crop document/OCR draws).
+    :param mean_tokens: Mean tokens per example (default :func:`mean_tokens` of ``variant``).
+    :param mean_loss_weights: Mean loss weight per example (default :func:`mean_loss_weights` of
+        ``variant``).
+
+    :raises ValueError: If a source has no mean-token or mean-loss-weight measurement.
+    """
+    _check_variant(variant)
+    tokens = _variant_mean_tokens(variant) if mean_tokens is None else mean_tokens
+    weights = _variant_mean_loss_weights(variant) if mean_loss_weights is None else mean_loss_weights
+    missing = [name for name in SOURCES if name not in weights]
+    if missing:
+        raise ValueError(f"no mean-loss-weight measurement for {len(missing)} v4 sources {missing}")
+    examples = expected_examples(dose_tokens, mean_tokens=tokens)
+    return {
+        name: ImageSourcePlan(
+            config=build_source_config(
+                name,
+                seed=seed,
+                max_sequence_length=max_sequence_length,
+                data_root=data_root,
+                variant=variant,
+            ),
+            loss_mass=examples[name] * weights[name],
+            mean_loss_weight=float(weights[name]),
+            mean_tokens=float(tokens[name]),
+            examples=examples[name],
+        )
+        for name in SOURCES
+    }
+
+
 def _build_source_config(
     name: str,
     *,
@@ -801,10 +875,14 @@ def _pointing_v2_config(name: str, *, max_sequence_length: int, **common) -> Con
         CoSynPointDatasetConfig,
     )
     from olmo_core.data.multimodal.pixmo_points_v2 import (
+        SFT_PROMPT_FAMILY,
         PixMoCountV2DatasetConfig,
         PixMoPointsV2DatasetConfig,
     )
 
+    # SFT prompt family on the V2 loaders (their default is stage 1's ``point_count: <label>``,
+    # which taught counting only behind that tag: H306, v4 CountBench 2.45 vs 89.18 tagged).
+    # Molmo3 stage 2 formats these sources with its global ``uber_model_v2`` formatter.
     # Molmo3 stage-2 ``stage1_pointing``: audit-filtered, a quarter of the paired negatives,
     # grounding message weight 0.2, high-res crops (:data:`POINTING_HIGH_RES`) (mm_olmo
     # ``train_molmo3_stage2.py``, ``release_stage2``).
@@ -819,14 +897,18 @@ def _pointing_v2_config(name: str, *, max_sequence_length: int, **common) -> Con
     )
     if name == "pixmo_points_v2":
         return PixMoPointsV2DatasetConfig(
-            p_paired_negatives=0.25, n_easy_samples=2, filter_audit=True, **pointing
+            p_paired_negatives=0.25,
+            n_easy_samples=2,
+            filter_audit=True,
+            **SFT_PROMPT_FAMILY,
+            **pointing,
         )
     if name == "pixmo_count_v2":
-        return PixMoCountV2DatasetConfig(filter_audit=True, **pointing)
+        return PixMoCountV2DatasetConfig(filter_audit=True, **SFT_PROMPT_FAMILY, **pointing)
     if name == "cosyn_point_v2":
         return CoSynPointDatasetConfig(
             dataset_path=COSYN_POINT_V2_PATH, filter_audit=True, **pointing
         )
     if name == "gui_syn_points":
-        return GuiSynDatasetConfig(**pointing)
+        return GuiSynDatasetConfig(**SFT_PROMPT_FAMILY, **pointing)
     raise KeyError(name)

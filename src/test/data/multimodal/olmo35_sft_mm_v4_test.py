@@ -287,3 +287,44 @@ def test_ocr_high_res_on_the_real_builds(name):
     assert max(crops(low, i) for i in range(8)) <= 9
     assert any(crops(high, i) > 9 for i in range(8))
     assert len(hires) == len(low)
+
+
+def test_image_source_plan_is_the_dose_rule_and_carries_the_sft_prompt_family():
+    from olmo_core.data.multimodal.pixmo_points_v2 import SFT_PROMPT_FAMILY
+
+    dose = 1.55e9
+    plan = v4.image_source_plan(dose)
+    assert tuple(plan) == v4.SOURCES
+    examples = v4.expected_examples(dose)
+    for name, p in plan.items():
+        assert p.examples == examples[name]
+        assert p.loss_mass == examples[name] * v4.MEAN_LOSS_WEIGHTS[name]
+        assert p.mean_tokens == v4.MEAN_TOKENS[name]
+    # The SFT runs of both paths ask in natural language (H306 Amendment 2), not stage 1's tags.
+    for name in ("pixmo_points_v2", "pixmo_count_v2", "gui_syn_points"):
+        for key, value in SFT_PROMPT_FAMILY.items():
+            assert getattr(plan[name].config, key) == value, (name, key)
+    # Same data tree as the TPU configs read.
+    assert plan["spatial_corpus_v3"].config.data_root.startswith(v4.MMSFT_V4_DATA)
+
+
+def test_image_source_plan_refuses_unmeasured_sources():
+    weights = dict(v4.MEAN_LOSS_WEIGHTS)
+    weights.pop("pixmo_points_v2")
+    with pytest.raises(ValueError, match="mean-loss-weight"):
+        v4.image_source_plan(1.55e9, mean_loss_weights=weights)
+
+
+def test_image_source_plan_hires_variant_is_the_hires_build_and_means():
+    dose = 1.55e9
+    base, hires = v4.image_source_plan(dose), v4.image_source_plan(dose, variant="hires")
+    hires_tokens = v4.mean_tokens("hires")
+    for name in v4.SOURCES:
+        assert (
+            hires[name].config.as_config_dict()
+            == v4.build_source_config(name, variant="hires", data_root=v4.MMSFT_V4_DATA).as_config_dict()
+        )
+        assert hires[name].mean_tokens == hires_tokens[name]
+        assert hires[name].mean_loss_weight == base[name].mean_loss_weight
+    # The hires build keeps the SFT prompt family on the point sources.
+    assert hires["pixmo_points_v2"].config.prompt_templates == "uber_model_v2"

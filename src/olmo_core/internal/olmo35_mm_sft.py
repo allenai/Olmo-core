@@ -153,8 +153,15 @@ class Olmo35MultimodalSFTRecipeConfig(Config):
     text_mean_loss_weight: Optional[float] = TEXT_MEAN_LOSS_WEIGHT
     """Mean loss weight per text instance. ``None``: from the cache totals."""
     image_data: str = "stage2_v1"
-    """``stage2_v1`` (:mod:`~olmo_core.data.multimodal.mixtures.olmo35_sft_mm_v1`) or
-    ``stand_in`` (stage-1 sources from the base checkpoint's config; mechanics only)."""
+    """``stage2_v1`` (:mod:`~olmo_core.data.multimodal.mixtures.olmo35_sft_mm_v1`),
+    ``stage2_v4`` (:mod:`~olmo_core.data.multimodal.mixtures.olmo35_sft_mm_v4`, the mixture the TPU
+    path trains, from the same :func:`~olmo_core.data.multimodal.mixtures.olmo35_sft_mm_v4.image_source_plan`)
+    or ``stand_in`` (stage-1 sources from the base checkpoint's config; mechanics only)."""
+    image_data_root: Optional[str] = "/weka/oe-training-default/jasonr/mmsft-v4-data"
+    """``stage2_v4``: root of the copied v4 data tree (``olmo35_sft_mm_v4.MMSFT_V4_DATA``, as the
+    TPU runs read it); ``None`` keeps each loader's defaults."""
+    image_data_variant: str = "base"
+    """``stage2_v4``: the ``olmo35_sft_mm_v4`` variant (``hires``: H309's 24-crop document/OCR draws)."""
     text_order: str = "mixture"
     """``mixture`` (text and images drawn by the mixture loader) or ``open_instruct`` (text only,
     in the text SFT's order)."""
@@ -395,6 +402,34 @@ def stage2_v1_image_sources(
     }
 
 
+def stage2_v4_image_sources(
+    dose_tokens: float,
+    sequence_length: int,
+    *,
+    data_root: Optional[str],
+    variant: str = "base",
+) -> Dict[str, ImageSourceConfig]:
+    """The stage-2 v4 mixture, from :func:`~olmo_core.data.multimodal.mixtures.olmo35_sft_mm_v4.image_source_plan`
+    (the definition the TPU path's MaxText config generator also uses): each source's loss share
+    is its expected examples at the dose times its calibrated mean loss weight."""
+    from olmo_core.data.multimodal.mixtures import olmo35_sft_mm_v4 as v4
+
+    if sequence_length != v4.v1.SEQUENCE_LENGTH:
+        raise OLMoConfigurationError(f"stage2_v4 is calibrated at {v4.v1.SEQUENCE_LENGTH} tokens")
+    plan = v4.image_source_plan(
+        dose_tokens, max_sequence_length=sequence_length, data_root=data_root, variant=variant
+    )
+    return {
+        name: ImageSourceConfig(
+            source=p.config,
+            loss_share=p.loss_mass,
+            mean_loss_weight=p.mean_loss_weight,
+            mean_tokens=p.mean_tokens,
+        )
+        for name, p in plan.items()
+    }
+
+
 def _measure_image_stats(
     dataset: MultimodalMixtureConfig, names: List[str], samples: int, seed: int = 0
 ) -> Dict[str, tuple[float, float]]:
@@ -500,6 +535,17 @@ def build_config(cli: CliContext) -> Olmo35MultimodalSFTExperimentConfig:
                 high_res_sources=list(recipe.high_res_sources),
                 high_res_p=recipe.high_res_p,
                 high_res_mean_tokens=dict(recipe.high_res_mean_tokens),
+            )
+        elif recipe.image_data == "stage2_v4":
+            if recipe.high_res_sources:
+                raise OLMoConfigurationError(
+                    "stage2_v4 sets its own high-resolution pointing (olmo35_sft_mm_v4.POINTING_HIGH_RES)"
+                )
+            image_sources = stage2_v4_image_sources(
+                recipe.image_dose_tokens,
+                L,
+                data_root=recipe.image_data_root,
+                variant=recipe.image_data_variant,
             )
         elif recipe.image_data == "stand_in":
             image_sources = stand_in_image_sources(raw, L)
