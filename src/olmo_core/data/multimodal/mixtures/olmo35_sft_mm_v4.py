@@ -41,6 +41,7 @@ thinking off. Sources in :data:`PENDING_PORT` have no OLMo-core loader yet;
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from olmo_core.config import Config
@@ -58,6 +59,7 @@ __all__ = [
     "PENDING_PORT",
     "POINTING_HIGH_RES",
     "HIGH_RES_MAX_CROPS",
+    "ImageSourcePlan",
     "ER_SOURCES",
     "AFFORDANCE_SOURCES",
     "FRAME_SOURCES",
@@ -69,6 +71,7 @@ __all__ = [
     "data_root_overrides",
     "expected_examples",
     "expected_tokens",
+    "image_source_plan",
     "missing_mean_tokens",
     "visual_loss_mass",
 ]
@@ -489,6 +492,64 @@ def build_source_config(
                 raise AttributeError(f"{type(config).__name__} has no field {field_name!r}")
             setattr(config, field_name, value)
     return config
+
+
+@dataclass(frozen=True)
+class ImageSourcePlan:
+    """One v4 source as a training run uses it: its config and its share of the image loss."""
+
+    config: Config
+    """The source config (:func:`build_source_config`)."""
+    loss_mass: float
+    """Expected examples at the dose times the mean loss weight: the source's (unnormalized)
+    target loss mass, so the mixture draws the expected examples."""
+    mean_loss_weight: float
+    mean_tokens: float
+    examples: float
+
+
+def image_source_plan(
+    dose_tokens: float,
+    *,
+    max_sequence_length: int = v1.SEQUENCE_LENGTH,
+    data_root: Optional[str] = MMSFT_V4_DATA,
+    seed: int = 0,
+    mean_tokens: Optional[Mapping[str, float]] = None,
+    mean_loss_weights: Optional[Mapping[str, float]] = None,
+) -> Dict[str, ImageSourcePlan]:
+    """The v4 image data of a run at ``dose_tokens``: every source's config and loss mass.
+
+    The one definition of the v4 mixture that both SFT paths train: the GPU recipe
+    (:func:`olmo_core.internal.olmo35_mm_sft.stage2_v4_image_sources`, ``image_data="stage2_v4"``)
+    and the TPU path (MaxText's ``make_small_mm_image_config.py --mixture v4``, which writes the
+    configs and normalized masses into its OLMo-core mixture JSON). A change to a source (e.g. its
+    prompt family) therefore reaches both.
+
+    :param data_root: The copied v4 data tree (:func:`data_root_overrides`); ``None`` keeps each
+        loader's defaults.
+    :param mean_tokens: Mean tokens per example (default :data:`MEAN_TOKENS`).
+    :param mean_loss_weights: Mean loss weight per example (default :data:`MEAN_LOSS_WEIGHTS`).
+
+    :raises ValueError: If a source has no mean-token or mean-loss-weight measurement.
+    """
+    tokens = MEAN_TOKENS if mean_tokens is None else mean_tokens
+    weights = MEAN_LOSS_WEIGHTS if mean_loss_weights is None else mean_loss_weights
+    missing = [name for name in SOURCES if name not in weights]
+    if missing:
+        raise ValueError(f"no mean-loss-weight measurement for {len(missing)} v4 sources {missing}")
+    examples = expected_examples(dose_tokens, mean_tokens=tokens)
+    return {
+        name: ImageSourcePlan(
+            config=build_source_config(
+                name, seed=seed, max_sequence_length=max_sequence_length, data_root=data_root
+            ),
+            loss_mass=examples[name] * weights[name],
+            mean_loss_weight=float(weights[name]),
+            mean_tokens=float(tokens[name]),
+            examples=examples[name],
+        )
+        for name in SOURCES
+    }
 
 
 def _build_source_config(

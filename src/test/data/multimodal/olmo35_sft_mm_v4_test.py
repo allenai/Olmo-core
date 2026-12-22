@@ -217,3 +217,29 @@ def test_pointing_high_res_on_the_real_builds(name):
         assert len(set(drawn)) == 2
     else:
         assert set(drawn) == {crops(high, index, 0)}
+
+
+def test_image_source_plan_is_the_dose_rule_and_carries_the_sft_prompt_family():
+    from olmo_core.data.multimodal.pixmo_points_v2 import SFT_PROMPT_FAMILY
+
+    dose = 1.55e9
+    plan = v4.image_source_plan(dose)
+    assert tuple(plan) == v4.SOURCES
+    examples = v4.expected_examples(dose)
+    for name, p in plan.items():
+        assert p.examples == examples[name]
+        assert p.loss_mass == examples[name] * v4.MEAN_LOSS_WEIGHTS[name]
+        assert p.mean_tokens == v4.MEAN_TOKENS[name]
+    # The SFT runs of both paths ask in natural language (H306 Amendment 2), not stage 1's tags.
+    for name in ("pixmo_points_v2", "pixmo_count_v2", "gui_syn_points"):
+        for key, value in SFT_PROMPT_FAMILY.items():
+            assert getattr(plan[name].config, key) == value, (name, key)
+    # Same data tree as the TPU configs read.
+    assert plan["spatial_corpus_v3"].config.data_root.startswith(v4.MMSFT_V4_DATA)
+
+
+def test_image_source_plan_refuses_unmeasured_sources():
+    weights = dict(v4.MEAN_LOSS_WEIGHTS)
+    weights.pop("pixmo_points_v2")
+    with pytest.raises(ValueError, match="mean-loss-weight"):
+        v4.image_source_plan(1.55e9, mean_loss_weights=weights)

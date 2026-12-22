@@ -83,3 +83,19 @@ def test_stage2_v1_schedule_matches_the_data_track():
     assert s["image_loss_mass"] == pytest.approx(v1.visual_loss_mass(dose), rel=1e-9)
     text = TEXT_INSTANCES * TEXT_MEAN_LOSS_WEIGHT
     assert s["text_loss_share"] == pytest.approx(text / (text + v1.visual_loss_mass(dose)))
+
+
+def test_stage2_v4_image_sources_are_the_shared_v4_plan():
+    """The GPU recipe's v4 mixture is olmo35_sft_mm_v4.image_source_plan, as the TPU generator's."""
+    from olmo_core.data.multimodal.mixtures import olmo35_sft_mm_v4 as v4
+    from olmo_core.internal.olmo35_mm_sft import stage2_v4_image_sources
+
+    dose, L = 1.55e9, v4.v1.SEQUENCE_LENGTH
+    gpu = stage2_v4_image_sources(dose, L, data_root=v4.MMSFT_V4_DATA)
+    plan = v4.image_source_plan(dose, max_sequence_length=L, data_root=v4.MMSFT_V4_DATA)
+    assert set(gpu) == set(plan)
+    for name, p in plan.items():
+        assert gpu[name].loss_share == p.loss_mass
+        assert gpu[name].mean_loss_weight == p.mean_loss_weight
+        assert gpu[name].source.as_config_dict() == p.config.as_config_dict()
+    assert gpu["pixmo_count_v2"].source.prompt_templates == "uber_model_v2"
