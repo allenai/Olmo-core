@@ -707,10 +707,14 @@ def _pointing_v2_config(name: str, *, max_sequence_length: int, **common) -> Con
         CoSynPointDatasetConfig,
     )
     from olmo_core.data.multimodal.pixmo_points_v2 import (
+        SFT_PROMPT_FAMILY,
         PixMoCountV2DatasetConfig,
         PixMoPointsV2DatasetConfig,
     )
 
+    # SFT prompt family on the V2 loaders (their default is stage 1's ``point_count: <label>``,
+    # which taught counting only behind that tag: H306, v4 CountBench 2.45 vs 89.18 tagged).
+    # Molmo3 stage 2 formats these sources with its global ``uber_model_v2`` formatter.
     # Molmo3 stage-2 ``stage1_pointing``: audit-filtered, a quarter of the paired negatives,
     # grounding message weight 0.2, high-res crops (:data:`POINTING_HIGH_RES`) (mm_olmo
     # ``train_molmo3_stage2.py``, ``release_stage2``).
@@ -725,14 +729,18 @@ def _pointing_v2_config(name: str, *, max_sequence_length: int, **common) -> Con
     )
     if name == "pixmo_points_v2":
         return PixMoPointsV2DatasetConfig(
-            p_paired_negatives=0.25, n_easy_samples=2, filter_audit=True, **pointing
+            p_paired_negatives=0.25,
+            n_easy_samples=2,
+            filter_audit=True,
+            **SFT_PROMPT_FAMILY,
+            **pointing,
         )
     if name == "pixmo_count_v2":
-        return PixMoCountV2DatasetConfig(filter_audit=True, **pointing)
+        return PixMoCountV2DatasetConfig(filter_audit=True, **SFT_PROMPT_FAMILY, **pointing)
     if name == "cosyn_point_v2":
         return CoSynPointDatasetConfig(
             dataset_path=COSYN_POINT_V2_PATH, filter_audit=True, **pointing
         )
     if name == "gui_syn_points":
-        return GuiSynDatasetConfig(**pointing)
+        return GuiSynDatasetConfig(**SFT_PROMPT_FAMILY, **pointing)
     raise KeyError(name)
