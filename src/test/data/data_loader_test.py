@@ -1,7 +1,7 @@
 import gzip
 import hashlib
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pytest
@@ -13,6 +13,7 @@ from olmo_core.data import (
     NumpyFSLDataLoader,
     NumpyFSLDataset,
     NumpyPackedFSLDataset,
+    NumpyPaddedFSLDataset,
     NumpyVSLDataLoader,
     NumpyVSLDataset,
     VSLCurriculum,
@@ -556,6 +557,53 @@ def test_v2_0_local_checkpoint_still_compares_fingerprint(tmp_path: Path):
         make_loader(make_dataset(8, "work-local-mismatch"), "loader-mismatch").load_state_dict(
             state
         )
+
+
+@pytest.mark.parametrize(
+    "unpacked_cls", [NumpyFSLDataset, NumpyPaddedFSLDataset], ids=["fsl", "padded-fsl"]
+)
+def test_packed_checkpoint_into_unpacked_dataset_fails_fingerprint(tmp_path: Path, unpacked_cls):
+    # Packed datasets save fingerprint_version v2.1, while unpacked FSL datasets stay on v2.0.
+    # Restoring a packed checkpoint into an unpacked dataset is a version mismatch, but the
+    # unpacked dataset must still compare fingerprints: the packing differs, so before the
+    # v2.1 bump (both on v2.0) this restore was rejected as a fingerprint mismatch.
+    data_path = tmp_path / "part.npy"
+    np.array([1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 0], dtype=np.uint16).tofile(data_path)
+
+    def make_loader(dataset, work_name: str, **loader_kwargs) -> NumpyFSLDataLoader:
+        dataset.work_dir = tmp_path / work_name
+        dataset.prepare()
+        return NumpyFSLDataLoader(
+            dataset,
+            global_batch_size=8,
+            collator=DataCollator(pad_token_id=-1),
+            shuffle=False,
+            num_threads=0,
+            work_dir=tmp_path / work_name,
+            **loader_kwargs,
+        )
+
+    kw: Dict[str, Any] = dict(sequence_length=4, pad_token_id=-1, eos_token_id=0, vocab_size=32_000)
+    packed = NumpyPackedFSLDataset(data_path, **kw)
+    unpacked = unpacked_cls(data_path, **kw)
+    assert packed.fingerprint_version == "v2.1"
+    assert unpacked.fingerprint_version == "v2.0"
+    assert packed.fingerprint != unpacked.fingerprint
+
+    packed_state = make_loader(packed, "loader-packed").state_dict()
+    with pytest.raises(RuntimeError, match="Dataset fingerprint does not match"):
+        make_loader(unpacked, "loader-unpacked").load_state_dict(packed_state)
+
+    # The explicit override still allows the restore.
+    make_loader(
+        unpacked_cls(data_path, **kw), "loader-unpacked-ignore", ignore_fingerprint_mismatch=True
+    ).load_state_dict(packed_state)
+
+    # Unpacked checkpoints resume into the same unpacked dataset as before.
+    unpacked_state = make_loader(unpacked_cls(data_path, **kw), "loader-unpacked-save").state_dict()
+    make_loader(unpacked_cls(data_path, **kw), "loader-unpacked-resume").load_state_dict(
+        unpacked_state
+    )
 
 
 @pytest.mark.parametrize(

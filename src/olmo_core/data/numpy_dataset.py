@@ -582,6 +582,15 @@ class NumpyFSLDataset(NumpyFSLDatasetBase):
         won't rebuild at a larger length.
     """
 
+    def accepted_legacy_fingerprints(self, saved_version: str) -> Optional[Tuple[str, ...]]:
+        # ``v2.1`` is only written by :class:`NumpyPackedFSLDataset`. A packed checkpoint
+        # restored into an unpacked dataset is a version mismatch, but the packing (and so the
+        # data order) differs, so compare fingerprints instead of skipping the comparison.
+        # Before packed datasets moved to ``v2.1`` both were ``v2.0`` and this was rejected.
+        if saved_version == "v2.1":
+            return ()
+        return super().accepted_legacy_fingerprints(saved_version)
+
     def __init__(
         self,
         *paths: PathOrStr,
