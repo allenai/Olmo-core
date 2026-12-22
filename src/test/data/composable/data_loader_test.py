@@ -7,7 +7,7 @@ from olmo_core.data.collator import DataCollator
 from olmo_core.data.composable.concat_and_chunk_instance_source import (
     ConcatAndChunkInstanceSource,
 )
-from olmo_core.data.composable.data_loader import ComposableDataLoader
+from olmo_core.data.composable.data_loader import ComposableDataLoader, ShuffleStrategy
 from olmo_core.data.composable.token_source import InMemoryTokenSource
 from olmo_core.data.tokenizer import TokenizerConfig
 
@@ -146,3 +146,35 @@ def test_data_loader_save_and_restore(tmp_path: Path):
     assert n_batches == len(data_loader) == data_loader.batches_processed
     assert all_tokens == set(range(128, 192))
     data_loader.reset()
+
+
+@pytest.mark.parametrize(
+    "strategy", [ShuffleStrategy.intra_source, ShuffleStrategy.interleaved_source]
+)
+def test_shuffle_cache_respects_source_boundaries(tmp_path: Path, strategy: ShuffleStrategy):
+    def source(size: int) -> ConcatAndChunkInstanceSource:
+        tokens = InMemoryTokenSource(tokens=list(range(size * 8)), work_dir=tmp_path)
+        return ConcatAndChunkInstanceSource(tokens, sequence_length=8, work_dir=tmp_path)
+
+    def build_loader(
+        work_dir: Path, *sources: ConcatAndChunkInstanceSource
+    ) -> ComposableDataLoader:
+        loader = ComposableDataLoader(
+            *sources,
+            collator=DataCollator(pad_token_id=-1),
+            tokenizer=TokenizerConfig(vocab_size=32000, eos_token_id=0, pad_token_id=-1),
+            work_dir=work_dir,
+            global_batch_size=16,
+            shuffle_strategy=strategy,
+            seed=42,
+            display_source_visualization=False,
+        )
+        loader.reshuffle(1)
+        return loader
+
+    # Swapping the sources preserves the epoch size but changes the offset of the second source.
+    short, long = source(2), source(6)
+    build_loader(tmp_path, short, long)
+    cached = build_loader(tmp_path, long, short)
+    fresh = build_loader(tmp_path / "fresh", long, short)
+    assert cached.get_global_indices().tolist() == fresh.get_global_indices().tolist()
