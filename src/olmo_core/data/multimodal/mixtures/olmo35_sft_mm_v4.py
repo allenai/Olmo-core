@@ -381,7 +381,7 @@ MEAN_LOSS_WEIGHTS: Dict[str, float] = {
 """Mean summed loss weight per example, same probes and coverage as :data:`MEAN_TOKENS`."""
 
 
-VARIANTS: Tuple[str, ...] = ("base", "hires", "hires_all", "ratio", "n1")
+VARIANTS: Tuple[str, ...] = ("base", "hires", "hires_all", "ratio", "n1", "n4", "n3")
 """Variants of the v4 mixture. ``base`` is H306's v4; ``hires`` (H309) draws 30% of the examples
 of :data:`DOC_OCR_HIGH_RES` at up to :data:`HIGH_RES_MAX_CROPS` crops, at the same token shares;
 ``hires_all`` (H312) draws 30% of the examples of :data:`ALL_HIGH_RES` the same way; ``ratio``
@@ -547,6 +547,16 @@ NEMOTRON_SOURCES: Dict[str, Dict[str, Any]] = {
     # The referenced COCO train2017 files, copied (the mm-olmo COCO tree is not in the TPU data mirror).
     "nemotron_coco_count_spatial_qa": dict(image_root="images/coco"),
     "nemotron_mindcube_spatial_qa": dict(image_root="sources/mindcube"),
+    # H316 N4 reasoning: traces kept inside the Olmo 3.5 think tags (think="keep").
+    "nemotron_mulberry": dict(image_root="sources/mulberry_1", think="keep"),
+    "nemotron_chartverse": dict(image_root="sources/chartverse_reasoning_01", think="keep"),
+    "nemotron_mapqa": dict(image_root="sources/mapqa", think="keep"),
+    "nemotron_geomverse": dict(image_root="sources/geomverse/GeomVerse/images", think="keep"),
+    "nemotron_geometry3k": dict(image_root="sources/geometry3k", think="keep"),
+    "nemotron_visualpuzzles": dict(image_root="sources/visualpuzzles_reasoning", think="keep"),
+    # H315 N3 grounding: boxes rewritten as v4 pointing answers (box centres) by nemotron-vl/box_to_points.py.
+    "nemotron_paco_points": dict(image_root="sources/paco_lvis_detection"),
+    "nemotron_groundcua_points": dict(image_root="sources/groundcua_grounding"),
 }
 """The Nemotron VL subsets H313 adds, with where their images live."""
 
@@ -557,6 +567,20 @@ NEMOTRON_VARIANT_SHARES: Dict[str, Dict[str, float]] = {
         "nemotron_coco_count_spatial_qa": 2.0,
         "nemotron_mindcube_spatial_qa": 2.0,
     },
+    # H316 N4: Nemotron chart, math and puzzle reasoning (traces kept) at 12% of image tokens.
+    "n4": {
+        "nemotron_mulberry": 6.0,
+        "nemotron_chartverse": 3.0,
+        "nemotron_mapqa": 1.5,
+        "nemotron_geomverse": 0.8,
+        "nemotron_geometry3k": 0.5,
+        "nemotron_visualpuzzles": 0.2,
+    },
+    # H315 N3: Nemotron object-part and GUI grounding as points at 10% of image tokens.
+    "n3": {
+        "nemotron_paco_points": 4.0,
+        "nemotron_groundcua_points": 6.0,
+    },
 }
 """Percent of the image tokens each added Nemotron source takes; v4's shares are scaled to fill the rest."""
 
@@ -564,6 +588,14 @@ _NEMOTRON_MEAN_TOKENS: Dict[str, float] = {
     "nemotron_coco_count_spatial_qa": 803.2578125,
     "nemotron_mindcube_spatial_qa": 2917.1953125,
     "nemotron_sat_spatial_qa": 850.703125,
+    "nemotron_groundcua_points": 1276.625,
+    "nemotron_paco_points": 924.65625,
+    "nemotron_visualpuzzles": 3580.3828125,
+    "nemotron_geometry3k": 2816.4609375,
+    "nemotron_geomverse": 1563.171875,
+    "nemotron_mapqa": 2634.71875,
+    "nemotron_chartverse": 1795.078125,
+    "nemotron_mulberry": 1998.40625,
 }
 """Mean tokens per example of the Nemotron sources (H313 probe)."""
 
@@ -571,6 +603,14 @@ _NEMOTRON_MEAN_LOSS_WEIGHTS: Dict[str, float] = {
     "nemotron_coco_count_spatial_qa": 4.0,
     "nemotron_mindcube_spatial_qa": 3.0,
     "nemotron_sat_spatial_qa": 4.4765625,
+    "nemotron_groundcua_points": 18.0,
+    "nemotron_paco_points": 93.3203125,
+    "nemotron_visualpuzzles": 2636.390625,
+    "nemotron_geometry3k": 2107.59375,
+    "nemotron_geomverse": 336.875,
+    "nemotron_mapqa": 1579.5078125,
+    "nemotron_chartverse": 601.0546875,
+    "nemotron_mulberry": 1210.0859375,
 }
 """Mean summed loss weight per example of the Nemotron sources (H313 probe)."""
 

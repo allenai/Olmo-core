@@ -193,7 +193,7 @@ def main() -> None:
     parser.add_argument("--mixture", choices=("v1", "v4"), default="v1")
     parser.add_argument(
         "--variant",
-        choices=("base", "hires", "hires_all", "ratio", "n1"),
+        choices=("base", "hires", "hires_all", "ratio", "n1", "n4", "n3"),
         default="base",
         help="v4 variant (olmo35_sft_mm_v4.VARIANTS); hires and hires_all probe the 24-crop draws of H309 and H310",
     )
