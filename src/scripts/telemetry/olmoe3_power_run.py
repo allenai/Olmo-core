@@ -340,8 +340,25 @@ PRESETS = {
         pp_dim=4,
         split_points=[6, 12, 18, 24, 30, 36, 42],
         micro_bsz=1,
-        num_mb=16,
-        default_nodes=8,
+        num_mb=32,
+        default_nodes=16,
+        lr=1.2e-4,
+    ),
+    "l001-ep16-pp4": dict(
+        d_model=4096,
+        d_attn=5120,
+        n_layers=47,
+        num_experts=128,
+        top_k=4,
+        moe_hidden=4096,
+        shared_hidden=4096,
+        dense_first_layers=2,
+        ep_dim=16,
+        pp_dim=4,
+        split_points=[6, 12, 18, 24, 30, 36, 42],
+        micro_bsz=1,
+        num_mb=32,
+        default_nodes=16,
         lr=1.2e-4,
     ),
     "l001-ep16-pp2": dict(
@@ -500,8 +517,8 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
         backend=AttentionBackendName(ATTN_BACKEND),
         use_head_qk_norm=True,
         dtype=dtype,
-        mxfp8_qkv_projection=False,
-        mxfp8_out_projection=False,
+        mxfp8_qkv_projection=use_rowwise_fp8,
+        mxfp8_out_projection=use_rowwise_fp8,
         mxfp8_save_qkv_for_backward=False,
         use_recompute_qkv_prep=False,
     )
@@ -564,7 +581,9 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
         dense_block = OLMoDDPTransformerBlockConfig(
             name=TransformerBlockType.moe_fused_v2,
             use_peri_norm=True,
-            rowwise_fp8=MoERowwiseFP8Config(enabled=False, fused_autograd_recompute_swiglu=False),
+            rowwise_fp8=MoERowwiseFP8Config(
+                enabled=use_rowwise_fp8, fused_autograd_recompute_swiglu=False
+            ),
             sequence_mixer=deepcopy(attn_cfg),
             routed_experts=None,
             routed_experts_router=None,
@@ -762,7 +781,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             "tune_stats",
             TuneStatsCallback(
                 warmup_steps=5,
-                model_label=f"{PRESET_NAME}-mb{MICRO_BSZ}-nmb{NUM_MB}-recomp{int(RECOMPUTE_EACH_BLOCK)}-{FP8_MODE}",
+                model_label=f"{PRESET_NAME}-mb{MICRO_BSZ}-nmb{NUM_MB}-recomp{int(RECOMPUTE_EACH_BLOCK)}-{FP8_MODE}-{LOSS_IMPL}-{EP_PATH}",
             ),
         )
     elif telemetry_mode() != "off":
@@ -867,14 +886,14 @@ def finalize_config(config: ExperimentConfig):
     setup_parts = []
     if USES_GDN:
         setup_parts.append(
-            '(python -c "import fla" 2>/dev/null || pip install -q --no-deps "flash-linear-attention==0.5.2")'
+            '{ python -c "import fla" 2>/dev/null || pip install -q --no-deps "flash-linear-attention==0.5.2"; }'
         )
     if EP_PATH != "sync_1d":
         setup_parts.append(
-            "(python -m olmo_core.kernels.build_symm_mem_vdev2d_ext --inplace --backend cmake && "
+            "{ python -m olmo_core.kernels.build_symm_mem_vdev2d_ext --inplace --backend cmake && "
             "python -c \"import glob, pathlib, shutil, olmo_core.kernels as k; "
             "d = pathlib.Path(k.__file__).parent; "
-            "[shutil.copy2(f, d) for f in glob.glob('src/olmo_core/kernels/_symm_mem_vdev2d_ext_gpu*.so')]\")"
+            "[shutil.copy2(f, d) for f in glob.glob('src/olmo_core/kernels/_symm_mem_vdev2d_ext_gpu*.so')]\"; }"
         )
     if setup_parts:
         config.launch.post_setup = " && ".join(setup_parts)

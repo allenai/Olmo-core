@@ -691,6 +691,17 @@ class TuneStatsCallback(Callback):
             self._last_step_t = now
 
     def post_train(self):
+        peak_alloc_gb = (
+            torch.cuda.max_memory_allocated() / (1024**3) if torch.cuda.is_available() else 0.0
+        )
+        peak_res_gb = (
+            torch.cuda.max_memory_reserved() / (1024**3) if torch.cuda.is_available() else 0.0
+        )
+        if is_distributed() and torch.cuda.is_available():
+            mem_t = torch.tensor([peak_alloc_gb, peak_res_gb], device="cuda", dtype=torch.float64)
+            dist.all_reduce(mem_t, op=dist.ReduceOp.MAX)
+            peak_alloc_gb = float(mem_t[0].item())
+            peak_res_gb = float(mem_t[1].item())
         if get_rank() != 0 or not self._step_times_s:
             return
         ts = sorted(self._step_times_s)
@@ -700,12 +711,6 @@ class TuneStatsCallback(Callback):
         world_size = get_world_size() if is_distributed() else 1
         gb_tok = int(getattr(self.trainer, "global_batch_size", 0) or 0)
         tps_gpu = (gb_tok / world_size / med_s) if med_s > 0 else 0.0
-        peak_alloc_gb = (
-            torch.cuda.max_memory_allocated() / (1024**3) if torch.cuda.is_available() else 0.0
-        )
-        peak_res_gb = (
-            torch.cuda.max_memory_reserved() / (1024**3) if torch.cuda.is_available() else 0.0
-        )
         total_vram_gb = (
             torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024**3)
             if torch.cuda.is_available()
@@ -740,7 +745,16 @@ class TuneStatsCallback(Callback):
             "steps_for_60min": int(round(3600.0 / med_s)) if med_s > 0 else 0,
             "steps_for_28min": int(round(1680.0 / med_s)) if med_s > 0 else 0,
         }
-        print(f"TUNE_SUMMARY {json.dumps(summary, sort_keys=True)}", flush=True)
+        line = f"TUNE_SUMMARY {json.dumps(summary, sort_keys=True)}"
+        print(line, flush=True)
+        out_path = os.environ.get("POWER_TUNE_SUMMARY_FILE", "").strip()
+        if out_path:
+            try:
+                Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+                with open(out_path, "a") as f:
+                    f.write(line + "\n")
+            except OSError as exc:
+                log.warning("Failed to append TUNE_SUMMARY to %s: %s", out_path, exc)
 
 
 @dataclass
