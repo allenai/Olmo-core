@@ -348,7 +348,8 @@ def validate_conversion(
     input_ids = torch.randint(0, vocab_size, (B, T)).to(device)
 
     is_sliding = any(
-        hasattr(block.attention, "window_size") and block.attention.window_size != (-1, -1)
+        hasattr(block.attention, "backend")
+        and getattr(block.attention.backend, "window_size", (-1, -1)) != (-1, -1)
         for block in model.blocks.values()
     )
 
@@ -385,8 +386,11 @@ def validate_conversion(
     # apply sliding_window size override if provided
     if is_sliding and sliding_window is not None:
         for block in model.blocks.values():
-            if block.attention.window_size != (-1, -1):
-                block.attention.window_size = (sliding_window - 1, 0)
+            if hasattr(block.attention, "backend") and getattr(
+                block.attention.backend, "window_size", (-1, -1)
+            ) != (-1, -1):
+                block.attention.window_size = sliding_window
+                block.attention.backend.window_size = (sliding_window - 1, 0)
     if dtype:
         model = model.to(dtype.as_pt())
     model = model.to(device=device)
