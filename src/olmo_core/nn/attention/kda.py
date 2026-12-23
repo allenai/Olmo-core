@@ -39,6 +39,33 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+def _should_promote_chunk_kda_to_fp32(
+    *,
+    allow_neg_eigval: bool,
+    dtype: torch.dtype,
+    use_experimental_kernels: bool,
+    cu_doc_lens: torch.Tensor | None,
+) -> bool:
+    """Return whether to run FLA's ``chunk_kda`` in FP32 to prevent BF16 state blow-up.
+
+    FLA's ``chunk_kda`` stores L2-normalized keys and the intra-chunk triangular inverse
+    ``Akk = (I + A)^(-1)`` in the input dtype of ``q``/``k``/``v``. When
+    ``allow_neg_eigval=True`` (``beta`` in ``(0, 2)``), BF16 rounding can push
+    ``||k||_2^2 > 1`` (making ``1 - beta * ||k||_2^2 < -1``) and perturb alternating-sign
+    cancellation inside ``Akk``, causing the chunk recurrent state to expand exponentially
+    across long collinear/repetitive sequences and overflow to NaN at a chunk boundary.
+
+    Skip promotion only when experimental ``kernel-fun`` kernels will actually engage
+    (unpacked inputs, where ``kernel-fun`` expects BF16). Packed inputs (``cu_doc_lens``
+    set) always fall back to FLA and therefore still need FP32.
+    """
+    return (
+        allow_neg_eigval
+        and dtype != torch.float32
+        and (not use_experimental_kernels or cu_doc_lens is not None)
+    )
+
+
 class KimiDeltaAttention(SequenceMixer):
     """Kimi Delta Attention using Moonshot's released Triton training kernel.
 
@@ -232,15 +259,23 @@ class KimiDeltaAttention(SequenceMixer):
         v = v.view(batch_size, T, -1, self.head_v_dim)
         raw_decay = raw_decay.view(batch_size, T, -1, self.head_k_dim)
 
+        out_dtype = q.dtype
+        use_fp32_kda = _should_promote_chunk_kda_to_fp32(
+            allow_neg_eigval=self.allow_neg_eigval,
+            dtype=out_dtype,
+            use_experimental_kernels=self.use_experimental_kernels,
+            cu_doc_lens=cu_doc_lens,
+        )
+
         # No kernel-fun version log here. The package logs `kernel_fun.versions()` itself,
         # once per process, from inside its `torch.compiler.disable`d entry points — free,
         # where this frame is compiled and a call here cost two graph breaks. It also
         # raised `TypeError: unhashable type: 'dict'`: `log_once` is `lru_cache`d and
         # `versions()` returns a dict.
         o, _ = dispatch_chunk_kda(
-            q=q,
-            k=k,
-            v=v,
+            q=q.float() if use_fp32_kda else q,
+            k=k.float() if use_fp32_kda else k,
+            v=v.float() if use_fp32_kda else v,
             g=raw_decay,
             beta=beta,
             A_log=A_log,
@@ -250,6 +285,8 @@ class KimiDeltaAttention(SequenceMixer):
             cu_seqlens=cu_doc_lens,
             use_experimental_kernels=self.use_experimental_kernels,
         )
+        if use_fp32_kda:
+            o = o.to(dtype=out_dtype)
 
         if self.cp_enabled and self.uly is not None:
             assert self._cp_group is not None

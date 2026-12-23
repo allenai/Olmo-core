@@ -101,6 +101,70 @@ def test_kimi_delta_attention_fwd_bwd():
 
 @requires_fla
 @requires_gpu
+def test_kimi_delta_attention_allow_neg_eigval_long_collinear_stability():
+    """Regression test for BF16 chunk_kda state blow-up under allow_neg_eigval=True.
+
+    On long collinear/repetitive sequences with slow decay and beta -> 2, FLA's BF16
+    chunk_kda overflows the recurrent chunk state to NaN at an exact 64-token chunk
+    boundary because BF16 l2norm_fwd(k) pushes ||k||_2^2 > 1 and BF16 Akk rounding
+    perturbs alternating-sign cancellation. Promoting q/k/v to FP32 in KDA keeps both
+    forward activations and backward gradients finite while returning BF16 outputs.
+    """
+    device = "cuda"
+    dtype = torch.bfloat16
+    d_model, seq_len = 256, 16384
+    torch.manual_seed(42)
+
+    config = KimiDeltaAttentionConfig(
+        n_heads=2,
+        head_dim=128,
+        expand_v=2.0,
+        allow_neg_eigval=True,
+        use_experimental_kernels=False,
+    )
+    module = config.build(d_model, layer_idx=0, n_layers=12, init_device=device)
+    _init_real_weights(module, d_model, seed=42)
+    # Mirror OLMoDDP precision: BF16 weights with FP32 A_log / dt_bias.
+    module.to(dtype=dtype)
+    with torch.no_grad():
+        module.A_log.data = torch.zeros(module.n_heads, device=device, dtype=torch.float32)
+        module.dt_bias.data = torch.full(
+            (module.gate_dim,), -8.0, device=device, dtype=torch.float32
+        )
+        # Drive w_b(x) strongly positive from x[..., 0] = 1 so beta ~ 2.0, and construct
+        # a constant 127-active-channel key per head whose BF16 L2 norm deterministically
+        # rounds up to 127 * bf16(1/sqrt(127))^2 = 1.00297 > 1.0.
+        module.w_b.weight.zero_()
+        module.w_b.weight[:, 0] = 12.0
+        module.w_k.weight.zero_()
+        for h in range(module.n_heads):
+            start = h * module.head_k_dim
+            module.w_k.weight[start : start + module.head_k_dim - 1, 0] = 1.0
+        module.k_conv1d.weight.fill_(0.25)
+        module.f_proj_2.weight.zero_()
+
+    # Constant channel 0 drives collinear keys & beta -> 2; random remaining channels drive v/q.
+    x_data = 0.1 * torch.randn(1, seq_len, d_model, device=device, dtype=dtype)
+    x_data[..., 0] = 1.0
+    x = x_data.detach().requires_grad_(True)
+    cu_doc_lens = torch.tensor([0, seq_len], dtype=torch.int32, device=device)
+
+    with torch.autocast(device_type=device, dtype=dtype):
+        y = module(x, cu_doc_lens=cu_doc_lens)
+        assert y.shape == x.shape
+        assert y.dtype == dtype
+        assert torch.isfinite(y).all()
+        y.float().square().mean().backward()
+
+    assert x.grad is not None
+    assert torch.isfinite(x.grad).all()
+    for name, param in module.named_parameters():
+        assert param.grad is not None, f"missing grad for {name}"
+        assert torch.isfinite(param.grad).all(), f"non-finite grad for {name}"
+
+
+@requires_fla
+@requires_gpu
 def test_kimi_delta_attention_experimental_kernels_under_torch_compile():
     """The train module compiles each block; the experimental host path must graph-break cleanly
     (dynamo tracing it used to die on torch.cuda.current_stream().cuda_stream)."""

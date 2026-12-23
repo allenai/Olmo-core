@@ -33,3 +33,34 @@ def test_experimental_kda_rejects_incompatible_installation(
             api.dispatch_chunk_kda(
                 q=x, k=x, v=x, g=x, beta=x, A_log=x, dt_bias=x, use_experimental_kernels=True
             )
+
+
+@pytest.mark.parametrize(
+    "allow_neg_eigval,dtype,use_experimental_kernels,has_cu_doc_lens,expected",
+    [
+        (True, torch.bfloat16, False, False, True),
+        (True, torch.bfloat16, False, True, True),
+        (True, torch.float16, False, True, True),
+        (True, torch.float32, False, True, False),
+        (False, torch.bfloat16, False, True, False),
+        (True, torch.bfloat16, True, False, False),
+        (True, torch.bfloat16, True, True, True),
+    ],
+)
+def test_should_promote_chunk_kda_to_fp32(
+    allow_neg_eigval: bool,
+    dtype: torch.dtype,
+    use_experimental_kernels: bool,
+    has_cu_doc_lens: bool,
+    expected: bool,
+):
+    cu_doc_lens = torch.tensor([0, 64], dtype=torch.int32) if has_cu_doc_lens else None
+    assert (
+        kda._should_promote_chunk_kda_to_fp32(
+            allow_neg_eigval=allow_neg_eigval,
+            dtype=dtype,
+            use_experimental_kernels=use_experimental_kernels,
+            cu_doc_lens=cu_doc_lens,
+        )
+        is expected
+    )
