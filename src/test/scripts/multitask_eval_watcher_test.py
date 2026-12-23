@@ -15,7 +15,7 @@ def test_requires_successful_exit_not_checkpoint_alone():
 
 
 def test_clone_changes_only_arm_and_preserves_launch_controls():
-    spec={'tasks':[{'arguments':['--arms masked-a03 CKPT=run-masked-a03/step16628'], 'resources':{'gpuCount':2},'context':{'priority':'urgent','minRuntime':3600000000000},'constraints':{'cluster':['ai2/jupiter']},'envVars':[{'name':'GIT_REF','value':'fixed-eval-source'}]}]}
+    spec={'budget':'ai2/oe-other','tasks':[{'arguments':['--arms masked-a03 CKPT=run-masked-a03/step16628'], 'resources':{'gpuCount':2},'context':{'priority':'urgent','minRuntime':3600000000000},'constraints':{'cluster':['ai2/jupiter']},'envVars':[{'name':'GIT_REF','value':'fixed-eval-source'}]}]}
     cloned=clone_spec(spec)
     assert cloned['tasks'][0]['arguments']==['--arms masked-a01 CKPT=run-masked-a01/step16628']
     cloned['tasks'][0]['arguments']=spec['tasks'][0]['arguments']

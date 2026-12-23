@@ -19,6 +19,8 @@ def clone_spec(spec):
     """Reuse the exact masked-.3 evaluation environment and source ref."""
     raw=json.dumps(spec).replace('masked-a03','masked-a01')
     result=json.loads(raw)
+    # The API's get_spec() omits workload-level budget metadata.
+    result['budget']='ai2/oe-other'
     assert 'masked-a03' not in raw and 'masked-a01' in raw
     for task in result['tasks']:
         assert task['resources']['gpuCount']==2
