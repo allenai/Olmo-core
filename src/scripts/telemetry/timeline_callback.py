@@ -1684,6 +1684,24 @@ class PowerTimelineCallback(Callback):
     def post_train(self):
         if not self._active:
             return
+        # Skip CheckpointerCallback's redundant synchronous final-step checkpoint when a mid-run
+        # checkpoint was already captured (avoids doubling multi-TB Weka usage for 296B/397B MoEs).
+        if os.environ.get("POWER_SKIP_FINAL_CKPT", "1") != "0":
+            ckpt_cb = next(
+                (
+                    cb
+                    for cb in getattr(self.trainer, "callbacks", {}).values()
+                    if isinstance(cb, CheckpointerCallback)
+                ),
+                None,
+            )
+            if ckpt_cb is not None and ckpt_cb.enabled and ckpt_cb._latest_checkpoint_step > 0:
+                ckpt_cb._latest_checkpoint_step = self.step
+                if get_rank() == 0:
+                    log.info(
+                        "Skipping redundant final-step checkpoint at step %d (mid-run checkpoint already saved).",
+                        self.step,
+                    )
         self._drain_flight_recorder(final=True)
         self._clock_sync("train_end")
         self._mark("train_end")
@@ -1742,6 +1760,18 @@ class PowerTimelineCallback(Callback):
                 for child in sorted(sf.iterdir()):
                     # Preserve profiler traces; remove checkpoint step dirs & tmp files.
                     if child.name == "profiler":
+                        # If checkpoints were staged on a separate Weka bucket, preserve profiler
+                        # traces alongside the run's telemetry dir.
+                        host_dir = self._host_dir()
+                        if host_dir is not None:
+                            target_prof = host_dir.parent.parent / "checkpoints" / "profiler"
+                            if target_prof.resolve() != child.resolve() and not target_prof.exists():
+                                try:
+                                    target_prof.parent.mkdir(parents=True, exist_ok=True)
+                                    shutil.copytree(child, target_prof)
+                                    shutil.rmtree(child, ignore_errors=True)
+                                except Exception as e:  # noqa: BLE001
+                                    log.warning("Failed to relocate profiler dir %s: %r", child, e)
                         continue
                     if child.name.startswith(("step", "latest", "tmp")) or child.is_symlink():
                         try:

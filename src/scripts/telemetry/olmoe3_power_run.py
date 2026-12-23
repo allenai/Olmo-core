@@ -422,6 +422,7 @@ GLOBAL_BATCH_SIZE = DP_WORLD_SIZE * MICRO_BSZ * NUM_MB * SEQUENCE_LENGTH
 USES_GDN = bool(CFG.get("builder") == "qwen35_moe" or CFG.get("hybrid_gdn"))
 
 OUTPUT_ROOT = "/weka/oe-adapt-default/jacobm/olmo-energy-data"
+CKPT_ROOT = os.environ.get("POWER_MOE_CKPT_ROOT", "/weka/oe-training-default/jacobm/olmo-energy-ckpts")
 DATA_SEED = 928_543_231
 DOLMA_3P5_ROOT = "/weka/dolma-3p5/ai2-llm"
 BEAKER_IMAGE = os.environ.get(
@@ -743,9 +744,10 @@ def build_data_components(common: CommonComponents) -> DataComponents:
 def build_trainer_config(common: CommonComponents) -> TrainerConfig:
     cancel_check_interval = 10
     run_dir = f"{OUTPUT_ROOT}/runs/{common.run_name}"
+    ckpt_dir = f"{CKPT_ROOT}/{common.run_name}/checkpoints"
     trainer = (
         TrainerConfig(
-            save_folder=f"{run_dir}/checkpoints",
+            save_folder=ckpt_dir,
             work_dir=f"{run_dir}/work",
             save_overwrite=True,
             load_path=LOAD_PATH,
@@ -764,6 +766,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
                 ephemeral_save_interval=None,
                 save_async=SAVE_ASYNC,
                 pre_train_checkpoint=False,
+                max_checkpoints=1,
                 enabled=not NO_CHECKPOINTS,
             ),
         )
