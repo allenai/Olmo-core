@@ -1,4 +1,5 @@
 import concurrent.futures
+import math
 import warnings
 from typing import Callable, List, Literal, Optional, Sequence, Type, TypeVar, Union
 
@@ -266,6 +267,32 @@ def build_global_indices(
     return indices
 
 
+def _sample_without_replacement(rng: np.random.Generator, n: int, k: int) -> np.ndarray:
+    """
+    Draw ``k`` distinct integers from ``[0, n)`` in a random order, using memory that scales with
+    ``k`` rather than ``n``.
+
+    ``Generator.choice(n, k, replace=False)`` falls back to permuting all of ``range(n)`` once
+    ``k`` is more than about 2% of ``n``, which is costly when ``n`` is a very large source.
+    """
+    if 4 * k >= n:
+        # A large share of the population is needed anyway, so drawing saves nothing.
+        return rng.permutation(n)[:k]
+    # Enough independent draws that they almost surely hold ``k`` distinct values; redraw in the
+    # rare case they don't.
+    num_draws = int(-n * math.log1p(-k / n) * 1.02) + 64
+    while True:
+        draws = np.sort(rng.integers(0, n, size=num_draws, dtype=np.int64))
+        distinct = draws[np.concatenate(([True], draws[1:] != draws[:-1]))]
+        del draws
+        if len(distinct) >= k:
+            break
+        num_draws += num_draws // 20
+    # The distinct values are exchangeable, so a random ``k`` of them in a random order is a
+    # uniform sample without replacement.
+    return distinct[rng.permutation(len(distinct))[:k]]
+
+
 def sample_global_indices(
     total_instances: int,
     num_instances: int,
@@ -279,8 +306,8 @@ def sample_global_indices(
     Randomly sample ``num_instances`` of ``total_instances`` instances, in a random order, keeping
     the instances of each ``max_sequence_length`` chunk together like :func:`build_global_indices`.
 
-    Unlike shuffling all of :func:`build_global_indices` and keeping a prefix, this doesn't need
-    to materialize a permutation of every instance when ``num_instances`` is much smaller.
+    Unlike shuffling all of :func:`build_global_indices` and keeping a prefix, the memory used
+    scales with ``num_instances``, not ``total_instances``.
     """
     assert total_instances < np.iinfo(dtype).max
     assert max_sequence_length % sequence_length == 0
@@ -290,8 +317,8 @@ def sample_global_indices(
     assert num_instances <= total_instances
 
     rng = get_rng(seed)
-    chunk_indices = rng.choice(
-        total_instances // chunk_size, size=num_instances // chunk_size, replace=False
+    chunk_indices = _sample_without_replacement(
+        rng, total_instances // chunk_size, num_instances // chunk_size
     ).astype(dtype)
 
     if chunk_size == 1:

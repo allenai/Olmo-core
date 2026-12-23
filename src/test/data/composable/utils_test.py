@@ -1,3 +1,5 @@
+import tracemalloc
+
 import numpy as np
 
 from olmo_core.data.composable.utils import (
@@ -120,3 +122,38 @@ def test_sample_global_indices():
     # Taking every instance is a permutation.
     indices = sample_global_indices(64, 64, sequence_length=8, max_sequence_length=16, seed=1)
     assert sorted(indices.tolist()) == list(range(64))
+
+
+def test_sample_global_indices_memory_scales_with_the_sample():
+    # Drawing 5% of a large source used to make NumPy permute the whole population.
+    tracemalloc.start()
+    try:
+        indices = sample_global_indices(
+            20_000_000, 1_000_000, sequence_length=8, max_sequence_length=8, seed=0
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(indices) == len(np.unique(indices)) == 1_000_000
+    assert indices.max() < 20_000_000
+    assert peak < 80_000_000  # a full permutation of the population alone is 160 MB
+
+
+def test_sample_global_indices_is_deterministic_and_keeps_chunks_together():
+    kwargs = dict(sequence_length=4, max_sequence_length=16, seed=3)
+    a = sample_global_indices(4_000, 400, **kwargs)
+    b = sample_global_indices(4_000, 400, **kwargs)
+    np.testing.assert_array_equal(a, b)
+    chunks = a.reshape(-1, 4)
+    assert (chunks % 4 == np.arange(4)).all()
+    assert (np.diff(chunks, axis=1) == 1).all()
+    assert len(np.unique(chunks[:, 0])) == 100
+
+
+def test_sample_global_indices_whole_source_and_large_populations():
+    whole = sample_global_indices(1_000, 1_000, sequence_length=8, max_sequence_length=8, seed=0)
+    assert sorted(whole.tolist()) == list(range(1_000))
+    assert not (whole == np.arange(1_000)).all()
+    few = sample_global_indices(3_000_000_000, 4, sequence_length=8, max_sequence_length=8, seed=0)
+    assert len(np.unique(few)) == 4
+    assert few.max() < 3_000_000_000

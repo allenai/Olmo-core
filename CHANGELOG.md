@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Fixed `ComposableDataLoader` with `shuffle_strategy="interleaved_source"` always using the first instances of every source larger than the smallest one. Larger sources are now shuffled in full before being trimmed to the smallest source's size, so each epoch draws a different random subset.
+- Fixed `ComposableDataLoader` with `shuffle_strategy="interleaved_source"` always using the first instances of every source larger than the smallest one. Each epoch now draws a different random subset of every larger source, using memory that scales with the smallest source rather than the largest. Global index files for this strategy move to version 2, so existing caches are not reused; a run resumed mid-epoch from the old order continues with the new one (see `ShuffleStrategy.interleaved_source`). Building the order now fails with a clear error if the sources together hold more instances than `uint32` global indices can address, instead of silently wrapping into another source.
 - Preserve OLMoDDP inference rounding in newly exported HF models, including packed dense/shared projections, packed SwiGLU, and architecture-specific BF16 TransformerEngine index-map combination; serialize the mode and retain legacy HF configs' existing numerics. CUDA inference without Triton uses the Torch activation fallback.
 - Allow experiment workloads to configure the distributed timeout for long rank-zero dataset preparation while preserving the 15-minute default.
 - Preserve 16-byte parameter alignment in OLMoDDP flat model buffers so compiled kernels remain valid after small BF16 parameters are packed.

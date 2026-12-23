@@ -62,7 +62,16 @@ class ShuffleStrategy(StrEnum):
     """
     interleaved_source = "interleaved_source"
     """
-    Shuffle within each source and then interleave instances from each source.
+    Shuffle within each source and then interleave instances from each source. Each source
+    contributes as many instances as the smallest source has, drawn at random from the whole source
+    each epoch.
+
+    .. note::
+        Before version 2 of the cached index files, larger sources always used their first
+        instances. A run resumed in the middle of an epoch that began under that old order builds
+        the new order and skips the batches already processed, so the rest of that epoch can
+        repeat some instances and miss others. To keep the old order for that epoch, finish it on
+        an earlier release, whose ``v1`` index file is still in the work directory.
     """
 
 
@@ -521,7 +530,13 @@ class ComposableDataLoader(TextDataLoaderBase):
             size=self.total_instances,
             seq_len=self.sequence_length,
             max_seq_len=self.max_sequence_length,
-            v=1,  # tick if logic changes
+            # Tick if the logic changes. Version 2 of ``interleaved_source`` samples each source
+            # from the whole source instead of using its first instances.
+            v=(
+                2
+                if self.shuffle and self.shuffle_strategy == ShuffleStrategy.interleaved_source
+                else 1
+            ),
         )
         return self.work_dir / f"{global_indices_fname}.npy"
 
@@ -609,7 +624,16 @@ class ComposableDataLoader(TextDataLoaderBase):
         elif self.shuffle_strategy == ShuffleStrategy.interleaved_source:
             source_size = min(len(source) for source in self.sources_for_this_epoch)
             num_sources = len(self.sources_for_this_epoch)
-            interleaved_indices = np.empty((num_sources * source_size,), dtype=np.uint32)
+            # Global indices address every instance of every source, not just the ones sampled,
+            # so the largest possible one has to fit in the on-disk dtype.
+            max_global_index = sum(len(source) for source in self.sources_for_this_epoch) - 1
+            if max_global_index > np.iinfo(dtype).max:
+                raise OLMoConfigurationError(
+                    f"The sources in this epoch hold {max_global_index + 1:,d} instances in total, "
+                    f"too many to index with {np.dtype(dtype).name} global indices "
+                    f"(at most {np.iinfo(dtype).max + 1:,d})."
+                )
+            interleaved_indices = np.empty((num_sources * source_size,), dtype=dtype)
             offset = 0
             for i, source in enumerate(self.sources_for_this_epoch):
                 # Draw ``source_size`` instances from the whole source, so that larger sources
