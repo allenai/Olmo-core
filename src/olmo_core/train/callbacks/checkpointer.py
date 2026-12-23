@@ -323,8 +323,3 @@ class CheckpointerCallback(Callback):
             self._trim_checkpoints()
 
         self._await_last_checkpoint()
-        if self._checkpoints_to_remove:
-            # A background export may still be reading an evicted checkpoint.
-            # Drain submitted work before invalidating its metadata.
-            self.trainer._join_bookkeeping_ops()
-            self._remove_old_checkpoints()

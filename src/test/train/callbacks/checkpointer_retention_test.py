@@ -7,6 +7,7 @@ import pytest
 
 from olmo_core.train.callbacks.checkpointer import CheckpointerCallback
 from olmo_core.train.checkpoint import Checkpointer
+from olmo_core.train.trainer import Trainer
 
 
 class _LocalTrainer:
@@ -30,6 +31,13 @@ class _LocalTrainer:
         (path / Checkpointer.METADATA_FNAME).write_text("{}")
         (path / "model_and_optim").write_bytes(b"checkpoint")
         return path
+
+    def _iter_callbacks(self):
+        return iter(self.callbacks)
+
+    def finish(self, callback):
+        self.callbacks = [callback]
+        Trainer._post_train(self)  # type: ignore[arg-type]
 
     def _join_bookkeeping_ops(self):
         # This trainer runs bookkeeping synchronously.
@@ -61,7 +69,7 @@ def test_post_train_flushes_checkpoint_retention(tmp_path, steps, options, expec
         trainer.global_step = step
         callback.post_train_batch()
 
-    callback.post_train()
+    trainer.finish(callback)
 
     assert callback._checkpoints_to_remove == []
     assert sorted(int(path.name.removeprefix("step")) for path in tmp_path.iterdir()) == expected
@@ -70,7 +78,7 @@ def test_post_train_flushes_checkpoint_retention(tmp_path, steps, options, expec
         assert (tmp_path / f"step{step}" / "model_and_optim").read_bytes() == b"checkpoint"
 
     # Once drained, post_train on the same step is harmless.
-    callback.post_train()
+    trainer.finish(callback)
     assert sorted(int(path.name.removeprefix("step")) for path in tmp_path.iterdir()) == expected
 
 
@@ -116,7 +124,7 @@ def test_post_train_waits_for_async_save_before_removal(tmp_path, monkeypatch):
         original_remove(path)
 
     monkeypatch.setattr(callback, "_remove_checkpoint", remove_checkpoint)
-    callback.post_train()
+    trainer.finish(callback)
     assert events == ["write complete", "metadata finalized", "remove old"]
     assert not old.exists()
     assert final_path.exists()
@@ -138,7 +146,7 @@ def test_post_train_preserves_old_checkpoint_if_async_save_failed(tmp_path):
     callback._future.set_exception(RuntimeError("save failed"))
 
     with pytest.raises(RuntimeError, match="save failed"):
-        callback.post_train()
+        trainer.finish(callback)
     assert old.exists()
     assert callback._checkpoints_to_remove == [str(old)]
 
@@ -152,12 +160,12 @@ def test_disabled_post_train_does_not_remove_checkpoint(tmp_path):
     (old / Checkpointer.METADATA_FNAME).write_text("{}")
     callback._checkpoints_to_remove = [str(old)]
 
-    callback.post_train()
+    trainer.finish(callback)
     assert old.exists()
     assert callback._checkpoints_to_remove == [str(old)]
 
 
-def _build_trainer(tmp_path, steps, options):
+def _build_trainer(tmp_path, steps, options, *, save_async=False):
     # Train a tiny CPU-only language model on synthetic tokenized data. No remote storage or
     # downloads are involved; this also exercises Trainer's real asynchronous bookkeeping
     # shutdown after the final save.
@@ -200,7 +208,7 @@ def _build_trainer(tmp_path, steps, options):
         work_dir=str(work_dir),
         device="cpu",
         max_duration=Duration.steps(steps),
-    ).with_callback("checkpointer", CheckpointerCallback(save_async=False, **options))
+    ).with_callback("checkpointer", CheckpointerCallback(save_async=save_async, **options))
     return config.build(train_module, data_loader)
 
 
@@ -269,12 +277,43 @@ def test_final_retention_only_drains_when_needed(tmp_path, monkeypatch):
         raise RuntimeError("interrupted drain")
 
     monkeypatch.setattr(trainer, "_join_bookkeeping_ops", fail_join)
-    callback.post_train()
+    trainer.finish(callback)
 
     old = str(tmp_path / "step0")
     trainer.global_step = 1
     callback.max_checkpoints = 1
     with pytest.raises(RuntimeError, match="interrupted drain"):
-        callback.post_train()
+        trainer.finish(callback)
     assert callback._checkpoints_to_remove == [old]
     assert (Path(old) / Checkpointer.METADATA_FNAME).exists()
+
+
+@pytest.mark.parametrize("save_async", [False, True])
+def test_final_retention_handles_deferred_exports(tmp_path, monkeypatch, save_async):
+    from olmo_core.train.callbacks.unsharded_export import UnshardedModelExportCallback
+
+    trainer = _build_trainer(
+        tmp_path, 3, dict(save_interval=2, max_checkpoints=1), save_async=save_async
+    )
+    exporter = UnshardedModelExportCallback()
+    trainer.add_callback("export", exporter)
+    exported = set()
+    post_step = exporter.post_step
+
+    def delay_submission():
+        # Model a step2 save notification arriving after the last post_step.
+        if trainer.global_step < 2:
+            post_step()
+
+    def export(path):
+        (Path(path) / Checkpointer.METADATA_FNAME).read_bytes()
+        exported.add(Path(path).name)
+
+    monkeypatch.setattr(exporter, "post_step", delay_submission)
+    monkeypatch.setattr(exporter, "export", export)
+    trainer.fit()
+
+    assert trainer._error is None
+    assert exported == {"step0", "step2", "step3"}
+    assert not exporter._pending
+    assert not (tmp_path / "checkpoints" / "step2").exists()
