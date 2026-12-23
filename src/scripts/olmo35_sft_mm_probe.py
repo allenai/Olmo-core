@@ -48,13 +48,14 @@ def _config(
     mixture: str = "v1",
     frames: dict | None = None,
     variant: str = "base",
+    data_root: str | None = None,
 ):
     if mixture == "v4":
         import dataclasses
 
         from olmo_core.data.multimodal.mixtures import olmo35_sft_mm_v4 as v4
 
-        cfg = v4.build_source_config(name, variant=variant)
+        cfg = v4.build_source_config(name, variant=variant, data_root=data_root)
         if frames and name in ("evud_frames", "star_frames"):
             cfg = dataclasses.replace(cfg, **frames)
         return cfg
@@ -116,6 +117,7 @@ def probe_source(
     frames: dict | None = None,
     tokenizer_path: str | None = None,
     variant: str = "base",
+    data_root: str | None = None,
 ) -> dict:
     from olmo_core.data.multimodal.olmo35_layout import (
         OLMO35_TOKEN_IDS,
@@ -129,7 +131,9 @@ def probe_source(
     image_ids = set(OLMO35_TOKEN_IDS.image_token_ids)
     entry: dict = {"source": name}
     try:
-        dataset = _config(name, annotation_sampling, mixture, frames, variant).build(tokenizer)
+        dataset = _config(name, annotation_sampling, mixture, frames, variant, data_root).build(
+            tokenizer
+        )
     except Exception as exc:  # noqa: BLE001
         entry["error"] = f"build: {type(exc).__name__}: {exc}"
         entry["traceback"] = traceback.format_exc()[-2000:]
@@ -193,9 +197,14 @@ def main() -> None:
     parser.add_argument("--mixture", choices=("v1", "v4"), default="v1")
     parser.add_argument(
         "--variant",
-        choices=("base", "hires", "hires_all", "ratio", "n1", "n4", "n3"),
+        choices=("base", "hires", "hires_all", "ratio", "n1", "n4", "n3", "v8_hires75_ratio"),
         default="base",
-        help="v4 variant (olmo35_sft_mm_v4.VARIANTS); hires and hires_all probe the 24-crop draws of H309 and H310",
+        help="v4 variant (olmo35_sft_mm_v4.VARIANTS)",
+    )
+    parser.add_argument(
+        "--data-root",
+        default=None,
+        help="v4: root of the copied v4 data tree (passed to build_source_config)",
     )
     parser.add_argument("--n", type=int, default=N_PROBE, help="Rows drawn per source")
     parser.add_argument("--n-per-source", default="", help="name=N,... overrides of --n")
@@ -237,6 +246,7 @@ def main() -> None:
                 frames,
                 args.tokenizer,
                 args.variant,
+                args.data_root,
             ): n
             for n in names
         }

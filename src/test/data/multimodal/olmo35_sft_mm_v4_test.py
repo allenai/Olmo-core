@@ -349,3 +349,31 @@ def test_nemotron_variants_scale_v4_and_add_sources(variant):
         assert name in v4.NEMOTRON_SOURCES
         cfg = v4.build_source_config(name, variant=variant)
         assert cfg.jsonl_path.endswith(f"prepared/{name}.jsonl")
+
+
+def test_v8_hires75_ratio_variant_combines_ratio_shares_and_high_res():
+    assert len(v4.V8_HIRES75_SOURCES) == 50
+    assert v4.token_shares("v8_hires75_ratio") == v4.token_shares("ratio")
+    assert sum(v4.token_shares("v8_hires75_ratio").values()) == pytest.approx(100.0)
+    for name in v4.SOURCES:
+        base = v4.build_source_config(name).as_config_dict()
+        cfg = v4.build_source_config(name, variant="v8_hires75_ratio").as_config_dict()
+        if name in v4.V8_HIRES75_SOURCES:
+            changed = {k for k in base if base[k] != cfg[k]}
+            assert changed == {"p_high_res"}, name
+            assert cfg["p_high_res"] == v4.V8_HIRES75_P_HIGH_RES == 0.75
+            assert cfg.get("high_res_max_crops", v4.HIGH_RES_MAX_CROPS) == 24
+        else:
+            assert cfg == base, name
+    # gui_syn_points stays at 1.0 and v4fix SFT prompt family is preserved
+    gui = v4.build_source_config("gui_syn_points", variant="v8_hires75_ratio")
+    assert gui.p_high_res == 1.0
+    for name in ("pixmo_points_v2", "pixmo_count_v2", "gui_syn_points"):
+        cfg = v4.build_source_config(name, variant="v8_hires75_ratio")
+        assert cfg.prompt_templates == "uber_model_v2"
+        assert cfg.system_prompt == "demo_or_style_v2"
+    means = v4.mean_tokens("v8_hires75_ratio")
+    assert v4.missing_mean_tokens(means) == ()
+    assert set(v4.mean_loss_weights("v8_hires75_ratio")) == set(means)
+    ex = v4.expected_examples(2.0e9, mean_tokens=means, variant="v8_hires75_ratio")
+    assert sum(ex[n] * means[n] for n in v4.SOURCES) == pytest.approx(2.0e9)

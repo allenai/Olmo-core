@@ -60,6 +60,8 @@ __all__ = [
     "HIGH_RES_MAX_CROPS",
     "DOC_OCR_HIGH_RES",
     "DOC_OCR_P_HIGH_RES",
+    "V8_HIRES75_P_HIGH_RES",
+    "V8_HIRES75_SOURCES",
     "VARIANTS",
     "mean_tokens",
     "mean_loss_weights",
@@ -381,15 +383,29 @@ MEAN_LOSS_WEIGHTS: Dict[str, float] = {
 """Mean summed loss weight per example, same probes and coverage as :data:`MEAN_TOKENS`."""
 
 
-VARIANTS: Tuple[str, ...] = ("base", "hires", "hires_all", "ratio", "n1", "n4", "n3")
+VARIANTS: Tuple[str, ...] = (
+    "base",
+    "hires",
+    "hires_all",
+    "ratio",
+    "n1",
+    "n4",
+    "n3",
+    "v8_hires75_ratio",
+)
 """Variants of the v4 mixture. ``base`` is H306's v4; ``hires`` (H309) draws 30% of the examples
 of :data:`DOC_OCR_HIGH_RES` at up to :data:`HIGH_RES_MAX_CROPS` crops, at the same token shares;
 ``hires_all`` (H312) draws 30% of the examples of :data:`ALL_HIGH_RES` the same way; ``ratio``
-(H313 N6) keeps ``base``'s builds and changes only the token shares (:data:`SHARE_DELTAS`)."""
+(H313 N6) keeps ``base``'s builds and changes only the token shares (:data:`SHARE_DELTAS`);
+``v8_hires75_ratio`` combines ``ratio`` shares with ``p_high_res=0.75`` across all 50 high-res
+single-image and pointing sources (keeping ``gui_syn_points`` at 1.0)."""
 
 DOC_OCR_P_HIGH_RES = 0.30
 """``p_high_res`` of the ``hires`` variant on :data:`DOC_OCR_HIGH_RES` (the pointing rate,
 :data:`POINTING_HIGH_RES`, and Rustin's mid-training ``high_res_share``)."""
+
+V8_HIRES75_P_HIGH_RES = 0.75
+"""``p_high_res`` of the ``v8_hires75_ratio`` variant on :data:`V8_HIRES75_SOURCES`."""
 
 DOC_OCR_HIGH_RES: Tuple[str, ...] = (
     *(name for name in SOURCES if GROUPS[name] == "doc_qa"),
@@ -418,6 +434,73 @@ their crop budgets; the pointing sources keep :data:`POINTING_HIGH_RES`."""
 
 ALL_HIGH_RES: Tuple[str, ...] = (*DOC_OCR_HIGH_RES, *SINGLE_IMAGE_HIGH_RES)
 """The sources the ``hires_all`` variant draws at high resolution."""
+
+V8_HIRES75_SOURCES: Tuple[str, ...] = (
+    *ALL_HIGH_RES,
+    "pixmo_points_v2",
+    "pixmo_count_v2",
+    "cosyn_point_v2",
+)
+"""The 50 single-image and pointing sources bumped to ``p_high_res=0.75`` in ``v8_hires75_ratio``
+(``gui_syn_points`` stays at 1.0; multi-image, video-frame, and multi-view sources keep their
+per-image crop budgets)."""
+
+_HIRES75_MEAN_TOKENS: Dict[str, float] = {
+    "a_okvqa_da": 795.0,  # n=400, crops=4.7
+    "a_okvqa_mc": 817.6,  # n=400, crops=4.7
+    "affordance_hova": 1709.6,  # n=400, crops=13.3
+    "affordance_reasonaff": 1304.3,  # n=400, crops=9.0
+    "ai2_diagram_v2_mix_transparent": 937.1,  # n=400, crops=5.8
+    "chart_qa_weighted": 1072.7,  # n=400, crops=7.1
+    "coco_2014_vqa_multi": 891.0,  # n=400, crops=4.7
+    "cosyn_chart_exp": 3048.5,  # n=400, crops=18.7
+    "cosyn_chemical_exp": 1515.1,  # n=400, crops=6.9
+    "cosyn_diagram_exp": 2717.7,  # n=400, crops=16.8
+    "cosyn_document": 2501.2,  # n=400, crops=18.7
+    "cosyn_math_exp": 1644.4,  # n=400, crops=8.7
+    "cosyn_music_exp": 1938.6,  # n=400, crops=10.8
+    "cosyn_point_v2": 2200.2,  # n=400, crops=16.4
+    "cosyn_table_exp": 2647.3,  # n=400, crops=14.9
+    "doc_qa": 2402.7,  # n=400, crops=20.1
+    "dv_qa": 1120.3,  # n=400, crops=5.0
+    "er_dopoints_mcq": 1171.7,  # n=400, crops=7.1
+    "er_fit_yesno": 854.9,  # n=400, crops=5.0
+    "er_refspatial": 1606.9,  # n=400, crops=6.7
+    "er_robopoint": 860.5,  # n=400, crops=5.0
+    "er_spatial_qa": 850.9,  # n=400, crops=4.8
+    "er_traces": 1547.6,  # n=400, crops=10.9
+    "figure_qa": 1190.8,  # n=400, crops=5.7
+    "info_qa": 2162.2,  # n=400, crops=17.1
+    "nvidia_synth_en": 1702.9,  # n=400, crops=11.2
+    "okvqa": 787.1,  # n=400, crops=4.7
+    "olmocr_books": 2718.5,  # n=600, crops=18.0
+    "olmocr_documents": 2830.9,  # n=600, crops=17.5
+    "olmocr_loc_transcripts": 2442.9,  # n=600, crops=17.9
+    "olmocr_national_archives": 2514.9,  # n=600, crops=18.4
+    "pixmo_ask_model_anything": 1634.1,  # n=400, crops=10.3
+    "pixmo_cap": 1843.8,  # n=400, crops=12.7
+    "pixmo_cap_qa_as_user_qa": 1913.9,  # n=400, crops=12.9
+    "pixmo_clocks": 1621.3,  # n=400, crops=12.5
+    "pixmo_count_v2": 2014.4,  # n=400, crops=16.2
+    "pixmo_points_v2": 1911.0,  # n=400, crops=10.4
+    "plot_qa": 7391.3,  # n=400, crops=12.3
+    "science_qa_img": 761.2,  # n=400, crops=3.9
+    "st_qa": 756.5,  # n=400, crops=4.4
+    "synth_receipts_en": 1369.0,  # n=400, crops=8.4
+    "tabwmp_da": 509.5,  # n=400, crops=2.1
+    "tally_qa": 771.0,  # n=400, crops=4.3
+    "text_rich_chart": 2280.9,  # n=400, crops=17.2
+    "text_rich_diagram": 2206.4,  # n=400, crops=16.0
+    "text_rich_doc": 2556.4,  # n=400, crops=19.0
+    "text_rich_graphic": 1232.1,  # n=400, crops=7.3
+    "text_rich_table": 2256.0,  # n=400, crops=16.1
+    "text_vqa": 1552.3,  # n=400, crops=11.7
+    "textocr": 1589.0,  # n=400, crops=11.6
+}
+"""Measured mean tokens per example of :data:`V8_HIRES75_SOURCES` under ``v8_hires75_ratio``
+(``src/scripts/olmo35_sft_mm_probe.py --mixture v4 --variant v8_hires75_ratio``, 2026-12-23, seed 0,
+epoch 0, 400 rows per source and 600 for olmOCR, 0 errors, 0 over_65536; receipt
+``/weka/oe-training-default/rustin/mmsft/runs/probe-v8-hires75-ratio/probe.json``)."""
 
 _HIRES_ALL_MEAN_TOKENS: Dict[str, float] = {
     "a_okvqa_da": 795.0,  # n=400
@@ -488,11 +571,15 @@ def _check_variant(variant: str) -> None:
 
 def mean_tokens(variant: str = "base") -> Dict[str, float]:
     """Measured mean tokens per example of every source under ``variant``: :data:`MEAN_TOKENS`,
-    with the ``hires`` (and ``hires_all``) measurements in place of the base ones for the sources
-    the variant draws at high resolution. A
-    high-res source without a ``hires`` measurement is left out, so
-    :func:`missing_mean_tokens` reports it."""
+    with the ``hires``, ``hires_all``, or ``v8_hires75_ratio`` measurements in place of the base
+    ones for the sources the variant draws at high resolution. A high-res source without a
+    measurement is left out, so :func:`missing_mean_tokens` reports it."""
     _check_variant(variant)
+    if variant == "v8_hires75_ratio":
+        out = {n: v for n, v in MEAN_TOKENS.items() if n not in V8_HIRES75_SOURCES}
+        out.update(_NEMOTRON_MEAN_TOKENS)
+        out.update(_HIRES75_MEAN_TOKENS)
+        return out
     if variant not in ("hires", "hires_all"):  # share variants build every v4 source as base
         return {**MEAN_TOKENS, **_NEMOTRON_MEAN_TOKENS}
     high_res = DOC_OCR_HIGH_RES if variant == "hires" else ALL_HIGH_RES
@@ -622,7 +709,8 @@ def token_shares(variant: str = "base") -> Dict[str, float]:
     scale = (100.0 - sum(added.values())) / 100.0
     out = {name: share * scale for name, share in TOKEN_SHARES.items()}
     out.update(added)
-    for name, delta in SHARE_DELTAS.get(variant, {}).items():
+    share_key = "ratio" if variant == "v8_hires75_ratio" else variant
+    for name, delta in SHARE_DELTAS.get(share_key, {}).items():
         out[name] = out[name] + delta
         if out[name] <= 0:
             raise ValueError(f"variant {variant!r} leaves {name} with share {out[name]}")
@@ -745,6 +833,12 @@ def build_source_config(
         if not hasattr(config, "p_high_res"):
             raise AttributeError(f"{type(config).__name__} has no field 'p_high_res'")
         setattr(config, "p_high_res", DOC_OCR_P_HIGH_RES)
+        if hasattr(config, "high_res_max_crops"):
+            setattr(config, "high_res_max_crops", HIGH_RES_MAX_CROPS)
+    elif variant == "v8_hires75_ratio" and name in V8_HIRES75_SOURCES:
+        if not hasattr(config, "p_high_res"):
+            raise AttributeError(f"{type(config).__name__} has no field 'p_high_res'")
+        setattr(config, "p_high_res", V8_HIRES75_P_HIGH_RES)
         if hasattr(config, "high_res_max_crops"):
             setattr(config, "high_res_max_crops", HIGH_RES_MAX_CROPS)
     if data_root is not None:
