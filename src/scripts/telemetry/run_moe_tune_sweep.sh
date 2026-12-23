@@ -100,9 +100,9 @@ for SPEC in "${CANDIDATES[@]}"; do
     fi
 
     # Synchronize all replicas before launching the next candidate on a fresh port.
-    touch "${SYNC_DIR}/c${IDX}_r${REPLICA_RANK}.done"
-    for _ in $(seq 1 180); do
-        DONE_CNT=$(ls "${SYNC_DIR}"/c"${IDX}"_r*.done 2>/dev/null | wc -l)
+    touch "${SYNC_DIR}/${EXP_TAG}_c${IDX}_r${REPLICA_RANK}.done"
+    for _ in $(seq 1 "${CAND_TIMEOUT}"); do
+        DONE_CNT=$(ls "${SYNC_DIR}/${EXP_TAG}_c${IDX}_r"*.done 2>/dev/null | wc -l)
         if [[ "${DONE_CNT}" -ge "${NUM_NODES}" ]]; then
             break
         fi
@@ -114,7 +114,7 @@ done
 
 if [[ "${REPLICA_RANK}" == "0" ]]; then
     echo "SWEEP_DONE count=${IDX}" >> "${SUMMARY_FILE}"
-    rm -rf "${OUTPUT_ROOT}/runs/${SWEEP_NAME}"-c* "${SYNC_DIR}"
+    rm -rf "${OUTPUT_ROOT}/runs/${SWEEP_NAME}"-c* "/weka/oe-training-default/jacobm/olmo-energy-ckpts/${SWEEP_NAME}"-c* "${SYNC_DIR}"
     echo "[moe_sweep] Summary written to ${SUMMARY_FILE}:"
     cat "${SUMMARY_FILE}"
 fi

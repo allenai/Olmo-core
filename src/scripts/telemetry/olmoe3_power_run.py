@@ -84,7 +84,7 @@ from olmo_core.internal.experiment import (  # noqa: E402
     main,
 )
 from olmo_core.launch.beaker import BeakerEnvVar, BeakerWekaBucket  # noqa: E402
-from olmo_core.nn.attention import AttentionConfig, AttentionType  # noqa: E402
+from olmo_core.nn.attention import AttentionConfig, AttentionType, KimiDeltaAttentionConfig  # noqa: E402
 from olmo_core.nn.attention.backend import AttentionBackendName  # noqa: E402
 from olmo_core.nn.attention.recurrent import GatedDeltaNetConfig  # noqa: E402
 from olmo_core.nn.ddp.block import OLMoDDPTransformerBlockConfig  # noqa: E402
@@ -506,8 +506,8 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
         else ExpertParallelConfig(
             path=ep_path_enum,
             schedule=ExpertParallelSchedule.normal,
-            share_combine_out=RECOMPUTE_EACH_BLOCK,
-            share_dispatch_out=RECOMPUTE_EACH_BLOCK,
+            share_combine_out=RECOMPUTE_EACH_BLOCK or RECOMPUTE_SELECTIVE,
+            share_dispatch_out=RECOMPUTE_EACH_BLOCK or RECOMPUTE_SELECTIVE,
             shared_slots=1,
             rowwise_get_nblocks=rowwise_nblocks,
             rowwise_put_nblocks=rowwise_nblocks,
@@ -656,11 +656,13 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
 
     if CFG.get("hybrid_gdn"):
         gdn_block = deepcopy(moe_block)
-        gdn_block.sequence_mixer = GatedDeltaNetConfig(
-            n_heads=16,
-            n_v_heads=32,
+        # Use native OLMo3.5 hybrid MoE KimiDeltaAttention (KDA) — battle-tested on OLMoDDP.
+        kda_heads = CFG.get("kda_heads", d_model // 128)
+        gdn_block.sequence_mixer = KimiDeltaAttentionConfig(
+            n_heads=kda_heads,
+            n_v_heads=kda_heads,
             head_dim=128,
-            expand_v=2.0,
+            expand_v=1.0,
             allow_neg_eigval=False,
             conv_size=4,
             conv_bias=False,
