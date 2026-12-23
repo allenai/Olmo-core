@@ -72,6 +72,8 @@ def _launch(sweep_name: str, cluster: str, follow: bool = False):
                 ("OLMO_USE_OWN_SYMM_MEM", "1"),
             ]
         )
+        if cfg["ep_dim"] <= 8:
+            env_pairs.append(("NVSHMEM_REMOTE_TRANSPORT", "none"))
     if os.environ.get("POWER_MOE_GLOBAL_BATCH_SEQS"):
         env_pairs.append(("POWER_MOE_GLOBAL_BATCH_SEQS", os.environ["POWER_MOE_GLOBAL_BATCH_SEQS"]))
 

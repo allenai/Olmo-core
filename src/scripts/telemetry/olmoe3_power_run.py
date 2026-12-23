@@ -948,6 +948,10 @@ def finalize_config(config: ExperimentConfig):
                 ("OLMO_USE_OWN_SYMM_MEM", "1"),
             ]
         )
+        if CFG["ep_dim"] <= 8:
+            # EP<=8 rowwise_nvshmem only uses intra-node NVLink P2P; disabling ibrc avoids
+            # nvshmemx_cumodule_init / ibv_modify_qp failures on nodes with degraded IB HCAs.
+            env_pairs.append(("NVSHMEM_REMOTE_TRANSPORT", "none"))
     for k, v in env_pairs:
         env[k] = BeakerEnvVar(name=k, value=v)
     config.launch.env_vars = list(env.values())
