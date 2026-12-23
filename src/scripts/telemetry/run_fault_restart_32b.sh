@@ -92,7 +92,7 @@ set -e
 
 echo "[fault_32b] replica=${REPLICA_RANK} Phase 1 exited with rc=${P1_RC}"
 
-HOST_DIR="${HOST_DIR}" P1_RC="${P1_RC}" KILL_STEP="${KILL_STEP}" python -c '
+HOST_DIR="${HOST_DIR}" P1_RC="${P1_RC}" KILL_STEP="${KILL_STEP}" python - <<'PY'
 import glob, json, os, re, time
 tl_dir = os.path.join(os.environ["HOST_DIR"], "timeline")
 cands = sorted(
@@ -100,7 +100,8 @@ cands = sorted(
     for p in glob.glob(os.path.join(tl_dir, "rank*.jsonl"))
     if (m := re.search(r"rank(\d+)\.jsonl$", p))
 )
-path = cands[0][1] if cands else os.path.join(tl_dir, f"rank{int(os.environ.get(\"BEAKER_REPLICA_RANK\", \"0\")) * 8}.jsonl")
+rep_rank = int(os.environ.get("BEAKER_REPLICA_RANK", "0"))
+path = cands[0][1] if cands else os.path.join(tl_dir, f"rank{rep_rank * 8}.jsonl")
 rc = os.environ.get("P1_RC", "?")
 row = {
     "step": int(os.environ["KILL_STEP"]),
@@ -111,7 +112,7 @@ row = {
 }
 with open(path, "a") as f:
     f.write(json.dumps(row) + "\n")
-'
+PY
 
 touch "${TELEM_DIR}/.p1_done_r${REPLICA_RANK}"
 for _ in $(seq 1 240); do
@@ -125,7 +126,7 @@ done
 echo "[fault_32b] replica=${REPLICA_RANK} sleeping ${IDLE_SEC}s to capture load-shed cliff & fan spin-down..."
 sleep "${IDLE_SEC}"
 
-HOST_DIR="${HOST_DIR}" SAVE_STEP="${SAVE_STEP}" python -c '
+HOST_DIR="${HOST_DIR}" SAVE_STEP="${SAVE_STEP}" python - <<'PY'
 import glob, json, os, re, time
 tl_dir = os.path.join(os.environ["HOST_DIR"], "timeline")
 cands = sorted(
@@ -133,7 +134,8 @@ cands = sorted(
     for p in glob.glob(os.path.join(tl_dir, "rank*.jsonl"))
     if (m := re.search(r"rank(\d+)\.jsonl$", p))
 )
-path = cands[0][1] if cands else os.path.join(tl_dir, f"rank{int(os.environ.get(\"BEAKER_REPLICA_RANK\", \"0\")) * 8}.jsonl")
+rep_rank = int(os.environ.get("BEAKER_REPLICA_RANK", "0"))
+path = cands[0][1] if cands else os.path.join(tl_dir, f"rank{rep_rank * 8}.jsonl")
 save_step = int(os.environ["SAVE_STEP"])
 row = {
     "step": save_step,
@@ -144,7 +146,7 @@ row = {
 }
 with open(path, "a") as f:
     f.write(json.dumps(row) + "\n")
-'
+PY
 
 echo "[fault_32b] replica=${REPLICA_RANK} starting Phase 2 (resume from checkpoints/step${SAVE_STEP} -> step ${P2_MAX_STEPS})"
 POWER_POC_SIDECAR=0 \

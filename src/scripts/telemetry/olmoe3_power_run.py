@@ -694,7 +694,7 @@ def build_train_module_config(common: CommonComponents) -> OLMoDDPTrainModuleCon
             dtype=DType.float32,
             sigma_factor=12,
             use_distributed=True,
-            check_nan_inf_grad=True,
+            check_nan_inf_grad=False,
         ),
         compile_model=True,
         ac_config=None,
