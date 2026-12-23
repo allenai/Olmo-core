@@ -234,7 +234,10 @@ def _check_tiny(moe: bool, device: str):
         )[0, ids.shape[1] :].tolist()
     gen = model.generate(ids, pv, sizes, max_new_tokens=12)
     assert gen == ref_gen
-    assert model.generate(ids, pv, sizes, max_new_tokens=12, use_cache=False) == ref_gen
+    if not set(ref_gen) & {IMG, IM_START, IM_END, SL_START, SL_END}:
+        # Uncached decoding re-reads the whole sequence, so a random model that emits an image
+        # placeholder would no longer match its image features.
+        assert model.generate(ids, pv, sizes, max_new_tokens=12, use_cache=False) == ref_gen
 
     # Batched prompts of different lengths must equal single-prompt decoding.
     ids2 = torch.cat([ids[:, :-3], ids[:, -2:]], dim=1)
