@@ -29,6 +29,7 @@ from olmo_core.kernels import symm_mem_vdev2d as symm_mem_vdev2d_kernels
 from olmo_core.utils import mark_dynamic
 
 from ..attention.kda import KimiDeltaAttention
+from ..attention.recurrent import GatedDeltaNet
 from ..lm_head import LMOutputWithLoss
 from ..moe.v2.checkpointing import checkpoint_recompute_context_fn
 from ..moe.v2.ep_config import ExpertParallelPath
@@ -729,10 +730,10 @@ class OLMoDDPModel(olmo_core.nn.transformer.Transformer):
         return shared_pool_to_return
 
     def _cast_to_fwd_bwd_precision(self) -> None:
-        """Cast the model for training while keeping KDA decay parameters in FP32."""
+        """Cast the model for training while keeping KDA/GDN decay parameters in FP32."""
         fp32_tensors = set()
         for module in self.modules():
-            if isinstance(module, KimiDeltaAttention):
+            if isinstance(module, (KimiDeltaAttention, GatedDeltaNet)):
                 for param in (module.A_log, module.dt_bias):
                     fp32_tensors.add(id(param))
                     if param.grad is not None:

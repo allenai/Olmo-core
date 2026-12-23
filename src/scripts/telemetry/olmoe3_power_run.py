@@ -682,6 +682,10 @@ def build_train_module_config(common: CommonComponents) -> OLMoDDPTrainModuleCon
                         "*lm_head.norm.weight",
                         "*attention_norm.weight",
                         "*feed_forward_norm.weight",
+                        "*A_log",
+                        "*dt_bias",
+                        "*o_norm.weight",
+                        "*conv1d.weight",
                     ],
                     opts=dict(weight_decay=0.0),
                 )
@@ -690,7 +694,7 @@ def build_train_module_config(common: CommonComponents) -> OLMoDDPTrainModuleCon
             dtype=DType.float32,
             sigma_factor=12,
             use_distributed=True,
-            check_nan_inf_grad=False,
+            check_nan_inf_grad=True,
         ),
         compile_model=True,
         ac_config=None,
@@ -704,7 +708,7 @@ def build_train_module_config(common: CommonComponents) -> OLMoDDPTrainModuleCon
         float8_config=None,
         z_loss_multiplier=1e-4,
         max_grad_norm=1.0,
-        scheduler=ConstantWithWarmup(warmup=20),
+        scheduler=ConstantWithWarmup(warmup=2000),
     )
 
 
