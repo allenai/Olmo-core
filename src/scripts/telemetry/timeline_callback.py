@@ -698,10 +698,14 @@ class TuneStatsCallback(Callback):
             torch.cuda.max_memory_reserved() / (1024**3) if torch.cuda.is_available() else 0.0
         )
         if is_distributed() and torch.cuda.is_available():
-            mem_t = torch.tensor([peak_alloc_gb, peak_res_gb], device="cuda", dtype=torch.float64)
-            dist.all_reduce(mem_t, op=dist.ReduceOp.MAX)
-            peak_alloc_gb = float(mem_t[0].item())
-            peak_res_gb = float(mem_t[1].item())
+            try:
+                torch.cuda.empty_cache()
+                mem_t = torch.tensor([peak_alloc_gb, peak_res_gb], device="cuda", dtype=torch.float64)
+                dist.all_reduce(mem_t, op=dist.ReduceOp.MAX)
+                peak_alloc_gb = float(mem_t[0].item())
+                peak_res_gb = float(mem_t[1].item())
+            except Exception as exc:  # noqa: BLE001
+                log.warning("TuneStatsCallback max-VRAM all_reduce skipped: %s", exc)
         if get_rank() != 0 or not self._step_times_s:
             return
         ts = sorted(self._step_times_s)
