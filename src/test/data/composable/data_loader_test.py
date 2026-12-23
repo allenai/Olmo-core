@@ -231,6 +231,19 @@ def test_interleaved_source_rejects_global_indices_that_overflow(tmp_path: Path)
         data_loader.reshuffle(epoch=1)
 
 
+def test_interleaved_source_overflow_fails_on_every_rank(tmp_path: Path, monkeypatch):
+    # Ranks other than 0 must raise too, rather than wait at the barrier for a rank 0 that failed.
+    data_loader = _interleaved_loader(tmp_path, 3_000_000_000, 4, 3_000_000_000)
+    data_loader.fs_local_rank = 1
+
+    def _barrier(*args, **kwargs):
+        raise AssertionError("reached the barrier")
+
+    monkeypatch.setattr("olmo_core.distributed.utils.barrier", _barrier)
+    with pytest.raises(OLMoConfigurationError, match="uint32"):
+        data_loader.build_and_save_global_indices()
+
+
 def test_interleaved_source_global_indices_near_the_uint32_limit(tmp_path: Path):
     data_loader = _interleaved_loader(tmp_path, 2_000_000_000, 4, 2_000_000_000)
     data_loader.reshuffle(epoch=1)

@@ -309,7 +309,7 @@ def sample_global_indices(
     Unlike shuffling all of :func:`build_global_indices` and keeping a prefix, the memory used
     scales with ``num_instances``, not ``total_instances``.
     """
-    assert total_instances < np.iinfo(dtype).max
+    assert total_instances - 1 <= np.iinfo(dtype).max
     assert max_sequence_length % sequence_length == 0
     chunk_size = max_sequence_length // sequence_length
     assert total_instances % chunk_size == 0

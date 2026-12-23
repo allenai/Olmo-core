@@ -157,3 +157,11 @@ def test_sample_global_indices_whole_source_and_large_populations():
     few = sample_global_indices(3_000_000_000, 4, sequence_length=8, max_sequence_length=8, seed=0)
     assert len(np.unique(few)) == 4
     assert few.max() < 3_000_000_000
+
+
+def test_sample_global_indices_accepts_a_source_of_uint32_max_instances():
+    # A source of exactly 2**32 - 1 instances has indices 0 to 2**32 - 2, which all fit in uint32.
+    edge = sample_global_indices(
+        int(np.iinfo(np.uint32).max), 4, sequence_length=8, max_sequence_length=8, seed=0
+    )
+    assert len(np.unique(edge)) == 4

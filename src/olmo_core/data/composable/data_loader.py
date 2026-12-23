@@ -21,6 +21,7 @@ from olmo_core.utils import get_default_device, roundrobin, threaded_generator
 from ..collator import DataCollator
 from ..data_loader import DataLoaderConfig, TextDataLoaderBase
 from ..tokenizer import TokenizerConfig
+from ..types import NumpyUIntTypes
 from ..utils import (
     find_periodic_sequences,
     get_document_lengths,
@@ -575,8 +576,23 @@ class ComposableDataLoader(TextDataLoaderBase):
 
         return indices
 
+    def _check_global_indices_fit(self, dtype: NumpyUIntTypes = np.uint32):
+        # Interleaved global indices address every instance of every source, not just the ones
+        # sampled, so the largest possible one has to fit in the on-disk dtype.
+        if self.shuffle and self.shuffle_strategy == ShuffleStrategy.interleaved_source:
+            num_instances = sum(len(source) for source in self.sources_for_this_epoch)
+            if num_instances - 1 > np.iinfo(dtype).max:
+                raise OLMoConfigurationError(
+                    f"The sources in this epoch hold {num_instances:,d} instances in total, "
+                    f"too many to index with {np.dtype(dtype).name} global indices "
+                    f"(at most {np.iinfo(dtype).max + 1:,d})."
+                )
+
     def build_and_save_global_indices(self):
         self._global_indices = None
+        # Every rank checks this before rank 0 builds the indices, so that an oversized mix fails
+        # everywhere instead of leaving the other ranks waiting at the barrier.
+        self._check_global_indices_fit()
         if self.fs_local_rank == 0:
             if self.global_indices_file.is_file():
                 log.info(
@@ -622,17 +638,9 @@ class ComposableDataLoader(TextDataLoaderBase):
                 offset += len(source)
             return np.concatenate(indices_per_source)
         elif self.shuffle_strategy == ShuffleStrategy.interleaved_source:
+            self._check_global_indices_fit(dtype)
             source_size = min(len(source) for source in self.sources_for_this_epoch)
             num_sources = len(self.sources_for_this_epoch)
-            # Global indices address every instance of every source, not just the ones sampled,
-            # so the largest possible one has to fit in the on-disk dtype.
-            max_global_index = sum(len(source) for source in self.sources_for_this_epoch) - 1
-            if max_global_index > np.iinfo(dtype).max:
-                raise OLMoConfigurationError(
-                    f"The sources in this epoch hold {max_global_index + 1:,d} instances in total, "
-                    f"too many to index with {np.dtype(dtype).name} global indices "
-                    f"(at most {np.iinfo(dtype).max + 1:,d})."
-                )
             interleaved_indices = np.empty((num_sources * source_size,), dtype=dtype)
             offset = 0
             for i, source in enumerate(self.sources_for_this_epoch):
