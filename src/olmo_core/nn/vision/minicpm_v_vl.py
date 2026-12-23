@@ -720,7 +720,12 @@ def load_minicpm_v_vl_from_hf(
         if config["text_config"].get("model_type") == "qwen3_5_moe_text"
         else convert_qwen3_5_state_from_hf
     )
-    lm_state = convert(text_cfg, dict(state))
+    # Only the text model's keys: the Qwen3.5 key normalization would otherwise read e.g. the
+    # merger's ``pre_norm.weight`` as the final norm.
+    lm_state = convert(
+        text_cfg,
+        {k: v for k, v in state.items() if k.startswith(("model.language_model.", "lm_head."))},
+    )
     del state
     _load_casting(model.lm, lm_state)
     del lm_state

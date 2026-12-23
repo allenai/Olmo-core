@@ -15,6 +15,7 @@ Parity tests for native **MiniCPM-V 4.7** (:mod:`olmo_core.nn.vision.minicpm_v_v
 Needs ``transformers >= 5.18`` (``minicpmv4_7``); tests skip otherwise.
 """
 
+import gc
 import os
 import tempfile
 import time
@@ -145,7 +146,11 @@ def _load_ours(hf, dtype=torch.float32, device="cpu"):
 
     with tempfile.TemporaryDirectory() as d:
         hf.save_pretrained(d)
-        model, _ = load_minicpm_v_vl_from_hf(d, device=device, dtype=dtype, load_processor=False)
+        # The in-memory state dict: ``save_pretrained`` writes the MoE experts unfused, while
+        # released checkpoints keep them fused like the in-memory layout.
+        model, _ = load_minicpm_v_vl_from_hf(
+            d, device=device, dtype=dtype, load_processor=False, hf_state=dict(hf.state_dict())
+        )
     return model
 
 
@@ -317,6 +322,8 @@ def _compare_real_checkpoint(dtype: torch.dtype, n_new: int = 40):
 
     from olmo_core.nn.vision.minicpm_v_vl import load_minicpm_v_vl_from_hf
 
+    gc.collect()
+    torch.cuda.empty_cache()
     device = torch.device("cuda")
     processor = AutoProcessor.from_pretrained(MODEL_ID)
     raw = _inputs(processor, _example_image(), "Describe this image in detail.")
