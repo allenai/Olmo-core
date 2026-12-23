@@ -42,6 +42,31 @@ def small_transformer_config(n_layers: int = 2, use_rope: bool = True, **kwargs)
     return config
 
 
+def test_generate_batch_log_timing_cpu(monkeypatch):
+    def synchronize():
+        raise AssertionError("CUDA synchronization on a CPU device")
+
+    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
+    seed_all(0)
+    device = torch.device("cpu")
+    model = small_transformer_config(attn_backend=AttentionBackendName.torch).build()
+    model.init_weights(device=device)
+    generation_config = GenerationConfig(
+        use_cache=False,
+        max_new_tokens=4,
+        eos_token_id=1,
+        pad_token_id=0,
+        do_sample=False,
+    )
+    generation_module = TransformerGenerationModule(
+        model=model, generation_config=generation_config, device=device
+    )
+    input_ids = torch.randint(2, 100, (2, 8))
+
+    expected = generation_module.generate_batch(input_ids, log_timing=False)[0]
+    assert torch.equal(generation_module.generate_batch(input_ids)[0], expected)
+
+
 @requires_gpu
 @pytest.mark.parametrize(
     "compile_model",

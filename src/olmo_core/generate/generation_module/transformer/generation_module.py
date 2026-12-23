@@ -274,7 +274,8 @@ class TransformerGenerationModule(GenerationModule):
             generated = torch.cat([generated, next_tokens.unsqueeze(-1)], dim=1)
 
             if log_timing and tokens_generated == 0:
-                torch.cuda.synchronize()
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize()
                 decode_start_time = time.perf_counter()
                 time_to_first_token = decode_start_time - forward_start_time
                 setup_time = forward_start_time - start_time
@@ -289,7 +290,8 @@ class TransformerGenerationModule(GenerationModule):
             logprobs = torch.cat(all_logprobs, dim=1)
 
         if log_timing:
-            torch.cuda.synchronize()
+            if self.device.type == "cuda":
+                torch.cuda.synchronize()
             end_time = time.perf_counter()
             total_time = end_time - start_time
             total_tokens = generated.numel()
