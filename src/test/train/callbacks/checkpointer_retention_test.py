@@ -1,5 +1,6 @@
 from concurrent.futures import Future
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -29,6 +30,10 @@ class _LocalTrainer:
         (path / Checkpointer.METADATA_FNAME).write_text("{}")
         (path / "model_and_optim").write_bytes(b"checkpoint")
         return path
+
+    def _join_bookkeeping_ops(self):
+        # This trainer runs bookkeeping synchronously.
+        pass
 
     def run_bookkeeping_op(self, op, path, **kwargs):
         op(path)
@@ -152,14 +157,7 @@ def test_disabled_post_train_does_not_remove_checkpoint(tmp_path):
     assert callback._checkpoints_to_remove == [str(old)]
 
 
-@pytest.mark.parametrize(
-    "steps, options, expected",
-    [
-        (5, dict(save_interval=2, max_checkpoints=2), [4, 5]),
-        (6, dict(save_interval=4, ephemeral_save_interval=1), [0, 4, 6]),
-    ],
-)
-def test_checkpoint_retention_through_trainer_fit(tmp_path, steps, options, expected):
+def _build_trainer(tmp_path, steps, options):
     # Train a tiny CPU-only language model on synthetic tokenized data. No remote storage or
     # downloads are involved; this also exercises Trainer's real asynchronous bookkeeping
     # shutdown after the final save.
@@ -203,10 +201,80 @@ def test_checkpoint_retention_through_trainer_fit(tmp_path, steps, options, expe
         device="cpu",
         max_duration=Duration.steps(steps),
     ).with_callback("checkpointer", CheckpointerCallback(save_async=False, **options))
-    trainer = config.build(train_module, data_loader)
+    return config.build(train_module, data_loader)
+
+
+@pytest.mark.parametrize(
+    "steps, options, expected",
+    [
+        (5, dict(save_interval=2, max_checkpoints=2), [4, 5]),
+        (6, dict(save_interval=4, ephemeral_save_interval=1), [0, 4, 6]),
+    ],
+)
+def test_checkpoint_retention_through_trainer_fit(tmp_path, steps, options, expected):
+    save_dir = tmp_path / "checkpoints"
+    trainer = _build_trainer(tmp_path, steps, options)
     trainer.fit()
 
     assert sorted(step for step, _ in trainer.checkpointer.find_checkpoints(save_dir)) == expected
     assert (
         sorted(int(path.name.removeprefix("step")) for path in save_dir.glob("step*")) == expected
     )
+
+
+def test_final_retention_waits_for_background_export(tmp_path, monkeypatch):
+    from olmo_core.train.callbacks.unsharded_export import UnshardedModelExportCallback
+
+    trainer = _build_trainer(tmp_path, 1, dict(save_interval=1, max_checkpoints=1))
+    exporter = UnshardedModelExportCallback()
+    trainer.add_callback("export", exporter)
+    release = Event()
+    exported = set()
+    save_dir = tmp_path / "checkpoints"
+
+    def export(path):
+        # Hold the step0 reader until the trainer drains background work.
+        if Path(path).name == "step0":
+            assert release.wait(timeout=30)
+        (Path(path) / Checkpointer.METADATA_FNAME).read_bytes()
+        exported.add(Path(path).name)
+
+    join = trainer._join_bookkeeping_ops
+
+    def drain(*args, **kwargs):
+        if (save_dir / "step1" / Checkpointer.METADATA_FNAME).exists():
+            release.set()
+        join(*args, **kwargs)
+
+    monkeypatch.setattr(exporter, "export", export)
+    monkeypatch.setattr(trainer, "_join_bookkeeping_ops", drain)
+    try:
+        trainer.fit()
+    finally:
+        release.set()
+
+    assert trainer._error is None
+    assert exported == {"step0", "step1"}
+    assert not (save_dir / "step0").exists()
+    assert (save_dir / "step1" / Checkpointer.METADATA_FNAME).exists()
+
+
+def test_final_retention_only_drains_when_needed(tmp_path, monkeypatch):
+    trainer = _LocalTrainer(tmp_path)
+    callback = CheckpointerCallback(save_interval=1, save_async=False)
+    callback.trainer = trainer  # type: ignore[assignment]
+    callback.pre_train()
+
+    def fail_join():
+        raise RuntimeError("interrupted drain")
+
+    monkeypatch.setattr(trainer, "_join_bookkeeping_ops", fail_join)
+    callback.post_train()
+
+    old = str(tmp_path / "step0")
+    trainer.global_step = 1
+    callback.max_checkpoints = 1
+    with pytest.raises(RuntimeError, match="interrupted drain"):
+        callback.post_train()
+    assert callback._checkpoints_to_remove == [old]
+    assert (Path(old) / Checkpointer.METADATA_FNAME).exists()
