@@ -323,3 +323,4 @@ class CheckpointerCallback(Callback):
             self._trim_checkpoints()
 
         self._await_last_checkpoint()
+        self._remove_old_checkpoints()
