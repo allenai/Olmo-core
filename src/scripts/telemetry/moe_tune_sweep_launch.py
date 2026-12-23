@@ -55,8 +55,6 @@ def _launch(sweep_name: str, cluster: str, follow: bool = False):
     env_pairs = [
         ("OMP_NUM_THREADS", "8"),
         ("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
-        ("OLMO_SYMM_VDEV2D_AUTO_BUILD", "1"),
-        ("OLMO_USE_OWN_SYMM_MEM", "1"),
         ("POWER_MOE_PRESET", preset),
         ("POWER_MOE_NUM_NODES", str(num_nodes)),
         ("POWER_MOE_SWEEP_SPECS", specs),
@@ -65,8 +63,15 @@ def _launch(sweep_name: str, cluster: str, follow: bool = False):
         ("POWER_MOE_ATTN_BACKEND", os.environ.get("POWER_MOE_ATTN_BACKEND", "flash_4")),
         ("POWER_MOE_LOSS_IMPL", os.environ.get("POWER_MOE_LOSS_IMPL", "default")),
         ("POWER_MOE_EP_PATH", ep_path),
-        ("POWER_MOE_SWEEP_TIMEOUT_S", os.environ.get("POWER_MOE_SWEEP_TIMEOUT_S", "900")),
+        ("POWER_MOE_SWEEP_TIMEOUT_S", os.environ.get("POWER_MOE_SWEEP_TIMEOUT_S", "1500")),
     ]
+    if ep_path != "sync_1d" or "rowwise_nvshmem" in specs:
+        env_pairs.extend(
+            [
+                ("OLMO_SYMM_VDEV2D_AUTO_BUILD", "1"),
+                ("OLMO_USE_OWN_SYMM_MEM", "1"),
+            ]
+        )
     if os.environ.get("POWER_MOE_GLOBAL_BATCH_SEQS"):
         env_pairs.append(("POWER_MOE_GLOBAL_BATCH_SEQS", os.environ["POWER_MOE_GLOBAL_BATCH_SEQS"]))
 
@@ -80,7 +85,7 @@ def _launch(sweep_name: str, cluster: str, follow: bool = False):
         beaker_image=image,
         num_nodes=num_nodes,
         num_gpus=8,
-        shared_memory="10GiB",
+        shared_memory="64GiB",
         clusters=[cluster],
         shared_filesystem=True,
         priority=priority,

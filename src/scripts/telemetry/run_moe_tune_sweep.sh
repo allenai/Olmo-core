@@ -15,7 +15,7 @@ CLUSTER="${2:?usage: run_moe_tune_sweep.sh SWEEP_NAME CLUSTER}"
 NUM_NODES="${POWER_MOE_NUM_NODES:?POWER_MOE_NUM_NODES required}"
 SWEEP_SPECS="${POWER_MOE_SWEEP_SPECS:?POWER_MOE_SWEEP_SPECS required}"
 MAX_STEPS="${POWER_MOE_MAX_STEPS:-20}"
-CAND_TIMEOUT="${POWER_MOE_SWEEP_TIMEOUT_S:-900}"
+CAND_TIMEOUT="${POWER_MOE_SWEEP_TIMEOUT_S:-1500}"
 
 OUTPUT_ROOT="/weka/oe-adapt-default/jacobm/olmo-energy-data"
 SWEEP_DIR="${OUTPUT_ROOT}/runs/${SWEEP_NAME}"
@@ -79,6 +79,9 @@ for SPEC in "${CANDIDATES[@]}"; do
             src/scripts/telemetry/olmoe3_power_run.py train "${CAND_RUN}" "${CLUSTER}"
     RC=$?
     set -e
+
+    # Reap any orphaned worker processes before releasing GPU memory for the next candidate.
+    pkill -9 -f "olmoe3_power_run\.py" 2>/dev/null || true
 
     echo "[moe_sweep] replica=${REPLICA_RANK} cand=${IDX} spec=[${SPEC}] exited rc=${RC}"
     if [[ "${REPLICA_RANK}" == "0" ]]; then

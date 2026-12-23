@@ -65,6 +65,7 @@ from timeline_callback import (  # noqa: E402
 from olmo_core.config import DType  # noqa: E402
 from olmo_core.data import (  # noqa: E402
     DataMixBase,
+    InstanceFilterConfig,
     NumpyDataLoaderConfig,
     NumpyFSLDatasetConfig,
     TokenizerName,
@@ -606,7 +607,7 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
             n_v_heads=32,
             head_dim=128,
             expand_v=2.0,
-            allow_neg_eigval=True,
+            allow_neg_eigval=False,
             conv_size=4,
             conv_bias=False,
             norm_eps=1e-6,
@@ -720,6 +721,9 @@ def build_data_components(common: CommonComponents) -> DataComponents:
         work_dir=common.work_dir,
         sequence_length=common.max_sequence_length,
         max_target_sequence_length=common.max_sequence_length,
+        instance_filter_config=InstanceFilterConfig(
+            repetition_max_period=13, repetition_min_period=1, repetition_max_count=32
+        ),
     )
     data_loader_config = NumpyDataLoaderConfig(
         global_batch_size=common.global_batch_size, seed=DATA_SEED, num_workers=8
@@ -832,6 +836,7 @@ def finalize_config(config: ExperimentConfig):
     config.launch.budget = "ai2/oe-other"
     config.launch.min_runtime = MIN_RUNTIME
     config.launch.launch_timeout = None
+    config.launch.shared_memory = "64GiB"
     user = get_beaker_username()
     if user is not None:
         upper, lower = f"{user.upper()}_", f"{user.lower()}_"
