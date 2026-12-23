@@ -57,6 +57,10 @@ NO_POINT_PREFIX = (
 @dataclass
 class PixMoAmaDatasetConfig(Config):
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that an example's image is cut into up to 24 crops instead of ``max_crops``
+    (Molmo2's per-example high-resolution draw; see :class:`.academic_dataset.AcademicDatasetConfig`).
+    0 keeps every example at ``max_crops``."""
     loss_token_weighting: str = "root_subsegments_root_tokens"
     token_ids: Optional[Molmo2TokenIds] = None
     """Image token IDs of the language model; the mixture sets them (``None``: Molmo2's)."""
@@ -97,6 +101,7 @@ class PixMoAmaDataset:
             image,
             turns,
             max_crops=self.config.max_crops,
+            p_high_res=self.config.p_high_res,
             loss_token_weighting=self.config.loss_token_weighting,
             shuffle_rng=rng,
             token_ids=self.config.token_ids,

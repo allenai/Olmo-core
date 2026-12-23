@@ -76,6 +76,7 @@ __all__ = [
     "get_example_with_skip",
     "track_row_skips",
     "sft_example_rng",
+    "validate_crop_config",
     "validate_sft_message_format",
 ]
 
@@ -433,6 +434,24 @@ def track_row_skips() -> Iterator[Callable[[], int]]:
     """Yield a callable returning the number of internal row skips on this thread inside the block."""
     before = _get_thread_row_skip_count()
     yield lambda: max(0, _get_thread_row_skip_count() - before)
+
+
+def validate_crop_config(
+    max_crops: int,
+    p_high_res: float = 0.0,
+    high_res_max_crops: Optional[int] = None,
+) -> None:
+    """Validate crop budget and optional high-res crop sampling parameters."""
+    if isinstance(max_crops, bool) or max_crops < 1:
+        raise OLMoConfigurationError(f"max_crops must be at least 1, got {max_crops!r}")
+    if not 0.0 <= p_high_res <= 1.0:
+        raise OLMoConfigurationError(f"p_high_res must be in [0, 1], got {p_high_res!r}")
+    if high_res_max_crops is not None and (
+        isinstance(high_res_max_crops, bool) or high_res_max_crops < 1
+    ):
+        raise OLMoConfigurationError(
+            f"high_res_max_crops must be at least 1, got {high_res_max_crops!r}"
+        )
 
 
 def get_example_with_skip(

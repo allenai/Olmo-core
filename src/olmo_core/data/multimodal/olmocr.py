@@ -35,8 +35,8 @@ from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 
 from .message_sequence import encode_sft_example
+from .ocr_instructions import ocr_prompt, validate_prompt_style
 from .paths import OLMOCR_MIX
-from .pixmo_cap import style_tag_prompt
 from .sft_common import (
     EpochSeededExamples,
     SftMessageFormat,
@@ -188,6 +188,12 @@ class OlmOcrMixDatasetConfig(Config):
     listed. ``None`` keeps every language."""
 
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that an example's image is cut into up to ``high_res_max_crops`` crops instead
+    of ``max_crops`` (mm_olmo ``override_p_high_res``). At 0 no random draw is made, so examples
+    are unchanged."""
+    high_res_max_crops: int = 24
+    """Crop budget of a high-res draw."""
     max_sequence_length: Optional[int] = None
     """Tail-truncate the built sequence to this many tokens (the image block always fits; an
     example left without loss tokens is rejected, and the loader skips it). Set it to the
@@ -203,10 +209,15 @@ class OlmOcrMixDatasetConfig(Config):
     """``"qwen3"`` (the released Molmo2 chat layout) or ``"document"`` (plain pretraining
     documents, for a language model trained without a chat template)."""
 
+    prompt_style: str = "tag"
+    """``"tag"`` (the bare stage-1 style tag, the default) or ``"instruction"`` (a natural-language
+    request drawn per example from :data:`~.ocr_instructions.OCR_INSTRUCTIONS`, for chat-format SFT
+    replay; :func:`~.ocr_instructions.ocr_prompt`)."""
     seed: int = 0
 
     def validate(self):
         canonical_subset(self.subset)
+        validate_prompt_style(self.prompt_style, OLMOCR_STYLE)
         canonical_split(self.split)
         if self.target_longest_image_dim_range is not None:
             lo, hi = self.target_longest_image_dim_range
@@ -292,10 +303,13 @@ class OlmOcrMixDataset(EpochSeededExamples):
         """The target text; blank pages are transcribed as ``"No text found"`` (mm_olmo)."""
         return row["natural_text"] or "No text found"
 
-    def user_prompt(self) -> str:
-        """The user turn: only the style tag, since the ``olmocr`` style has no question
-        (:func:`~.pixmo_cap.style_tag_prompt`)."""
-        return style_tag_prompt(OLMOCR_STYLE)
+    def user_prompt(self, i: int = 0, epoch: Optional[int] = None) -> str:
+        """The user turn: the bare style tag by default, since the ``olmocr`` style has no question
+        (:func:`~.pixmo_cap.style_tag_prompt`), or an instruction (``prompt_style``)."""
+        cfg = self.config
+        return ocr_prompt(
+            OLMOCR_STYLE, cfg.prompt_style, seed=cfg.seed, index=i, epoch=self.resolve_epoch(epoch)
+        )
 
     # -- example ---------------------------------------------------------------------------
 
@@ -318,7 +332,7 @@ class OlmOcrMixDataset(EpochSeededExamples):
         target_dim = self.target_dim_for(rng)
         text = self.transcription(row)
         image = render_pdf_page(self.pdf_path(row), target_dim)
-        prompt = self.user_prompt()
+        prompt = self.user_prompt(i, epoch)
         # One image, one (tag, transcription) turn: the shared message encoder builds exactly the
         # stage-1 single-branch layout (user header + image block + tag, then the response).
         seq = encode_sft_example(
@@ -326,6 +340,8 @@ class OlmOcrMixDataset(EpochSeededExamples):
             image,
             [(prompt, text)],
             max_crops=cfg.max_crops,
+            p_high_res=cfg.p_high_res,
+            high_res_max_crops=cfg.high_res_max_crops,
             loss_token_weighting=cfg.loss_token_weighting,
             message_weight=cfg.message_weight,
             token_ids=cfg.token_ids,

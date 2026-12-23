@@ -28,6 +28,7 @@ __all__ = [
     "POINT_COUNT_PROMPTS",
     "MULTI_IMAGE_POINTING_PROMPTS",
     "MULTI_IMAGE_POINT_COUNT_PROMPTS",
+    "MULTI_IMAGE_LABEL_POINTING_PROMPTS",
 ]
 
 
@@ -309,4 +310,28 @@ MULTI_IMAGE_POINT_COUNT_PROMPTS: Tuple[str, ...] = (
     "Can you point then count {selected_label} in {selected_images}?",
     "Point to {selected_label} in {selected_images}, then count them.",
     "Point to all {selected_label} in {selected_images}, then count them.",
+)
+
+# Verbatim mm_olmo ``MULTI_IMAGE_POINTING_PROMPTS`` (data_formatter.py:1032, main ``56751718``):
+# the all-images questions Molmo3's PixMoMultiPointV2 asks, appended to the single-image pointing
+# pool. ``{label}`` is the object label; no image is named.
+MULTI_IMAGE_LABEL_POINTING_PROMPTS: Tuple[str, ...] = (
+    "Point to the {label} in each image.",
+    "Point to every {label} in these images.",
+    "Point to {label} across all of the images.",
+    "Mark each {label} in every photo.",
+    "Mark the {label} in these pictures.",
+    "Mark all {label} across the photos.",
+    "In each of these photos, mark where the {label} are.",
+    "Show me where the {label} are in each of these images.",
+    "Find the {label} in all of the images.",
+    "Locate the {label} in each picture.",
+    "Across these images, point to every {label}.",
+    "Where are the {label} in these pictures?",
+    "Point to every {label} in this set of images.",
+    "Go through the pictures and point to each {label}.",
+    "Look at each photo in turn and mark the {label}.",
+    "In this collection of photos, point to all {label}.",
+    "Across the whole set of pictures, mark each {label}.",
+    "Check every image in this group and point to the {label}.",
 )

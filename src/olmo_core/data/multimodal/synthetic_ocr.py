@@ -41,8 +41,8 @@ from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 
 from .message_sequence import encode_sft_example
+from .ocr_instructions import ocr_prompt
 from .paths import NVIDIA_SYNTH_OCR, SYNTH_RECEIPTS_OCR
-from .pixmo_cap import style_tag_prompt
 from .sft_common import (
     EpochSeededExamples,
     SftMessageFormat,
@@ -87,6 +87,8 @@ def _run_example(
         image,
         [(prompt, text)],
         max_crops=cfg.max_crops,
+        p_high_res=cfg.p_high_res,
+        high_res_max_crops=cfg.high_res_max_crops,
         loss_token_weighting=cfg.loss_token_weighting,
         message_weight=cfg.message_weight,
         token_ids=cfg.token_ids,
@@ -143,6 +145,12 @@ class NvidiaSynthOcrDatasetConfig(Config):
     """The dataset's local copy; ``en/train/*.h5`` is read under it and nothing else."""
 
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that an example's image is cut into up to ``high_res_max_crops`` crops instead
+    of ``max_crops`` (mm_olmo ``override_p_high_res``). At 0 no random draw is made, so examples
+    are unchanged."""
+    high_res_max_crops: int = 24
+    """Crop budget of a high-res draw."""
     max_sequence_length: Optional[int] = None
     """Tail-truncate the built sequence to this many tokens (see
     :func:`~.sft_common.truncate_example`)."""
@@ -154,6 +162,10 @@ class NvidiaSynthOcrDatasetConfig(Config):
     message_format: SftMessageFormat = "qwen3"
     """``"qwen3"`` (the released Molmo2 chat layout) or ``"document"`` (plain pretraining
     documents, for a language model trained without a chat template)."""
+    prompt_style: str = "tag"
+    """``"tag"`` (the bare stage-1 style tag, the default) or ``"instruction"`` (a natural-language
+    request drawn per example from :data:`~.ocr_instructions.OCR_INSTRUCTIONS`, for chat-format SFT
+    replay; :func:`~.ocr_instructions.ocr_prompt`)."""
     seed: int = 0
 
     def validate(self):
@@ -252,7 +264,14 @@ class NvidiaSynthOcrDataset(EpochSeededExamples):
         if not text:
             raise ValueError("image has no text")
         image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        prompt = style_tag_prompt(SYNTH_OCR_STYLE)
+        cfg = self.config
+        prompt = ocr_prompt(
+            SYNTH_OCR_STYLE,
+            cfg.prompt_style,
+            seed=cfg.seed,
+            index=i,
+            epoch=self.resolve_epoch(epoch),
+        )
         return _run_example(self, self.tokenizer, image, prompt, text, self.config, i, epoch)
 
 
@@ -334,6 +353,12 @@ class SyntheticReceiptsDatasetConfig(Config):
     by :func:`prepare_synthetic_receipts`."""
 
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that an example's image is cut into up to ``high_res_max_crops`` crops instead
+    of ``max_crops`` (mm_olmo ``override_p_high_res``). At 0 no random draw is made, so examples
+    are unchanged."""
+    high_res_max_crops: int = 24
+    """Crop budget of a high-res draw."""
     max_sequence_length: Optional[int] = None
     """Tail-truncate the built sequence to this many tokens (see
     :func:`~.sft_common.truncate_example`)."""
@@ -345,6 +370,10 @@ class SyntheticReceiptsDatasetConfig(Config):
     message_format: SftMessageFormat = "qwen3"
     """``"qwen3"`` (the released Molmo2 chat layout) or ``"document"`` (plain pretraining
     documents, for a language model trained without a chat template)."""
+    prompt_style: str = "tag"
+    """``"tag"`` (the bare stage-1 style tag, the default) or ``"instruction"`` (a natural-language
+    request drawn per example from :data:`~.ocr_instructions.OCR_INSTRUCTIONS`, for chat-format SFT
+    replay; :func:`~.ocr_instructions.ocr_prompt`)."""
     seed: int = 0
 
     def validate(self):
@@ -398,5 +427,12 @@ class SyntheticReceiptsDataset(EpochSeededExamples):
         if not text:
             raise ValueError("receipt has no text")
         image = Image.open(io.BytesIO(row["image_photo"])).convert("RGB")
-        prompt = style_tag_prompt(RECEIPT_OCR_STYLE)
+        cfg = self.config
+        prompt = ocr_prompt(
+            RECEIPT_OCR_STYLE,
+            cfg.prompt_style,
+            seed=cfg.seed,
+            index=i,
+            epoch=self.resolve_epoch(epoch),
+        )
         return _run_example(self, self.tokenizer, image, prompt, text, self.config, i, epoch)

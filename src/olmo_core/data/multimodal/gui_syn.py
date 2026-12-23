@@ -25,9 +25,10 @@ Differences from mm_olmo, all deliberate:
 * **Element names are lowercased**, in the question and in the answer label, like every other
   stage-1 pointing label. mm_olmo keeps the name's case (``label_cased``) and, on intent
   branches, labels the answer with the intent text.
-* **The resolution is the stage-1 one** (``max_crops=8``): a 1920x1080 desktop shot with
-  12-pixel buttons is downscaled, so the smallest targets lose detail. mm_olmo's GUI-only
-  mixtures force its high-resolution crops instead.
+* **The default resolution is the stage-1 one** (``max_crops=8``): a 1920x1080 desktop shot
+  with 12-pixel buttons is downscaled, so the smallest targets lose detail. mm_olmo's GUI-only
+  mixtures force its high-resolution crops instead; ``p_high_res`` (with
+  ``high_res_max_crops``) does the same here, and Molmo3 stage 2 sets it to 1.0.
 
 The data is mm_olmo's copy on weka (:data:`GUI_SYN_ROOT`), read straight from its Arrow shards
 at a pinned revision, with no network access. Only the train split is read; the 256-image
@@ -55,12 +56,14 @@ from .pixmo_points import (
     _validate_annotation_sampling,
 )
 from .pixmo_points_v2 import (
+    PROMPT_TEMPLATE_FAMILIES,
     STAGE1_PROMPT_FAMILY,
+    SYSTEM_PROMPT_FAMILIES,
     _build_selected_example,
     _released_layout,
     _rows_with_any,
 )
-from .sft_common import EpochSeededExamples, SftMessageFormat
+from .sft_common import EpochSeededExamples, SftMessageFormat, validate_crop_config
 from .sft_formatter import SftFormatter
 
 __all__ = [
@@ -135,6 +138,10 @@ class GuiSynDatasetConfig(Config):
     (mm_olmo ``p_intent``)."""
 
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that a training example is cropped with :attr:`high_res_max_crops` instead of
+    :attr:`max_crops`."""
+    high_res_max_crops: int = 24
     loss_token_weighting: str = "none"
     """``"none"`` weights every response token equally, like the other v2 pointing sources."""
     message_weight: Optional[float] = None
@@ -151,7 +158,25 @@ class GuiSynDatasetConfig(Config):
     ``"all"`` path)."""
     seed: int = 0
 
+    prompt_templates: str = STAGE1_PROMPT_FAMILY["prompt_templates"]
+    """mm_olmo ``data_formatter.prompt_templates`` for this source. The default is stage 1's
+    (``"none"``: the bare label). SFT mixtures pass ``"uber_model_v2"`` (natural-language
+    templates), as Molmo2 SFT and Molmo3 stage 2 format these same sources."""
+
+    system_prompt: str = STAGE1_PROMPT_FAMILY["system_prompt"]
+    """mm_olmo ``data_formatter.system_prompt`` for this source. The default is stage 1's
+    (``"style_and_length_v2"``: a ``"point_count:"`` / ``"pointing:"`` tag). SFT mixtures pass
+    ``"demo_or_style_v2"``, under which the pointing styles are demo styles and carry no tag."""
+
     def validate(self):
+        if self.prompt_templates not in PROMPT_TEMPLATE_FAMILIES:
+            raise OLMoConfigurationError(
+                f"prompt_templates must be one of {sorted(PROMPT_TEMPLATE_FAMILIES)}, got {self.prompt_templates!r}"
+            )
+        if self.system_prompt not in SYSTEM_PROMPT_FAMILIES:
+            raise OLMoConfigurationError(
+                f"system_prompt must be one of {sorted(SYSTEM_PROMPT_FAMILIES)}, got {self.system_prompt!r}"
+            )
         if not self.parts:
             raise OLMoConfigurationError("parts must name at least one GUISyn part")
         unknown = [p for p in self.parts if p not in GUI_SYN_PARTS]
@@ -164,6 +189,7 @@ class GuiSynDatasetConfig(Config):
         if not 0.0 <= self.p_intent <= 1.0:
             raise OLMoConfigurationError("p_intent must be in [0, 1]")
         _validate_annotation_sampling(self.annotation_sampling)
+        validate_crop_config(self.max_crops, self.p_high_res, self.high_res_max_crops)
 
     def build(self, tokenizer) -> "GuiSynDataset":
         self.validate()
@@ -255,7 +281,9 @@ class GuiSynDataset(EpochSeededExamples):
         # Per (row, epoch): the element sample has to rotate across epochs.
         rng = self.epoch_rng(i, epoch)
         messages = self.format_row(row["annotation"], image.size, rng)
-        fmt = SftFormatter(seed=cfg.seed, **STAGE1_PROMPT_FAMILY)
+        fmt = SftFormatter(
+            seed=cfg.seed, prompt_templates=cfg.prompt_templates, system_prompt=cfg.system_prompt
+        )
         if _released_layout(cfg):
             branches = [fmt.format_turns(msg, index=i, rng=rng)[0] for msg in messages]
             return _build_example(
@@ -263,6 +291,8 @@ class GuiSynDataset(EpochSeededExamples):
                 image,
                 branches,
                 max_crops=cfg.max_crops,
+                p_high_res=cfg.p_high_res,
+                high_res_max_crops=cfg.high_res_max_crops,
                 loss_token_weighting=cfg.loss_token_weighting,
                 message_weight=cfg.message_weight,
                 shuffle_rng=rng,

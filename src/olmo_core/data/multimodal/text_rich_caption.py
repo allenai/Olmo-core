@@ -41,8 +41,8 @@ from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 
 from .message_sequence import encode_sft_example
+from .ocr_instructions import ocr_prompt, validate_prompt_style
 from .paths import TEXT_RICH_CAPTION
-from .pixmo_cap import style_tag_prompt
 from .pixmo_points import (
     AnnotationSampling,
     _load_split,
@@ -95,6 +95,12 @@ class TextRichCaptionDatasetConfig(Config):
     narrowing this is an ablation, not a parity setting."""
 
     max_crops: int = 8
+    p_high_res: float = 0.0
+    """Probability that an example's image is cut into up to ``high_res_max_crops`` crops instead
+    of ``max_crops`` (mm_olmo ``override_p_high_res``). At 0 no random draw is made, so examples
+    are unchanged."""
+    high_res_max_crops: int = 24
+    """Crop budget of a high-res draw."""
     max_sequence_length: Optional[int] = None
     """Tail-truncate the built sequence to this many tokens (see
     :func:`~.sft_common.truncate_example`). Three branches of a dense page run long, so set it
@@ -116,11 +122,16 @@ class TextRichCaptionDatasetConfig(Config):
     every level, each as its own document sharing the image's crops (the vision encoder runs once
     for all of them)."""
 
+    prompt_style: str = "tag"
+    """``"tag"`` (the bare stage-1 style tag, the default) or ``"instruction"`` (a natural-language
+    request drawn per example from :data:`~.ocr_instructions.OCR_INSTRUCTIONS`, for chat-format SFT
+    replay; :func:`~.ocr_instructions.ocr_prompt`)."""
     seed: int = 0
 
     def validate(self):
         if self.category not in CATEGORIES:
             raise OLMoConfigurationError(f"category={self.category!r} is not one of {CATEGORIES}")
+        validate_prompt_style(self.prompt_style)
         if not self.levels:
             raise OLMoConfigurationError("levels must name at least one caption level")
         unknown = [lvl for lvl in self.levels if lvl not in CAPTION_LEVELS]
@@ -179,7 +190,9 @@ class TextRichCaptionDataset(EpochSeededExamples):
         """Absolute path of a row's rendered image."""
         return os.path.join(self.config.dataset_path, row["image_relpath"])
 
-    def turns(self, row: Dict[str, Any]) -> List[Tuple[str, str]]:
+    def turns(
+        self, row: Dict[str, Any], *, index: int = 0, epoch: int = 0
+    ) -> List[Tuple[str, str]]:
         """The ``(user, assistant)`` pairs of one row, one per configured level.
 
         A level whose caption is blank is dropped, since its branch would carry no loss tokens.
@@ -192,7 +205,9 @@ class TextRichCaptionDataset(EpochSeededExamples):
             text = row[level]
             if not isinstance(text, str) or not text.strip():
                 continue
-            prompt = style_tag_prompt(level_style(level))
+            prompt = ocr_prompt(
+                level_style(level), cfg.prompt_style, seed=cfg.seed, index=index, epoch=epoch
+            )
             turns.append((prompt, text))
         if not turns:
             raise ValueError(f"row {row.get('id')!r} has no non-empty caption in {cfg.levels}")
@@ -210,7 +225,7 @@ class TextRichCaptionDataset(EpochSeededExamples):
         row = self._data[i]
         rng = self.epoch_rng(i, epoch)
         image = _open_image(self.image_path(row)).convert("RGB")
-        turns = self.turns(row)
+        turns = self.turns(row, index=i, epoch=self.resolve_epoch(epoch))
         if cfg.annotation_sampling == "one" and len(turns) > 1:
             k = select_annotation(cfg.seed, i, self.resolve_epoch(epoch), len(turns))
             turns = [turns[k]]
@@ -219,6 +234,8 @@ class TextRichCaptionDataset(EpochSeededExamples):
             image,
             turns,
             max_crops=cfg.max_crops,
+            p_high_res=cfg.p_high_res,
+            high_res_max_crops=cfg.high_res_max_crops,
             loss_token_weighting=cfg.loss_token_weighting,
             message_weight=cfg.message_weight,
             token_ids=cfg.token_ids,

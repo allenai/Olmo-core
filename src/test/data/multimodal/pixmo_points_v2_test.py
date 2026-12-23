@@ -15,7 +15,7 @@ from olmo_core.data.multimodal import (
     PixMoPointsV2DatasetConfig,
 )
 from olmo_core.data.multimodal.message_weight import ATTEND_ALL_SUBSEGMENT_ID
-from olmo_core.data.multimodal.pixmo_points_v2 import STAGE1_PROMPT_FAMILY
+from olmo_core.data.multimodal.pixmo_points_v2 import SFT_PROMPT_FAMILY, STAGE1_PROMPT_FAMILY
 from olmo_core.data.multimodal.sft_formatter import SftFormatter, base_pointing_style
 from olmo_core.exceptions import OLMoConfigurationError
 
@@ -24,12 +24,17 @@ POINTS = [{"x": 10.5, "y": 20.5}, {"x": 30.0, "y": 40.0}]
 
 
 class _FakeTok:
-    """Minimal tokenizer for CPU tests (chat template + char-level encode)."""
+    """Minimal tokenizer for CPU tests (chat template + char-level encode); records the user
+    turns it templates."""
 
     eos_token_id = 1
     bos_token_id = 0
 
+    def __init__(self):
+        self.prompts = []
+
     def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+        self.prompts.append(messages[0]["content"])
         text = f"<|im_start|>user\n{messages[0]['content']}<|im_end|>\n"
         if add_generation_prompt:
             text += "<|im_start|>assistant\n"
@@ -241,18 +246,24 @@ def test_points_v2_config_validation(tmp_path):
 
 
 @pytest.mark.parametrize("config_cls", [PixMoPointsV2DatasetConfig, PixMoCountV2DatasetConfig])
-@pytest.mark.parametrize("knob", ["prompt_templates", "system_prompt", "p_high_res"])
-def test_v2_configs_are_stage1_only(config_cls, knob):
-    """The prompt family is fixed to the released pretrain's (bare label behind ``"<style>:"``),
-    so no default or override can change it."""
+def test_v2_configs_default_to_stage1_and_accept_the_sft_family(config_cls):
+    """The prompt family defaults to stage 1's bare-label tag; SFT mixtures pass the SFT family;
+    anything else is refused."""
     assert STAGE1_PROMPT_FAMILY == {
         "prompt_templates": "none",
         "system_prompt": "style_and_length_v2",
     }
-    assert knob not in config_cls.__dataclass_fields__
-    assert config_cls().loss_token_weighting == "none"
-    with pytest.raises(Exception):
-        config_cls().merge([f"{knob}=x"])
+    assert SFT_PROMPT_FAMILY == {
+        "prompt_templates": "uber_model_v2",
+        "system_prompt": "demo_or_style_v2",
+    }
+    cfg = config_cls()
+    assert (cfg.prompt_templates, cfg.system_prompt) == ("none", "style_and_length_v2")
+    assert cfg.loss_token_weighting == "none"
+    config_cls(**SFT_PROMPT_FAMILY).validate()
+    for knob in ("prompt_templates", "system_prompt"):
+        with pytest.raises(OLMoConfigurationError):
+            config_cls(**{knob: "x"}).validate()
 
 
 def test_points_v2_config_tuple_fields_merge_from_cli():
@@ -692,3 +703,129 @@ def test_stage1_rejects_empty_mixture_sources():
     with pytest.raises(OLMoConfigurationError) as e:
         mod._size_fractions([0, 3], "sqrt")
     assert "['0']" in str(e.value)
+
+
+def assert_high_res_sampling(
+    build_fn,
+    *,
+    expected_low: int = 3,
+    expected_high: int = 7,
+    index: int = 0,
+    use_get: bool = True,
+    check_off_identical: bool = True,
+    n_epochs: int = 24,
+) -> None:
+    """Assert the ``p_high_res`` crop-budget invariants on a dataset factory (mirrors
+    allenai/OLMo-core#991's ``_helpers.assert_high_res_sampling``).
+
+    ``build_fn(**kwargs)`` must accept ``p_high_res`` and return a built dataset configured with
+    ``max_crops=expected_low - 1`` and ``high_res_max_crops=expected_high - 1``.
+    """
+
+    def _fetch(ds, epoch=0):
+        if use_get:
+            return ds.get(index, epoch)
+        ds.set_epoch(epoch)
+        return ds[index]
+
+    low = _fetch(build_fn())
+    high = _fetch(build_fn(p_high_res=1.0))
+    assert low["images"].shape[0] == expected_low
+    assert high["images"].shape[0] == expected_high
+    assert len(high["input_ids"]) > len(low["input_ids"])
+    assert high["loss_masks"].sum() == pytest.approx(low["loss_masks"].sum())
+
+    if check_off_identical:
+        off = _fetch(build_fn(p_high_res=0.0))
+        np.testing.assert_array_equal(low["input_ids"], off["input_ids"])
+        np.testing.assert_array_equal(low["images"], off["images"])
+
+    # A share draws per (seed, index, epoch): both budgets appear across epochs, and a repeat of
+    # one epoch redraws the same one.
+    mixed = build_fn(p_high_res=0.5)
+    crops = []
+    for epoch in range(n_epochs):
+        c = _fetch(mixed, epoch)["images"].shape[0]
+        crops.append(c)
+        assert _fetch(mixed, epoch)["images"].shape[0] == c
+    assert set(crops) == {expected_low, expected_high}
+    assert [
+        _fetch(build_fn(p_high_res=0.5), e)["images"].shape[0] for e in range(n_epochs)
+    ] == crops
+
+
+def _write_large_image(tmp_path, size=(1200, 900)):
+    """Replace the fixtures' 64x48 image with one that fills more crops than ``max_crops``."""
+    from PIL import Image
+
+    Image.new("RGB", size, color=(30, 200, 30)).save(tmp_path / "img.png")
+
+
+@pytest.mark.parametrize("layout", ["qwen3", "document"])
+@pytest.mark.parametrize("cfg_fn", [_points_cfg, _count_cfg])
+def test_v2_high_res_share_draws_the_larger_crop_budget(tmp_path, cfg_fn, layout):
+    """``qwen3`` builds through the released branch-list path; ``document`` through the
+    serializer path the ``olmo35`` chat layout also takes."""
+    from .stage1_document_mode_test import DOLMA2_IDS, _Tok
+
+    path = (_write_points_v2 if cfg_fn is _points_cfg else _write_count_v2)(tmp_path)
+    _write_large_image(tmp_path)
+    tok = _FakeTok() if layout == "qwen3" else _Tok()
+    extra = (
+        {}
+        if layout == "qwen3"
+        else dict(token_ids=DOLMA2_IDS, message_format="document", max_sequence_length=65536)
+    )
+
+    def build(**kw):
+        kw.setdefault("high_res_max_crops", 6)
+        cfg = cfg_fn(path, **extra, **kw)
+        cfg.max_crops = 2
+        return cfg.build(tok)
+
+    assert_high_res_sampling(build, use_get=False)
+
+    for bad in (dict(p_high_res=1.5), dict(p_high_res=-0.1), dict(high_res_max_crops=0)):
+        with pytest.raises(OLMoConfigurationError, match="high_res"):
+            cfg_fn(path, **bad).validate()
+
+
+# ---------------------------------------------------------------------------
+# Prompt family end to end (H306: stage-1 tags in SFT taught counting only behind the tag)
+# ---------------------------------------------------------------------------
+
+_TAGS = ("pointing:", "point_count:", "aux_pointing:", "aux_point_count:")
+
+
+def _built_prompts(cfg):
+    tok = _FakeTok()
+    ds = cfg.build(tok)
+    for i in range(len(ds)):
+        ex = ds[i]
+        assert len(ex["input_ids"]) == len(ex["loss_masks"]) and ex["loss_masks"].sum() > 0
+    # The empty user turns are the image-prefix templating, not questions.
+    prompts = [p for p in tok.prompts if p]
+    assert prompts
+    return prompts
+
+
+@pytest.mark.parametrize("which", ["points", "count"])
+@pytest.mark.parametrize("style", [("pointing",), ("point_count",)])
+def test_v2_stage1_family_tags_every_prompt(tmp_path, which, style):
+    path = _write_points_v2(tmp_path) if which == "points" else _write_count_v2(tmp_path)
+    cfg = (_points_cfg if which == "points" else _count_cfg)(path, style=style)
+    prompts = _built_prompts(cfg)
+    assert all(p.startswith(_TAGS) for p in prompts), prompts
+
+
+@pytest.mark.parametrize("which", ["points", "count"])
+@pytest.mark.parametrize("style", [("pointing",), ("point_count",)])
+def test_v2_sft_family_asks_in_natural_language_without_tags(tmp_path, which, style):
+    path = _write_points_v2(tmp_path) if which == "points" else _write_count_v2(tmp_path)
+    cfg = (_points_cfg if which == "points" else _count_cfg)(path, style=style, **SFT_PROMPT_FAMILY)
+    prompts = _built_prompts(cfg)
+    for p in prompts:
+        assert not any(t in p for t in _TAGS), p
+        # A template wraps the label, so the prompt is more than the bare label
+        # (some templates are short, e.g. "find sailboat.").
+        assert len(p.split()) >= 2, p

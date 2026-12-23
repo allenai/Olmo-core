@@ -13,7 +13,7 @@ import pytest
 
 from olmo_core.data.multimodal import GuiSynDatasetConfig
 from olmo_core.data.multimodal.gui_syn import GUI_POINT_STYLE, GUI_SYN_REVISION
-from olmo_core.data.multimodal.pixmo_points_v2 import STAGE1_PROMPT_FAMILY
+from olmo_core.data.multimodal.pixmo_points_v2 import SFT_PROMPT_FAMILY, STAGE1_PROMPT_FAMILY
 from olmo_core.data.multimodal.sft_formatter import SftFormatter
 from olmo_core.exceptions import OLMoConfigurationError
 
@@ -282,3 +282,41 @@ def test_documents_mode_builds_one_document_per_element(tmp_path):
 def test_documents_mode_rejects_unknown_sampling(tmp_path):
     with pytest.raises(ValueError, match="annotation_sampling"):
         GuiSynDatasetConfig(dataset_path=str(tmp_path), annotation_sampling="some").build(None)
+
+
+def test_high_res_share_draws_the_larger_crop_budget(tmp_path, monkeypatch):
+    from .pixmo_points_v2_test import assert_high_res_sampling
+    from .stage1_document_mode_test import DOLMA2_IDS, _Tok
+
+    # The fixture's 64x48 screenshots fit one crop: write desktop-sized ones instead.
+    monkeypatch.setattr(sys.modules[__name__], "W", 1200)
+    monkeypatch.setattr(sys.modules[__name__], "H", 900)
+    elements = [_el(f"Button {k}", [f"Press button {k}"], x=40 + 60 * k, y=100) for k in range(5)]
+    cache = _cache(tmp_path, train=[elements])
+    common = dict(
+        token_ids=DOLMA2_IDS,
+        message_format="document",
+        loss_token_weighting="none",
+        max_sequence_length=65536,
+        max_elements=3,
+        max_crops=2,
+        high_res_max_crops=6,
+    )
+    assert_high_res_sampling(lambda **kw: _cfg(cache, **common, **kw).build(_Tok()))
+    with pytest.raises(OLMoConfigurationError, match="p_high_res"):
+        _cfg(cache, p_high_res=2.0).validate()
+
+
+def test_sft_family_end_to_end_has_no_gui_point_tag(tmp_path):
+    """SFT mixtures pass the SFT family: the demo pointing style then carries no tag."""
+    cache = _cache(tmp_path)
+    tok = _PromptTok()
+    ds = _cfg(cache, p_intent=1.0, **SFT_PROMPT_FAMILY).build(tok)
+    ds[0]
+    assert tok.prompts and not any(p.startswith("gui_point:") for p in tok.prompts)
+
+
+def test_prompt_family_is_validated(tmp_path):
+    for knob in ("prompt_templates", "system_prompt"):
+        with pytest.raises(OLMoConfigurationError):
+            GuiSynDatasetConfig(**{knob: "x"}).validate()
