@@ -400,7 +400,10 @@ RANDOM_ROUTING = os.environ.get(RANDOM_ROUTING_ENV, "0") == "1"
 ATTN_BACKEND = os.environ.get(ATTN_BACKEND_ENV, "flash_4").strip().lower()
 EP_PATH = os.environ.get(EP_PATH_ENV, "rowwise_nvshmem").strip().lower()
 MICRO_BSZ = int(os.environ.get(MICRO_BSZ_ENV, str(CFG["micro_bsz"])))
-RECOMPUTE_EACH_BLOCK = os.environ.get(RECOMPUTE_ENV, "0") == "1"
+RECOMPUTE_MODE = os.environ.get(RECOMPUTE_ENV, "0").strip().lower()
+RECOMPUTE_EACH_BLOCK = RECOMPUTE_MODE in ("1", "true", "full")
+RECOMPUTE_ATTN_ONLY = RECOMPUTE_MODE == "attn"
+RECOMPUTE_SELECTIVE = RECOMPUTE_MODE in ("selective", "inner", "2")
 FP8_MODE = os.environ.get(FP8_ENV, "none").strip().lower()
 MIN_RUNTIME = os.environ.get(MIN_RUNTIME_ENV, "30m" if TUNE_MODE else "2h")
 
@@ -491,9 +494,15 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
             compile_friendly_recompute=RECOMPUTE_EACH_BLOCK,
             ep=ep_cfg,
         )
+        blocks_to_patch = cfg.block.values() if isinstance(cfg.block, dict) else [cfg.block]
+        if RECOMPUTE_SELECTIVE or RECOMPUTE_ATTN_ONLY:
+            cfg.recompute_each_block = False
+            for blk in blocks_to_patch:
+                blk.checkpoint_attn = True
+                blk.checkpoint_permute_moe_unpermute = RECOMPUTE_SELECTIVE
+                blk.checkpoint_second_unpermute = RECOMPUTE_SELECTIVE
         cfg.lm_head.loss_implementation = LMLossImplementation(LOSS_IMPL)
         if use_rowwise_fp8:
-            blocks_to_patch = cfg.block.values() if isinstance(cfg.block, dict) else [cfg.block]
             for blk in blocks_to_patch:
                 blk.rowwise_fp8 = MoERowwiseFP8Config(enabled=True, fused_autograd_recompute_swiglu=False)
         return cfg
@@ -544,9 +553,9 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
         name=TransformerBlockType.moe_fused_v2,
         use_peri_norm=True,
         ep=ep_cfg,
-        checkpoint_permute_moe_unpermute=False,
-        checkpoint_attn=False,
-        checkpoint_second_unpermute=False,
+        checkpoint_permute_moe_unpermute=RECOMPUTE_SELECTIVE,
+        checkpoint_attn=RECOMPUTE_SELECTIVE or RECOMPUTE_ATTN_ONLY,
+        checkpoint_second_unpermute=RECOMPUTE_SELECTIVE,
         rowwise_fp8=rowwise_fp8_cfg,
         sequence_mixer=attn_cfg,
         layer_norm=layer_norm,
@@ -789,7 +798,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             "tune_stats",
             TuneStatsCallback(
                 warmup_steps=5,
-                model_label=f"{PRESET_NAME}-mb{MICRO_BSZ}-nmb{NUM_MB}-recomp{int(RECOMPUTE_EACH_BLOCK)}-{FP8_MODE}-{LOSS_IMPL}-{EP_PATH}",
+                model_label=f"{PRESET_NAME}-mb{MICRO_BSZ}-nmb{NUM_MB}-recomp{RECOMPUTE_MODE}-{FP8_MODE}-{LOSS_IMPL}-{EP_PATH}",
             ),
         )
     elif telemetry_mode() != "off":
@@ -807,6 +816,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             "ep_path": EP_PATH,
             "attn_backend": ATTN_BACKEND,
             "recompute_each_block": RECOMPUTE_EACH_BLOCK,
+            "recompute_mode": RECOMPUTE_MODE,
             "fp8_mode": FP8_MODE,
             "beaker_image": BEAKER_IMAGE,
         }
@@ -875,7 +885,7 @@ def finalize_config(config: ExperimentConfig):
         (BEAKER_IMAGE_ENV, BEAKER_IMAGE),
         (MICRO_BSZ_ENV, str(MICRO_BSZ)),
         (NUM_MB_ENV, str(NUM_MB)),
-        (RECOMPUTE_ENV, "1" if RECOMPUTE_EACH_BLOCK else "0"),
+        (RECOMPUTE_ENV, RECOMPUTE_MODE),
         (FP8_ENV, FP8_MODE),
         (TUNE_MODE_ENV, "1" if TUNE_MODE else "0"),
         (MIN_RUNTIME_ENV, MIN_RUNTIME),
