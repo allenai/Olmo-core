@@ -696,10 +696,12 @@ class Olmo3MoeKimiDeltaAttention(nn.Module):
         k = k.view(batch_size, seq_len, self.n_heads, self.head_k_dim)
         v = v.view(batch_size, seq_len, self.n_v_heads, self.head_v_dim)
         raw_decay = raw_decay.view(batch_size, seq_len, self.n_v_heads, self.head_k_dim)
+        out_dtype = q.dtype
+        use_fp32_kda = self.allow_neg_eigval and out_dtype != torch.float32
         output, _ = chunk_kda(
-            q=q,
-            k=k,
-            v=v,
+            q=q.float() if use_fp32_kda else q,
+            k=k.float() if use_fp32_kda else k,
+            v=v.float() if use_fp32_kda else v,
             g=raw_decay,
             beta=beta,
             A_log=self.A_log,
@@ -707,6 +709,8 @@ class Olmo3MoeKimiDeltaAttention(nn.Module):
             use_qk_l2norm_in_kernel=True,
             use_gate_in_kernel=True,
         )
+        if use_fp32_kda:
+            output = output.to(dtype=out_dtype)
         output_gate = self.g_proj_2(self.g_proj_1(hidden_states)).view(
             batch_size, seq_len, self.n_v_heads, self.head_v_dim
         )
