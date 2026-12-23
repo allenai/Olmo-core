@@ -632,7 +632,10 @@ def build_minicpm_v_vl(
         lm_cfg = TransformerConfig.qwen3_5_from_hf_config(
             text_cfg, attn_backend=AttentionBackendName.torch, dtype=olmo_dtype
         )
-    lm = lm_cfg.build(init_device=init_device)
+    # Built on ``meta`` and allocated uninitialized: random init on the GPU would JIT ``erfinv``
+    # through NVRTC, which fails on GPUs newer than the torch build's CUDA (e.g. B300).
+    # Every parameter is overwritten from the checkpoint afterwards.
+    lm = _materialize(lm_cfg.build(init_device="meta"), str(init_device))
     vision = MiniCPMVVision(
         MiniCPMVVisionConfig.from_hf(config),
         downsample_mode=str(downsample_mode or config.get("downsample_mode", "16x")),
@@ -655,6 +658,16 @@ def build_minicpm_v_vl(
         mrope_section=list(rp.get("mrope_section", [11, 11, 10])),
     )
     return model.to(dtype=dtype)
+
+
+def _materialize(module: nn.Module, device: str) -> nn.Module:
+    """Allocate a ``meta``-built module on ``device``, keeping buffers computed at build time."""
+    kept = {name: buf for name, buf in module.named_buffers() if not buf.is_meta}
+    module.to_empty(device=device)
+    for name, buf in kept.items():
+        owner, _, attr = name.rpartition(".")
+        module.get_submodule(owner)._buffers[attr] = buf.to(device)
+    return module
 
 
 def _load_casting(module: nn.Module, state: Mapping[str, torch.Tensor]) -> None:
