@@ -747,8 +747,7 @@ class Trainer:
 
             # Quick check if the run has already been canceled.
             if self.is_canceled:
-                for callback in self._iter_callbacks():
-                    callback.post_train()
+                self._post_train()
                 self._shutdown()
                 return
 
@@ -774,12 +773,25 @@ class Trainer:
             signal.signal(signal.SIGTERM, og_sigterm_handler)
             signal.signal(signal.SIGINT, og_sigint_handler)
 
-        for callback in self._iter_callbacks():
-            callback.post_train()
+        self._post_train()
 
         # Wait for any bookkeeping tasks to finish.
         self._shutdown()
         log.info("Training complete")
+
+    def _post_train(self):
+        checkpointers = []
+        for callback in self._iter_callbacks():
+            callback.post_train()
+            if isinstance(callback, CheckpointerCallback) and callback.enabled:
+                checkpointers.append(callback)
+
+        # Lower-priority callbacks can submit deferred exports in post_train().
+        # Let them finish reading checkpoints before invalidating any metadata.
+        if any(cb._checkpoints_to_remove for cb in checkpointers):
+            self._join_bookkeeping_ops()
+            for cb in checkpointers:
+                cb._remove_old_checkpoints()
 
     def eval_checkpoints(self):
         """
