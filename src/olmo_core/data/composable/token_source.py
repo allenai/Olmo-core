@@ -46,6 +46,23 @@ class TokenRange(TypedDict):
     """An optional mask indicating which tokens should contribute to the loss."""
 
 
+def _concat_token_chunks(
+    token_chunks: List[np.ndarray], mask_chunks: List[Optional[np.ndarray]]
+) -> TokenRange:
+    out: TokenRange = {"input_ids": typing.cast(Sequence[int], np.concatenate(token_chunks))}
+    if any(mask is not None for mask in mask_chunks):
+        out["label_mask"] = typing.cast(
+            Sequence[bool],
+            np.concatenate(
+                [
+                    mask if mask is not None else np.ones_like(tokens, dtype=np.bool_)
+                    for tokens, mask in zip(token_chunks, mask_chunks)
+                ]
+            ),
+        )
+    return out
+
+
 class TokenSource(SourceABC):
     """
     An abstract base class for a source of tokens, usually consumed by an :class:`InstanceSource`.
@@ -529,7 +546,7 @@ class ConcatenatedTokenSource(TokenSource):
         start_idx, end_idx = self.validate_indices(start_idx, end_idx)
 
         token_chunks: List[np.ndarray] = []
-        mask_chunks: List[np.ndarray] = []
+        mask_chunks: List[Optional[np.ndarray]] = []
         source_start_offset = 0
         for source in self.sources:
             source_size = source.num_tokens
@@ -540,8 +557,9 @@ class ConcatenatedTokenSource(TokenSource):
                     start_idx - source_start_offset, min(end_idx - source_start_offset, source_size)
                 )
                 token_chunks.append(as_ndarray(token_rng["input_ids"]))
-                if "label_mask" in token_rng:
-                    mask_chunks.append(as_ndarray(token_rng["label_mask"]))
+                mask_chunks.append(
+                    as_ndarray(token_rng["label_mask"]) if "label_mask" in token_rng else None
+                )
 
                 if end_idx - source_start_offset <= source_size:
                     break
@@ -552,11 +570,7 @@ class ConcatenatedTokenSource(TokenSource):
         else:
             raise IndexError(f"Failed to find tokens in range {start_idx=} → {end_idx=}.")
 
-        input_ids = np.concatenate(token_chunks)
-        out: TokenRange = {"input_ids": typing.cast(Sequence[int], input_ids)}
-        if mask_chunks:
-            out["label_mask"] = typing.cast(Sequence[bool], np.concatenate(mask_chunks))
-        return out
+        return _concat_token_chunks(token_chunks, mask_chunks)
 
 
 @dataclass

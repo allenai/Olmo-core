@@ -60,6 +60,8 @@ class DataCollator:
             (len(x["doc_lens"]) if isinstance(x, dict) and "doc_lens" in x else 0 for x in items)
         )
 
+        has_label_mask = any(isinstance(x, dict) and x.get("label_mask") is not None for x in items)
+
         for x in items:
             input_ids = x["input_ids"] if isinstance(x, dict) else x
             if not isinstance(input_ids, torch.Tensor):
@@ -112,7 +114,9 @@ class DataCollator:
 
             # Pad label mask.
             label_mask = x.get("label_mask") if isinstance(x, dict) else None
-            if label_mask is not None:
+            if has_label_mask:
+                if label_mask is None:
+                    label_mask = torch.ones_like(input_ids, dtype=torch.bool)
                 if not isinstance(label_mask, torch.Tensor):
                     label_mask = torch.tensor(label_mask)
                 all_label_mask.append(
