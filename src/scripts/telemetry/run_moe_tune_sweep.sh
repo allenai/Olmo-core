@@ -44,6 +44,17 @@ if [[ "${REPLICA_RANK}" == "0" ]]; then
     } > "${SUMMARY_FILE}"
 fi
 
+# Wait for all replicas to finish Beaker post_setup before candidate 0 rendezvous,
+# avoiding 60s TCPStore connect timeouts when nodes finish setup at staggered times.
+touch "${SYNC_DIR}/ready_${EXP_TAG}_r${REPLICA_RANK}"
+for _ in $(seq 1 600); do
+    READY_CNT=$(ls "${SYNC_DIR}"/ready_"${EXP_TAG}"_r* 2>/dev/null | wc -l)
+    if [[ "${READY_CNT}" -ge "${NUM_NODES}" ]]; then
+        break
+    fi
+    sleep 1
+done
+
 IFS=';' read -r -a CANDIDATES <<< "${SWEEP_SPECS}"
 IDX=0
 for SPEC in "${CANDIDATES[@]}"; do
