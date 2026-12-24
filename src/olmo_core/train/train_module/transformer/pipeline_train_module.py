@@ -33,6 +33,7 @@ from olmo_core.distributed.utils import (
     get_rank,
     get_reduce_divide_factor,
     get_world_size,
+    is_distributed,
 )
 from olmo_core.doc_utils import beta_feature
 from olmo_core.exceptions import OLMoConfigurationError
@@ -463,7 +464,21 @@ class TransformerPipelineTrainModule(TrainModule):
             )
 
         # Calculate how many tokens are going to be used in the loss.
-        batch_num_tokens_for_loss = (labels != self.label_ignore_index).sum().item()
+        batch_num_tokens_for_loss = move_to_device(
+            (labels != self.label_ignore_index).sum(), self.device
+        )
+
+        # Normalize by the global number of loss tokens rather than the local one, so that the
+        # objective is the mean over all loss tokens in the global batch regardless of how they're
+        # distributed across DP ranks. Since gradients get averaged over DP ranks, we divide the
+        # global count by the DP world size. This matches `TransformerTrainModule.train_batch`.
+        if is_distributed() and self.dp_config is not None:
+            dist.all_reduce(batch_num_tokens_for_loss, group=self.dp_process_group)
+            batch_num_tokens_for_loss = (
+                batch_num_tokens_for_loss.clamp_min(1) / self.dp_world_size
+            ).item()
+        else:
+            batch_num_tokens_for_loss = batch_num_tokens_for_loss.clamp_min(1).item()
 
         # Run pipeline schedule.
         input_ids, labels, model_kwargs = self._prepare_batch(batch, labels)
