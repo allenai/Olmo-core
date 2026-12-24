@@ -312,7 +312,9 @@ PRESETS = {
         shared_hidden=1024,
         ep_dim=16,
         pp_dim=8,
-        split_points=[4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 51, 54, 57],
+        # Balanced interleaved PP=8 (16 virtual stages, 60 layers): 6 layers on Stage 0 (+248k embed)
+        # and Stage 7 (+248k LM head), 8 layers on middle Stages 1-6 (avoids Stage-0 1F1B VRAM OOM).
+        split_points=[3, 7, 11, 15, 19, 23, 27, 30, 33, 37, 41, 45, 49, 53, 57],
         micro_bsz=1,
         num_mb=64,
         default_nodes=16,
