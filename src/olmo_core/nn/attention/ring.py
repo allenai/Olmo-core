@@ -312,7 +312,7 @@ class RingAttentionLlama3LoadBalancer(RingAttentionLoadBalancer):
             length_multiple = length_multiple * self.cp_world_size
 
         total_length = int(cu_doc_lens[-1])
-        padding_to_add = total_length - ensure_multiple_of(total_length, length_multiple)
+        padding_to_add = ensure_multiple_of(total_length, length_multiple) - total_length
         local_length = (total_length + padding_to_add) // self.cp_world_size
 
         if padding_to_add > 0:
@@ -344,7 +344,7 @@ class RingAttentionLlama3LoadBalancer(RingAttentionLoadBalancer):
 
             if padding_to_add > 0:
                 assert pad_value is not None
-                x = self.pad(x, seq_dim, padding_to_add, pad_value)
+                x, _ = self.pad(x, seq_dim, padding_to_add, pad_value)
 
             # NOTE: Since 'torch.slice' is not available from the Python API we just call
             # the JIT op directly.
