@@ -506,8 +506,8 @@ def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
         else ExpertParallelConfig(
             path=ep_path_enum,
             schedule=ExpertParallelSchedule.normal,
-            share_combine_out=RECOMPUTE_EACH_BLOCK or RECOMPUTE_SELECTIVE,
-            share_dispatch_out=RECOMPUTE_EACH_BLOCK or RECOMPUTE_SELECTIVE,
+            share_combine_out=RECOMPUTE_EACH_BLOCK,
+            share_dispatch_out=RECOMPUTE_EACH_BLOCK,
             shared_slots=1,
             rowwise_get_nblocks=rowwise_nblocks,
             rowwise_put_nblocks=rowwise_nblocks,
