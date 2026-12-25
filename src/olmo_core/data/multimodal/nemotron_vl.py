@@ -19,11 +19,11 @@ User/assistant pairs become sequential turns of one example; every image of a ro
 
 from __future__ import annotations
 
-import functools
 import json
 import logging
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
@@ -60,6 +60,7 @@ NEMOTRON_VL_ROOT = "/weka/oe-training-default/jasonr/nemotron-vl"
 ThinkMode = Literal["strip", "keep"]
 
 _THINK_RE = re.compile(r"^\s*<think>(.*?)</think>\s*", re.DOTALL)
+_ANSWER_TAG_RE = re.compile(r"</?answer>", re.IGNORECASE)
 
 
 def split_think(text: str) -> Tuple[str, str]:
@@ -77,7 +78,7 @@ def parse_nemotron_row(
     """``(image paths, turns)`` of one release row: the images in order of appearance and the (question, answer)
     pairs. A user message's text pieces are joined; an assistant message closes the pair.
 
-    :raises ValueError: If the row has no question/answer pair.
+    :raises ValueError: If the row has no question/answer pair or has malformed ``<think>`` tags.
     """
     images: List[str] = []
     turns: List[Tuple[str, str]] = []
@@ -102,8 +103,14 @@ def parse_nemotron_row(
             if question is None:
                 continue
             trace, answer = split_think(text)
+            trace = _ANSWER_TAG_RE.sub("", trace).strip()
+            answer = _ANSWER_TAG_RE.sub("", answer).strip()
+            if "<think>" in trace or "</think>" in trace or "<think>" in answer or "</think>" in answer:
+                raise ValueError(f"row {row.get('id')} has malformed or unclosed <think> tag")
+            if not answer:
+                raise ValueError(f"row {row.get('id')} has empty assistant answer")
             if think == "keep" and trace:
-                answer = f"<think>\n{trace}\n</think>\n\n{answer}"
+                answer = f"<think>{trace}\n</think>\n\n{answer}"
             turns.append((question, answer))
             question = None
     if not turns:
@@ -148,39 +155,65 @@ class NemotronVlDatasetConfig(Config):
         return NemotronVlDataset(self, tokenizer)
 
 
-@functools.lru_cache(maxsize=16)
-def _handle(path: str, pid: int):
-    del pid  # part of the key only: a forked worker opens its own handle
-    return open(path, "rb")
+_FD_LOCK = threading.Lock()
+_FD_CACHE: Dict[Tuple[str, int], int] = {}
+
+
+def _open_fd(path: str) -> int:
+    """Process-local read-only file descriptor for lock-free ``os.pread`` across worker threads."""
+    key = (path, os.getpid())
+    fd = _FD_CACHE.get(key)
+    if fd is not None:
+        return fd
+    with _FD_LOCK:
+        fd = _FD_CACHE.get(key)
+        if fd is None:
+            fd = os.open(path, os.O_RDONLY)
+            _FD_CACHE[key] = fd
+        return fd
 
 
 class NemotronVlDataset(EpochSeededExamples):
-    """Map-style rows of one prepared Nemotron VL JSONL (byte offsets kept, rows parsed on access)."""
+    """Map-style rows of one prepared Nemotron VL JSONL (byte offsets kept, rows parsed via thread-safe pread)."""
 
     def __init__(self, config: NemotronVlDatasetConfig, tokenizer):
         self.config = config
         self.tokenizer = tokenizer
         self._warned = 0
         offsets = []
+        lengths = []
         with open(config.jsonl_path, "rb") as f:
             pos = 0
             for line in f:
+                n = len(line)
                 if line.strip():
                     offsets.append(pos)
-                pos += len(line)
+                    lengths.append(n)
+                pos += n
         if not offsets:
             raise OLMoConfigurationError(f"{config.jsonl_path} has no rows")
         self._offsets = np.asarray(offsets, dtype=np.int64)
+        self._lengths = np.asarray(lengths, dtype=np.int64)
         log.info("nemotron %s: %d rows", config.name, len(self._offsets))
 
     def __len__(self) -> int:
         return len(self._offsets)
 
     def row(self, index: int) -> Dict[str, Any]:
-        """The parsed JSON of row ``index``."""
-        f = _handle(self.config.jsonl_path, os.getpid())
-        f.seek(int(self._offsets[index]))
-        return json.loads(f.readline())
+        """The parsed JSON of row ``index`` (thread-safe via ``os.pread``)."""
+        fd = _open_fd(self.config.jsonl_path)
+        off = int(self._offsets[index])
+        rem = int(self._lengths[index])
+        chunks: List[bytes] = []
+        while rem > 0:
+            chunk = os.pread(fd, rem, off)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            off += len(chunk)
+            rem -= len(chunk)
+        raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        return json.loads(raw)
 
     def __getitem__(self, index: int) -> Dict[str, np.ndarray]:
         return self._build(index)

@@ -57,6 +57,7 @@ from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 from .fs_cache import maybe_cache_env
 from .message_sequence import encode_sft_example
 from .sft_common import (
+    EpochSeededExamples,
     SftMessageFormat,
     count_image_placeholders,
     decode_pil_image,
@@ -65,6 +66,7 @@ from .sft_common import (
     sft_example_rng,
     strip_image_placeholders,
     truncate_example,
+    validate_crop_config,
     validate_sft_message_format,
 )
 
@@ -253,11 +255,17 @@ class FineVisionDatasetConfig(Config):
     max_crops: int = 8
     """Max high-res crops *per image*. Rows with several images cost a multiple of this."""
 
+    p_high_res: float = 0.0
+    """Probability that a single-image row draws up to ``high_res_max_crops`` crops."""
+
+    high_res_max_crops: int = 24
+
     max_images: int = 5
     """Max images per row (extra images are dropped, matching the stage-2 budget)."""
 
     max_sequence_length: int = 4096
     loss_token_weighting: str = "root_subsegments"
+    message_weight: Optional[float] = None
     token_ids: Molmo2TokenIds = field(default_factory=Molmo2TokenIds)
     message_format: SftMessageFormat = "qwen3"
     seed: int = 0
@@ -286,13 +294,14 @@ class VisualWebInstructDatasetConfig(FineVisionDatasetConfig):
     config_name: str = "visualwebinstruct(filtered)"
 
 
-class FineVisionDataset:
+class FineVisionDataset(EpochSeededExamples):
     """Map-style dataset yielding packed FineVision instruction examples."""
 
     content_fingerprint_version = "finevision-runtime-v1"
 
     def __init__(self, config: FineVisionDatasetConfig, tokenizer):
         validate_sft_message_format(config.message_format)
+        validate_crop_config(config.max_crops, config.p_high_res, config.high_res_max_crops)
         self.config = config
         self.tokenizer = tokenizer
 
@@ -317,7 +326,7 @@ class FineVisionDataset:
         self._warned = 0
 
     def _build_index(self) -> Optional[np.ndarray]:
-        """Row positions kept after the quality filters (``None`` when none are active)."""
+        """Row positions kept after quality filters."""
         cfg = self.config
         active = {
             column: getattr(cfg, attr)
@@ -384,9 +393,12 @@ class FineVisionDataset:
             "strict_annotations": cfg.strict_annotations,
             "skip_bad_rows": cfg.skip_bad_rows,
             "max_crops": cfg.max_crops,
+            "p_high_res": cfg.p_high_res,
+            "high_res_max_crops": cfg.high_res_max_crops,
             "max_images": cfg.max_images,
             "max_sequence_length": cfg.max_sequence_length,
             "loss_token_weighting": cfg.loss_token_weighting,
+            "message_weight": cfg.message_weight,
             "message_format": cfg.message_format,
             "seed": cfg.seed,
             "selected_rows": len(selected),
@@ -473,7 +485,7 @@ class FineVisionDataset:
             raise ValueError(f"FineVision image row {index} is not a list")
         return tuple(raw)
 
-    def _build(self, i: int, epoch: int = 0) -> Dict[str, np.ndarray]:
+    def _build(self, i: int, epoch: Optional[int] = None) -> Dict[str, np.ndarray]:
         cfg = self.config
         row = self._row(i)
         raw_images = row.get(cfg.images_column) or []
@@ -496,10 +508,13 @@ class FineVisionDataset:
             [turns],
             max_crops=cfg.max_crops,
             max_images=cfg.max_images,
+            p_high_res=cfg.p_high_res if len(pil_images) == 1 else 0.0,
+            high_res_max_crops=cfg.high_res_max_crops,
             loss_token_weighting=cfg.loss_token_weighting,
+            message_weight=cfg.message_weight,
             token_ids=cfg.token_ids,
             message_format=cfg.message_format,
-            shuffle_rng=sft_example_rng(cfg.seed, i, epoch, cfg.message_format),
+            shuffle_rng=sft_example_rng(cfg.seed, i, self.resolve_epoch(epoch), cfg.message_format),
         )
         original_length = len(seq["input_ids"]) if cfg.strict_annotations else None
         example = truncate_example(
@@ -521,7 +536,7 @@ class FineVisionDataset:
 
         See :func:`~olmo_core.data.multimodal.sft_common.get_example_with_skip`.
         """
-        return self.get(index, 0)
+        return self.get(index, self._epoch)
 
     def get(self, index: int, epoch: int = 0) -> Dict[str, np.ndarray]:
         """Build one example with epoch-aware augmentation and deterministic bad-row skips."""

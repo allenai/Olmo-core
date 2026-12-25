@@ -37,7 +37,17 @@ def test_parse_strip_and_keep():
     assert images == ["a.jpg", "b.jpg"]
     assert turns == [("How many?", "4")]
     _, kept = parse_nemotron_row(_row(["a.jpg"]), think="keep")
-    assert kept == [("How many?", "<think>\nlook\n</think>\n\n4")]
+    assert kept == [("How many?", "<think>look\n</think>\n\n4")]
+
+
+def test_parse_rejects_malformed_or_nested_think():
+    with pytest.raises(ValueError, match="malformed or unclosed"):
+        parse_nemotron_row(_row(["a.jpg"], a="<think></think>\n<think>nested</think>4"), think="keep")
+    with pytest.raises(ValueError, match="malformed or unclosed"):
+        parse_nemotron_row(_row(["a.jpg"], a="<think>unclosed trace"), think="keep")
+    # <answer> tags are stripped cleanly
+    _, kept = parse_nemotron_row(_row(["a.jpg"], a="<think>step</think><answer>7</answer>"), think="keep")
+    assert kept == [("How many?", "<think>step\n</think>\n\n7")]
 
 
 def test_parse_multi_turn():
@@ -88,3 +98,25 @@ def test_builds_examples(tmp_path, n_images):
     assert ex["images"].shape[0] >= n_images
     assert ex["loss_masks"].sum() > 0
     assert int(np.asarray(ex["token_type_ids"]).sum()) > 0
+
+
+def test_multithreaded_pread_is_race_free(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    jsonl = tmp_path / "mt.jsonl"
+    n_rows = 200
+    jsonl.write_text(
+        "\n".join(json.dumps(_row(["a.jpg"], q=f"Q{i} " + ("x" * (i % 73)), a=str(i))) for i in range(n_rows))
+        + "\n"
+    )
+    ds = NemotronVlDatasetConfig(name="mt", jsonl_path=str(jsonl), image_root=str(tmp_path)).build(None)
+
+    def worker(seed: int) -> None:
+        rng = np.random.RandomState(seed)
+        for _ in range(400):
+            idx = int(rng.randint(0, n_rows))
+            r = ds.row(idx)
+            assert r["messages"][1]["content"][0] == str(idx)
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        list(pool.map(worker, range(16)))

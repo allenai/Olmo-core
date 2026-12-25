@@ -240,7 +240,7 @@ def load_hf_dataset(path: str, split: str = "train", *, keep_columns: Optional[L
     """
     from datasets import load_dataset
 
-    from .dataset_compat import load_from_disk_compat
+    from .dataset_compat import _patch_list_feature_type, load_from_disk_compat
 
     files: List[str] = []
     if any(ch in path for ch in "*?["):
@@ -253,6 +253,7 @@ def load_hf_dataset(path: str, split: str = "train", *, keep_columns: Optional[L
             files = sorted(_glob.glob(os.path.join(path, "**", "*.parquet"), recursive=True))
 
     if files:
+        _patch_list_feature_type()
         ds = load_dataset("parquet", data_files=files, split=split)
     else:
         if any(ch in path for ch in "*?[") or path.endswith(".parquet"):

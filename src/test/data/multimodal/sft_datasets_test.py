@@ -612,3 +612,91 @@ def test_finevision_image_correspondence_filter_is_opt_in(tmp_path):
         len(FineVisionDatasetConfig(dataset_path=str(d), min_image_correspondence=4).build(tok))
         == 0
     )
+
+
+def test_format_thinking_answer_c18_conformance():
+    from olmo_core.data.multimodal.mmfinereason import format_thinking_answer
+
+    # Exact Olmo 3.5 C18 format: <think>{trace}\n</think>\n\n{answer}, <answer> tags stripped.
+    assert (
+        format_thinking_answer("<think>Step 1.\nStep 2.</think><answer>42</answer>")
+        == "<think>Step 1.\nStep 2.\n</think>\n\n42"
+    )
+    assert (
+        format_thinking_answer("  <think>\nCompute x.\n</think>\n\nThe value is 7. ")
+        == "<think>Compute x.\n</think>\n\nThe value is 7."
+    )
+    # Malformed / empty / nested think tags must return "" so the loader skips them.
+    for bad in (
+        None,
+        "",
+        "no think tags at all",
+        "<think>only trace</think>",
+        "<think></think>answer only",
+        "<think>nested <think>tag</think></think>ans",
+        "<think>trace</think>extra </think>ans",
+    ):
+        assert format_thinking_answer(bad) == "", repr(bad)
+
+
+def test_mmfinereason_think_keep_exclude_and_epoch(tmp_path):
+    from olmo_core.data.multimodal import FineVisionDatasetConfig, MMFineReasonDatasetConfig
+    from olmo_core.data.multimodal.sft_common import EpochSeededExamples
+    from olmo_core.exceptions import OLMoConfigurationError
+
+    d = tmp_path / "mmfr_think"
+    d.mkdir()
+    rows = [
+        {
+            "question": "<image>Solve 2+2.",
+            "original_answer": "4",
+            "qwen3vl_235b_thinking_response": "<think>Add 2 and 2 to get 4.</think><answer>4</answer>",
+            "image": {"bytes": _png_bytes(0), "path": None},
+            "source": "MMR1",
+            "pass_rate": 0.25,
+            "is_consistent": True,
+        },
+        {
+            "question": "<image>Excluded source row.",
+            "original_answer": "skip",
+            "qwen3vl_235b_thinking_response": "<think>Trace.</think><answer>skip</answer>",
+            "image": {"bytes": _png_bytes(2), "path": None},
+            "source": "FineVision-visualwebinstruct(filtered)",
+            "pass_rate": 0.25,
+            "is_consistent": True,
+        },
+    ]
+    cols = [
+        "question",
+        "original_answer",
+        "qwen3vl_235b_thinking_response",
+        "image",
+        "source",
+        "pass_rate",
+        "is_consistent",
+    ]
+    _write_parquet(str(d / "train-00000.parquet"), rows, cols)
+
+    tok = _FakeTokenizer()
+    ds = MMFineReasonDatasetConfig(
+        dataset_path=str(d),
+        think="keep",
+        exclude_sources=["FineVision-visualwebinstruct(filtered)"],
+        max_crops=2,
+        loss_token_weighting="none",
+        message_weight=0.5,
+    ).build(tok)
+    assert isinstance(ds, EpochSeededExamples)
+    assert len(ds) == 1
+    ds.set_epoch(3)
+    ex = ds[0]
+    # Message weight 0.5 scales every supervised token weight.
+    assert float(ex["loss_masks"][ex["loss_masks"] > 0][0]) == pytest.approx(0.5)
+    assert ex["labels"][-1] == _FakeTokenizer.eos_token_id
+
+    # high_res_max_crops validation rejects 0
+    with pytest.raises(OLMoConfigurationError):
+        MMFineReasonDatasetConfig(dataset_path=str(d), p_high_res=0.5, high_res_max_crops=0).validate()
+    with pytest.raises(OLMoConfigurationError):
+        FineVisionDatasetConfig(dataset_path=str(d), p_high_res=0.5, high_res_max_crops=0).build(tok)
+
