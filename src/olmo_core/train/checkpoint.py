@@ -354,6 +354,29 @@ class Checkpointer:
         return True
 
     @classmethod
+    def _is_incomplete_checkpoint(cls, dir: PathOrStr) -> bool:
+        """
+        Check whether a local directory contains only components from an interrupted save.
+
+        Remote directories are left untouched because their object listings do not provide the
+        same directory-only guarantee as a local filesystem.
+
+        The check assumes no other rank removes entries while it runs; :meth:`_prepare_dir` gets
+        there by making every rank finish validating before any rank clears an incomplete
+        checkpoint.
+        """
+        if is_url(dir) or cls.dir_is_checkpoint(dir):
+            return False
+        dir = normalize_path(dir)
+        # Enumerate the immediate entries directly instead of going through 'list_directory()',
+        # which drops entries that are neither files nor directories (such as dangling symlinks).
+        # Such an unexpected entry must be preserved and reported, not removed silently.
+        return all(
+            name in {"train", "model_and_optim"} and (Path(dir) / name).is_dir()
+            for name in os.listdir(dir)
+        )
+
+    @classmethod
     def find_checkpoints(
         cls, dir: PathOrStr, ephemeral: Optional[bool] = None
     ) -> Generator[Tuple[int, str], None, None]:
@@ -438,20 +461,31 @@ class Checkpointer:
         dir = normalize_path(dir)
 
         # Make sure checkpoint directory is empty.
+        clear_incomplete = False
         if self.save_overwrite:
             if get_fs_local_rank() == 0:
                 clear_directory(dir)
         elif not dir_is_empty(dir):
-            raise FileExistsError(dir)
+            if not self._is_incomplete_checkpoint(dir):
+                raise FileExistsError(dir)
+            clear_incomplete = True
 
-        # NOTE: We need a barrier here in both cases.
-        # 1. If 'self.save_overwrite' then we clear the directory, and anytime we clear a directory in
+        # NOTE: every rank has to finish validating the directory before local rank 0 clears an
+        # incomplete checkpoint left by an interrupted save. Without this barrier a rank that
+        # already enumerated the directory can stat a path that rank 0 just removed, decide the
+        # directory is not an incomplete checkpoint, and raise 'FileExistsError' while rank 0 waits
+        # at a later barrier. The barrier is also reached when the directory is empty (or when it's
+        # going to be overwritten) so that ranks with a stale view of a shared filesystem can't pair
+        # up different collectives and hang.
+        barrier()
+
+        if clear_incomplete and get_fs_local_rank() == 0:
+            clear_directory(dir)
+
+        # NOTE: we need a barrier here again in all cases. Anytime we clear a directory in
         # preparation to use it we should have a barrier right after, otherwise one rank might get
-        # ahead and write something to the directory prematurely, which then gets removed by the call
-        # to `clear_directory()`.
-        # 2. And otherwise we are checking if the directory is empty and raising an error if it's not,
-        # so we need to make sure all ranks are synchronized on that check before they can proceed
-        # to write to the directory.
+        # ahead and write something to the directory prematurely, which then gets removed by the
+        # call to `clear_directory()`.
         barrier()
 
         if ensure_exists and not is_url(dir):
