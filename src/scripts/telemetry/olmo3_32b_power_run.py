@@ -118,6 +118,7 @@ MODEL_ENV = "POWER_32B_MODEL"
 VARLEN_ENV = "POWER_32B_VARLEN"
 TP_DEGREE_ENV = "POWER_32B_TP_DEGREE"
 RESUME_ENV = "POWER_32B_RESUME"
+LOAD_PATH_ENV = "POWER_32B_LOAD_PATH"
 SIDECAR_ENV = "POWER_32B_SIDECAR"
 TUNE_MODE_ENV = "POWER_32B_TUNE_MODE"
 MIN_RUNTIME_ENV = "POWER_32B_MIN_RUNTIME"
@@ -152,6 +153,7 @@ LOSS_IMPL = os.environ.get(LOSS_IMPL_ENV, "default").strip().lower()
 PROFILER_ENABLED = False if TUNE_MODE else (os.environ.get(PROFILER_ENV, "1") != "0")
 WANDB_ENABLED = False if TUNE_MODE else (os.environ.get(WANDB_ENV, "0") != "0")
 RESUME_ENABLED = os.environ.get(RESUME_ENV, "0") == "1"
+LOAD_PATH = (os.environ.get(LOAD_PATH_ENV) or "").strip() or None
 SIDECAR_ENABLED = False if TUNE_MODE else (os.environ.get(SIDECAR_ENV, "1") != "0")
 MIN_RUNTIME = os.environ.get(MIN_RUNTIME_ENV, "30m" if TUNE_MODE else "2h")
 
@@ -386,16 +388,31 @@ def build_data_components(common: CommonComponents) -> DataComponents:
 def build_trainer_config(common: CommonComponents) -> TrainerConfig:
     cancel_check_interval = 10
     run_dir = f"{OUTPUT_ROOT}/runs/{common.run_name}"
+    if RESUME_ENABLED:
+        load_path = None
+        load_strategy = LoadStrategy.if_available
+        load_trainer_state = True
+        load_optim_state = True
+    elif LOAD_PATH is not None:
+        load_path = LOAD_PATH
+        load_strategy = LoadStrategy.always
+        load_trainer_state = False
+        load_optim_state = False
+    else:
+        load_path = None
+        load_strategy = LoadStrategy.never
+        load_trainer_state = False
+        load_optim_state = False
 
     trainer = (
         TrainerConfig(
             save_folder=f"{run_dir}/checkpoints",
-            work_dir=f"{run_dir}/work",
+            work_dir=f"/tmp/olmo-tune-{common.run_name}/work" if TUNE_MODE else f"{run_dir}/work",
             save_overwrite=True,
-            load_path=None,
-            load_strategy=LoadStrategy.if_available if RESUME_ENABLED else LoadStrategy.never,
-            load_trainer_state=RESUME_ENABLED,
-            load_optim_state=RESUME_ENABLED,
+            load_path=load_path,
+            load_strategy=load_strategy,
+            load_trainer_state=load_trainer_state,
+            load_optim_state=load_optim_state,
             no_checkpoints=False,
             metrics_collect_interval=10,
             cancel_check_interval=cancel_check_interval,
@@ -408,6 +425,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
                 ephemeral_save_interval=None,
                 save_async=SAVE_ASYNC,
                 pre_train_checkpoint=False,
+                max_checkpoints=1,
                 enabled=not NO_CHECKPOINTS,
             ),
         )
@@ -485,6 +503,8 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             "eval_interval": EVAL_INTERVAL,
             "eval_batches": EVAL_BATCHES if EVAL_INTERVAL > 0 else 0,
             "no_checkpoints": NO_CHECKPOINTS,
+            "load_path": LOAD_PATH,
+            "pretrained_init": bool(LOAD_PATH),
             "beaker_image": BEAKER_IMAGE,
         }
         trainer = trainer.with_callback(
@@ -577,6 +597,8 @@ def finalize_config(config: ExperimentConfig):
         (VARLEN_ENV, VARLEN_MODE),
         (TP_DEGREE_ENV, str(TP_DEGREE)),
         (RESUME_ENV, "1" if RESUME_ENABLED else "0"),
+        (LOAD_PATH_ENV, LOAD_PATH or ""),
+        ("POWER_TELEMETRY_CLEANUP_CKPTS", os.environ.get("POWER_TELEMETRY_CLEANUP_CKPTS", "1")),
         (SIDECAR_ENV, "1" if SIDECAR_ENABLED else "0"),
         (TUNE_MODE_ENV, "1" if TUNE_MODE else "0"),
         (MIN_RUNTIME_ENV, MIN_RUNTIME),
