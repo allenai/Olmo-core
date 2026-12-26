@@ -14,7 +14,10 @@ Parity tests for native **Muse Glimmer**
    teacher-forced logits over HF's greedy continuation of an image prompt, our cached greedy
    decode against HF's, and bf16 batched decode throughput.
 
-Needs transformers with Muse Glimmer (5.15+).
+Needs transformers with Muse Glimmer (5.15+). The HF-parity tests (1 and 3) need 5.24+: before
+5.24, HF's vision tower read the interpolated position table transposed (patch ``(h, w)`` at
+``(h, w)`` instead of ``(w, h)`` as the reference ``grid_sample`` code does), so its vision features
+differ from the checkpoint's reference implementation, which this port follows.
 """
 
 import os
@@ -23,6 +26,7 @@ import time
 
 import pytest
 import torch
+from packaging.version import Version
 
 from olmo_core.testing.utils import requires_gpu
 
@@ -42,6 +46,10 @@ def _has_muse_glimmer() -> bool:
 
 requires_muse_glimmer = pytest.mark.skipif(
     not _has_muse_glimmer(), reason="transformers without Muse Glimmer"
+)
+requires_fixed_hf_muse_vision = pytest.mark.skipif(
+    Version(transformers.__version__) < Version("5.24.0"),
+    reason="HF Muse Glimmer before 5.24 reads the vision position table transposed",
 )
 
 
@@ -145,6 +153,7 @@ def _image_prompt(device: torch.device, n_text: int = 30):
 
 
 @requires_muse_glimmer
+@requires_fixed_hf_muse_vision
 def test_muse_glimmer_vl_tiny_logit_parity():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     hf, model = _tiny(device)
@@ -237,6 +246,7 @@ EOS_IDS = (200001, 200008)
 
 @requires_gpu
 @requires_muse_glimmer
+@requires_fixed_hf_muse_vision
 def test_muse_glimmer_30b_parity():
     """
     fp32: vision features vs HF; HF's greedy continuation teacher-forced through both models
