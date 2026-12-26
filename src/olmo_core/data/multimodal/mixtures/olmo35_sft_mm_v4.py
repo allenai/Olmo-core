@@ -381,7 +381,7 @@ MEAN_LOSS_WEIGHTS: Dict[str, float] = {
 """Mean summed loss weight per example, same probes and coverage as :data:`MEAN_TOKENS`."""
 
 
-VARIANTS: Tuple[str, ...] = ("base", "hires", "hires_all", "ratio", "n1", "n4", "n3", "n2", "n5")
+VARIANTS: Tuple[str, ...] = ("base", "hires", "hires_all", "ratio", "n1", "n4", "n3", "n2", "n5", "n2b", "n5b")
 """Variants of the v4 mixture. ``base`` is H306's v4; ``hires`` (H309) draws 30% of the examples
 of :data:`DOC_OCR_HIGH_RES` at up to :data:`HIGH_RES_MAX_CROPS` crops, at the same token shares;
 ``hires_all`` (H312) draws 30% of the examples of :data:`ALL_HIGH_RES` the same way; ``ratio``
@@ -568,6 +568,10 @@ NEMOTRON_SOURCES: Dict[str, Dict[str, Any]] = {
     # nemotron-vl/rebuild_scripts/h317_captions.py).
     "nemotron_openimages_cap": dict(image_root="images/openimages"),
     "nemotron_cc3m_cap": dict(image_root="images/cc3m"),
+    # H314/H317 option B: the same rendered-page rows filtered on non-blank md5 hits only (dHash ignored on pages).
+    "nemotron_ccpdf_multipage_md5": dict(image_root="images/ccpdf_multipage", max_crops=1, max_images=64),
+    "nemotron_longdoc_arxiv_md5": dict(image_root="images/arxiv", max_crops=1, max_images=64),
+    "nemotron_longdoc_ccpdf_md5": dict(image_root="images/ccpdf_long", max_crops=1, max_images=64),
 }
 """The Nemotron VL subsets H313 adds, with where their images live."""
 
@@ -617,6 +621,16 @@ def _n5_shares() -> Dict[str, float]:
 
 
 NEMOTRON_VARIANT_SHARES["n5"] = _n5_shares()
+
+
+def _option_b(shares: Dict[str, float]) -> Dict[str, float]:
+    """Option B of H314/H317: the rendered-page sources swapped for their md5-only-filtered rows, same shares."""
+    swap = ("nemotron_ccpdf_multipage", "nemotron_longdoc_arxiv", "nemotron_longdoc_ccpdf")
+    return {(f"{k}_md5" if k in swap else k): v for k, v in shares.items()}
+
+
+NEMOTRON_VARIANT_SHARES["n2b"] = _option_b(NEMOTRON_VARIANT_SHARES["n2"])
+NEMOTRON_VARIANT_SHARES["n5b"] = _option_b(NEMOTRON_VARIANT_SHARES["n5"])
 """Percent of the image tokens each added Nemotron source takes; v4's shares are scaled to fill the rest."""
 
 _NEMOTRON_MEAN_TOKENS: Dict[str, float] = {
@@ -638,6 +652,10 @@ _NEMOTRON_MEAN_TOKENS: Dict[str, float] = {
     "nemotron_longdoc_ccpdf": 8156.71875,
     "nemotron_openimages_cap": 1632.9453125,
     "nemotron_cc3m_cap": 1193.828125,
+    # Option B rows (probe 2026-12-26, nemotron-vl/probe/n2b).
+    "nemotron_ccpdf_multipage_md5": 5236.453125,
+    "nemotron_longdoc_arxiv_md5": 9884.578125,
+    "nemotron_longdoc_ccpdf_md5": 11402.5703125,
 }
 """Mean tokens per example of the Nemotron sources (H313 probe)."""
 
@@ -659,6 +677,9 @@ _NEMOTRON_MEAN_LOSS_WEIGHTS: Dict[str, float] = {
     "nemotron_longdoc_ccpdf": 65.59375,
     "nemotron_openimages_cap": 497.3671875,
     "nemotron_cc3m_cap": 280.7421875,
+    "nemotron_ccpdf_multipage_md5": 58.078125,
+    "nemotron_longdoc_arxiv_md5": 44.578125,
+    "nemotron_longdoc_ccpdf_md5": 146.21875,
 }
 """Mean summed loss weight per example of the Nemotron sources (H313 probe)."""
 
