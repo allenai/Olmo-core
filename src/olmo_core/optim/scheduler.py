@@ -604,7 +604,7 @@ class CosWithWarmupAndLinearDecay(CosWithWarmup):
         else:
             decay = self.decay
 
-        if current >= t_max - decay:
+        if decay > 0 and current >= t_max - decay:
             final_cosine_lr = super().get_lr(initial_lr, t_max - decay, t_max)
             return _linear_decay(final_cosine_lr, t_max - current, decay, self.decay_min_lr)
 
