@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 from torch.optim.optimizer import Optimizer
 
+from ..distributed.utils import distribute_like, get_local_tensor
 from .config import OptimConfig
 from .skip_step_optimizer import SkipStepOptimizer
 
@@ -23,17 +24,38 @@ def lion_step(
 
     beta1, beta2 = betas
 
+    p_local = get_local_tensor(p)
+    grad_local = get_local_tensor(distribute_like(p, p.grad))
+    exp_avg_local = get_local_tensor(distribute_like(p, exp_avg))
+
+    # Zero out gradients when skipping the step (step_factor == 0) so NaN/Inf gradients
+    # cannot poison parameters or momentum buffers via 0.0 * NaN/Inf = NaN, without
+    # triggering a host-device sync.
+    skip = step_factor == 0
+    if grad_local.is_sparse:
+        grad_coalesced = grad_local.coalesce()
+        values = grad_coalesced.values()
+        masked_values = torch.where(skip, torch.zeros_like(values), values)
+        grad = torch.sparse_coo_tensor(
+            grad_coalesced.indices(),
+            masked_values,
+            size=grad_coalesced.size(),
+            dtype=grad_coalesced.dtype,
+            device=grad_coalesced.device,
+        )
+    else:
+        grad = torch.where(skip, torch.zeros_like(grad_local), grad_local)
+
     # Perform step weight decay
-    p.data.mul_(1 - step_factor * (lr * weight_decay))
+    p_local.mul_(1 - step_factor * (lr * weight_decay))
 
     # Weight update
-    update = exp_avg * beta1 + p.grad * (1 - beta1)
-    update.mul_(step_factor)
-    signed_update = torch.sign(update)
-    p.add_(signed_update, alpha=-lr)
+    update = exp_avg_local * beta1 + grad * (1 - beta1)
+    signed_update = torch.where(skip, torch.zeros_like(update), torch.sign(update))
+    p_local.add_(signed_update, alpha=-lr)
 
     # Decay the momentum running average coefficient
-    exp_avg.mul_(1 - step_factor * (1 - beta2)).add_(step_factor * p.grad, alpha=1 - beta2)
+    exp_avg_local.mul_(1 - step_factor * (1 - beta2)).add_(grad, alpha=1 - beta2)
 
 
 class Lion(Optimizer):
