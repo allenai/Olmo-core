@@ -86,6 +86,7 @@ from olmo_core.train.train_module import (
 )
 
 NUM_NODES_ENV = "SFT_PACKED_NUM_NODES"
+GPUS_PER_NODE_ENV = "SFT_PACKED_GPUS_PER_NODE"
 MAX_STEPS_ENV = "SFT_PACKED_MAX_STEPS"
 SAVE_INTERVAL_ENV = "SFT_PACKED_SAVE_INTERVAL"
 SAVE_ASYNC_ENV = "SFT_PACKED_SAVE_ASYNC"
@@ -121,6 +122,7 @@ DEFAULT_OLMO3_SFT_DATA_DIR = (
 
 TUNE_MODE = os.environ.get(TUNE_MODE_ENV, "0") == "1"
 NUM_NODES = int(os.environ.get(NUM_NODES_ENV, "4"))
+GPUS_PER_NODE = int(os.environ.get(GPUS_PER_NODE_ENV, "8"))
 SEQUENCE_LENGTH = int(os.environ.get(SEQ_LEN_ENV, "32768"))
 DOC_MASK = os.environ.get(DOC_MASK_ENV, "1") == "1"
 
@@ -129,7 +131,7 @@ LOAD_PATH = None if _raw_load.lower() in ("", "0", "none", "null", "false", "ran
 PRETRAINED_INIT = LOAD_PATH is not None
 DATA_DIR = os.environ.get(DATA_DIR_ENV, DEFAULT_OLMO3_SFT_DATA_DIR).strip()
 
-DP_WORLD_SIZE = NUM_NODES * 8
+DP_WORLD_SIZE = NUM_NODES * GPUS_PER_NODE
 SHARD_DEGREE = int(os.environ.get(SHARD_DEGREE_ENV, str(min(32, DP_WORLD_SIZE))))
 RANK_MB_SEQS = int(os.environ.get(RANK_MB_SEQS_ENV, "1"))
 GLOBAL_BATCH_SEQS = int(os.environ.get(GLOBAL_BATCH_SEQS_ENV, str(DP_WORLD_SIZE * RANK_MB_SEQS)))
@@ -433,6 +435,8 @@ def finalize_config(config: ExperimentConfig):
     config.launch.launch_timeout = None
     config.launch.shared_memory = "64GiB"
     config.launch.allow_dirty = True
+    if GPUS_PER_NODE != 8:
+        config.launch.num_gpus = GPUS_PER_NODE
     user = get_beaker_username()
     if user is not None:
         upper, lower = f"{user.upper()}_", f"{user.lower()}_"
@@ -457,6 +461,7 @@ def finalize_config(config: ExperimentConfig):
         (CLEANUP_CKPTS_ENV, os.environ.get(CLEANUP_CKPTS_ENV, "1")),
         ("POWER_SKIP_FINAL_CKPT", os.environ.get("POWER_SKIP_FINAL_CKPT", "1")),
         (NUM_NODES_ENV, str(NUM_NODES)),
+        (GPUS_PER_NODE_ENV, str(GPUS_PER_NODE)),
         (MAX_STEPS_ENV, str(MAX_STEPS)),
         (SAVE_INTERVAL_ENV, str(SAVE_INTERVAL)),
         (SAVE_ASYNC_ENV, "1" if SAVE_ASYNC else "0"),

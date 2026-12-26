@@ -126,6 +126,8 @@ DATA_DIR_ENV = "QWEN_MOE_DATA_DIR"
 SEQ_LEN_ENV = "QWEN_MOE_SEQ_LEN"
 DOC_MASK_ENV = "QWEN_MOE_DOC_MASK"
 NUM_NODES_ENV = "QWEN_MOE_NUM_NODES"
+GPUS_PER_NODE_ENV = "QWEN_MOE_GPUS_PER_NODE"
+EP_DIM_ENV = "QWEN_MOE_EP_DIM"
 MAX_STEPS_ENV = "QWEN_MOE_MAX_STEPS"
 SAVE_INTERVAL_ENV = "QWEN_MOE_SAVE_INTERVAL"
 NO_CHECKPOINTS_ENV = "QWEN_MOE_NO_CHECKPOINTS"
@@ -221,6 +223,8 @@ PRETRAINED_INIT = bool(HF_PATH)
 
 TUNE_MODE = os.environ.get(TUNE_MODE_ENV, "0") == "1"
 NUM_NODES = int(os.environ.get(NUM_NODES_ENV, str(CFG["default_nodes"])))
+GPUS_PER_NODE = int(os.environ.get(GPUS_PER_NODE_ENV, "8"))
+EP_DIM = int(os.environ.get(EP_DIM_ENV, str(min(CFG["ep_dim"], GPUS_PER_NODE))))
 SEQUENCE_LENGTH = int(
     os.environ.get(SEQ_LEN_ENV, "32768" if WORKLOAD == "sft" else "8192")
 )
@@ -238,7 +242,7 @@ if DOC_MASK and MICRO_BSZ != 1:
         f"GatedDeltaNet intra-document masking (DOC_MASK=1) requires {MICRO_BSZ_ENV}=1, got {MICRO_BSZ}"
     )
 
-DP_WORLD_SIZE = (NUM_NODES * 8) // CFG["pp_dim"]
+DP_WORLD_SIZE = (NUM_NODES * GPUS_PER_NODE) // CFG["pp_dim"]
 DEFAULT_GB_SEQS = 32 if WORKLOAD == "sft" else 512
 if os.environ.get(GLOBAL_BATCH_SEQS_ENV):
     GLOBAL_BATCH_SEQS = int(os.environ[GLOBAL_BATCH_SEQS_ENV])
@@ -350,7 +354,7 @@ class PretrainedMoEVerifyCallback(Callback):
 def build_model_config(common: CommonComponents) -> OLMoDDPModelConfig:
     del common
     ep_path_enum = ExpertParallelPath(EP_PATH)
-    rowwise_nblocks = 256 if CFG["ep_dim"] <= 8 else 64
+    rowwise_nblocks = 256 if EP_DIM <= 8 else 64
     ep_cfg = (
         ExpertParallelConfig(
             path=ep_path_enum,
@@ -461,7 +465,7 @@ def build_train_module_config(common: CommonComponents) -> OLMoDDPTrainModuleCon
             reduce_grads_in_fp32=True,
             accumulate_grads_in_fp32=True,
         ),
-        ep_config=TransformerExpertParallelConfig(degree=CFG["ep_dim"]),
+        ep_config=TransformerExpertParallelConfig(degree=EP_DIM),
         pp_config=pp_cfg,
         float8_config=None,
         z_loss_multiplier=1e-5 if WORKLOAD == "sft" else 1e-4,
@@ -637,6 +641,8 @@ def finalize_config(config: ExperimentConfig):
     config.launch.launch_timeout = None
     config.launch.shared_memory = "64GiB"
     config.launch.allow_dirty = True
+    if GPUS_PER_NODE != 8:
+        config.launch.num_gpus = GPUS_PER_NODE
     user = get_beaker_username()
     if user is not None:
         upper, lower = f"{user.upper()}_", f"{user.lower()}_"
@@ -667,6 +673,8 @@ def finalize_config(config: ExperimentConfig):
         (SEQ_LEN_ENV, str(SEQUENCE_LENGTH)),
         (DOC_MASK_ENV, "1" if DOC_MASK else "0"),
         (NUM_NODES_ENV, str(NUM_NODES)),
+        (GPUS_PER_NODE_ENV, str(GPUS_PER_NODE)),
+        (EP_DIM_ENV, str(EP_DIM)),
         (MAX_STEPS_ENV, str(MAX_STEPS)),
         (SAVE_INTERVAL_ENV, str(SAVE_INTERVAL)),
         (NO_CHECKPOINTS_ENV, "1" if NO_CHECKPOINTS else "0"),
@@ -696,7 +704,7 @@ def finalize_config(config: ExperimentConfig):
                 ("OLMO_USE_OWN_SYMM_MEM", "1"),
             ]
         )
-        if CFG["ep_dim"] <= 8:
+        if EP_DIM <= 8:
             env_pairs.append(("NVSHMEM_REMOTE_TRANSPORT", "none"))
     for k, v in env_pairs:
         env[k] = BeakerEnvVar(name=k, value=v)
