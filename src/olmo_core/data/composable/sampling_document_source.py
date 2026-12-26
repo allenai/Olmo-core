@@ -2,10 +2,9 @@ import dataclasses
 import functools as ft
 import hashlib
 import logging
-import typing
 import warnings
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Sequence
+from typing import Iterable, List, Optional
 
 import numpy as np
 
@@ -20,6 +19,7 @@ from .token_source import (
     DocumentSource,
     DocumentSourceConfig,
     TokenRange,
+    _concat_token_chunks,
 )
 from .utils import SEED_NOT_SET, as_ndarray, resolve_seed
 
@@ -234,7 +234,7 @@ class SamplingDocumentSource(DocumentSource):
 
         # Finally, we iterate over the OG document offsets and load the corresponding ranges.
         document_input_ids: List[np.ndarray] = []
-        document_label_masks: List[np.ndarray] = []
+        document_label_masks: List[Optional[np.ndarray]] = []
         tokens_remaining = end_idx - start_idx
         for doc_idx, (doc_start, doc_end) in enumerate(og_doc_offsets):
             if doc_idx == 0:
@@ -244,17 +244,14 @@ class SamplingDocumentSource(DocumentSource):
                 int(doc_start), min(int(doc_end), doc_start + tokens_remaining)
             )
             document_input_ids.append(as_ndarray(token_rng["input_ids"]))
-            if "label_mask" in token_rng:
-                document_label_masks.append(as_ndarray(token_rng["label_mask"]))
+            document_label_masks.append(
+                as_ndarray(token_rng["label_mask"]) if "label_mask" in token_rng else None
+            )
 
             tokens_remaining -= document_input_ids[-1].size
 
         # Combine token IDs and maybe label masks for each document.
-        input_ids = np.concatenate(document_input_ids)
-        out: TokenRange = {"input_ids": typing.cast(Sequence[int], input_ids)}
-        if document_label_masks:
-            out["label_mask"] = typing.cast(Sequence[bool], np.concatenate(document_label_masks))
-        return out
+        return _concat_token_chunks(document_input_ids, document_label_masks)
 
     def get_document_offsets(self) -> Iterable[tuple[int, int]]:
         cu_doc_lens = np.memmap(self._sampled_cu_document_lens_path, mode="r", dtype=np.uint64)

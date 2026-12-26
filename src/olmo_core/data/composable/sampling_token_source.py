@@ -2,10 +2,9 @@ import dataclasses
 import functools as ft
 import hashlib
 import logging
-import typing
 from collections import deque
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 
@@ -13,7 +12,12 @@ from olmo_core.aliases import PathOrStr
 from olmo_core.exceptions import OLMoConfigurationError
 
 from ..utils import get_rng
-from .token_source import TokenRange, TokenSource, TokenSourceConfig
+from .token_source import (
+    TokenRange,
+    TokenSource,
+    TokenSourceConfig,
+    _concat_token_chunks,
+)
 from .utils import SEED_NOT_SET, as_ndarray, resolve_seed
 
 log = logging.getLogger(__name__)
@@ -166,7 +170,7 @@ class SamplingTokenSource(TokenSource):
         start_idx, end_idx = self.validate_indices(start_idx, end_idx)
 
         token_chunks: List[np.ndarray] = []
-        mask_chunks: List[np.ndarray] = []
+        mask_chunks: List[Optional[np.ndarray]] = []
         source_start_offset = 0
         for source in self.sources:
             source_end_offset = source_start_offset + len(source)
@@ -177,8 +181,9 @@ class SamplingTokenSource(TokenSource):
                     min(end_idx - source_start_offset, len(source)),
                 )
                 token_chunks.append(as_ndarray(token_rng["input_ids"]))
-                if "label_mask" in token_rng:
-                    mask_chunks.append(as_ndarray(token_rng["label_mask"]))
+                mask_chunks.append(
+                    as_ndarray(token_rng["label_mask"]) if "label_mask" in token_rng else None
+                )
 
                 if end_idx <= source_end_offset:
                     break
@@ -187,11 +192,7 @@ class SamplingTokenSource(TokenSource):
 
             source_start_offset = source_end_offset
 
-        input_ids = np.concatenate(token_chunks)
-        out: TokenRange = {"input_ids": typing.cast(Sequence[int], input_ids)}
-        if mask_chunks:
-            out["label_mask"] = typing.cast(Sequence[bool], np.concatenate(mask_chunks))
-        return out
+        return _concat_token_chunks(token_chunks, mask_chunks)
 
     def children(self):
         return self._og_sources
