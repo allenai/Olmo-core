@@ -814,3 +814,40 @@ def test_linear_decay_schedulers_clamp_past_t_max():
         tensor_lr = scheduler.get_lr(torch.tensor(initial_lr), t_max + 500, t_max)
         assert isinstance(tensor_lr, torch.Tensor)
         assert tensor_lr.item() == pytest.approx(decay_min_lr)
+
+
+def test_cos_with_warmup_and_linear_decay_zero_decay():
+    initial_lr = 10.0
+
+    # decay_fraction rounds to 0 under configured self.t_max even though caller t_max is larger.
+    short_horizon = CosWithWarmupAndLinearDecay(
+        warmup=1,
+        t_max=4,
+        alpha_f=0.2,
+        decay_fraction=0.1,
+    )
+    assert short_horizon.get_lr(initial_lr, 4, 100) == pytest.approx(2.0)
+    assert short_horizon.get_lr(initial_lr, 5, 100) == pytest.approx(2.0)
+    tensor_lr = short_horizon.get_lr(torch.tensor(initial_lr), 5, 100)
+    assert isinstance(tensor_lr, torch.Tensor)
+    assert tensor_lr.item() == pytest.approx(2.0)
+
+    small_fraction = CosWithWarmupAndLinearDecay(
+        warmup=100,
+        t_max=1_000,
+        alpha_f=0.2,
+        decay_fraction=0.0001,
+    )
+    assert small_fraction.get_lr(initial_lr, 1_000, 10_000) == pytest.approx(2.0)
+    assert small_fraction.get_lr(initial_lr, 1_200, 10_000) == pytest.approx(2.0)
+
+    # Explicit decay=0 should also fall back to the cosine schedule without dividing by zero.
+    explicit_zero = CosWithWarmupAndLinearDecay(
+        warmup=10,
+        t_max=100,
+        alpha_f=0.2,
+        decay=0,
+        decay_fraction=None,
+    )
+    assert explicit_zero.get_lr(initial_lr, 100, 500) == pytest.approx(2.0)
+    assert explicit_zero.get_lr(initial_lr, 150, 500) == pytest.approx(2.0)
