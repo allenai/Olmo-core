@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added native Qwen3.5/3.6/3.8/Qwen4, Gemma 4, Molmo2-O-7B, Nemotron 3 Nano Omni, Muse-Glimmer-1.5, Inkling-2-Mini, MiniCPM-V 4.7 and Mistral Small 4 vision-language models with Hugging Face checkpoint loaders and batched, cached decoding for evaluation.
 - Added the stage-1 v7 visual data for mixed mid-training (Nemotron-Image-Training caption and reasoning sources, MolmoPoint-GUISyn, PixMo-Points halved, per-source passes over the 256K hero) and an opt-in skip of optimizer steps with a non-finite gradient norm in the multimodal optimizer.
 - Multimodal tokenizers are now loaded exactly as `tokenizer.json` defines them (`olmo_core.nn.hf.tokenizer`), and the stage-1 visual calibration was recomputed for it.
 - Added OLMo 3.5 vision alignment as a multimodal-only layer over `OLMoDDPModel`: `MultimodalOLMoDDPModel` and `MultimodalOLMoDDPTrainModule` (with inert OLMoDDP hooks), the multimodal optimizer and callbacks, `PretrainingReplay` and perception data sources, the multi-phase alignment pipeline (`olmo_core.internal.vision_alignment*`, `src/scripts/train/Vision-Align.py`), and the OLMoDDP export script.

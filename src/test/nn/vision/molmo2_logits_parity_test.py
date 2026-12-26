@@ -85,21 +85,10 @@ def test_molmo2_lm_forward_parity(model_id: str):
     """HF text transformer and ours produce the same last-token logits given
     the same ``inputs_embeds`` (no images, pure LM block + head parity).
 
-    .. note::
-        Molmo2-O-7B uses per-layer YaRN attention scaling
-        (``attention_factor ≈ 1.208``) on 24 of its 32 LM layers.
-        :class:`MultimodalLM` applies a single global RoPE config
-        and does not support per-layer attention factors, so the logit
-        magnitudes for O-7B differ from HF's reference.  The test is skipped
-        for O-7B until per-layer YaRN is implemented.
+    Molmo2-O-7B exercises the per-layer YaRN (``rope_scaling_layers``) overrides.
     """
     if not _hf_cache_has(model_id):
         pytest.skip(f"{model_id} not in HF cache")
-    if "O-7B" in model_id:
-        pytest.skip(
-            f"{model_id} uses per-layer YaRN attention scaling which is not "
-            f"yet implemented in MultimodalLM; logit parity skipped."
-        )
 
     device = torch.device("cuda")
     dtype = torch.bfloat16
@@ -146,22 +135,9 @@ def test_molmo2_lm_forward_parity(model_id: str):
 def test_molmo2_full_pipeline_logit_parity(model_id: str):
     """End-to-end: same random pre-patchified image + same prompt token IDs
     feeding both HF Molmo2 and ours; assert the last-token logits match.
-
-    .. note::
-        Molmo2-O-7B uses per-layer YaRN attention scaling
-        (``attention_factor ≈ 1.208``) on 24 of its 32 LM layers.
-        :class:`MultimodalLM` applies a single global RoPE config
-        and does not support per-layer attention factors, so full-pipeline
-        argmax may diverge for O-7B.  The test is skipped for O-7B until
-        per-layer YaRN is implemented.
     """
     if not _hf_cache_has(model_id):
         pytest.skip(f"{model_id} not in HF cache")
-    if "O-7B" in model_id:
-        pytest.skip(
-            f"{model_id} uses per-layer YaRN attention scaling which is not "
-            f"yet implemented in MultimodalLM; full-pipeline parity skipped."
-        )
 
     device = torch.device("cuda")
     dtype = torch.bfloat16

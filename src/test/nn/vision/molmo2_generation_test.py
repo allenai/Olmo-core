@@ -40,6 +40,7 @@ from olmo_core.nn.vision.molmo2_tokens import (
 from olmo_core.nn.vision.molmo2_tokens import (
     LOW_RES_IM_START_ID as _LOW_RES_IM_START_ID,
 )
+from olmo_core.nn.vision.molmo2_tokens import Molmo2TokenIds
 from olmo_core.testing import requires_gpu
 
 from ._molmo2_common import _hf_cache_has, _load_hf  # noqa: F401
@@ -428,3 +429,196 @@ def test_molmo2_image_bidirectional_attention_parity():
         f"causal logits match HF as well as bidirectional (causal={causal_diff:.3e}, "
         f"bidir={bidir_diff:.3e}); test no longer pins the bidirectional gap"
     )
+
+
+# ─────────────── real-image prompt parity (multi-crop, any vocab) ───────────
+
+_PARITY_VARIANTS = ["allenai/Molmo2-4B", "allenai/Molmo2-O-7B"]
+_N_GREEDY = 40
+
+
+def _token_ids_from_hf(hf_config, tok) -> Molmo2TokenIds:
+    """The checkpoint's own image-token IDs (OLMo3 vocab for O-7B, Qwen for 4B/8B)."""
+    return Molmo2TokenIds(
+        im_start_id=hf_config.image_start_token_id,
+        im_end_id=hf_config.image_end_token_id,
+        im_patch_id=hf_config.image_patch_id,
+        im_col_id=hf_config.image_col_id,
+        low_res_im_start_id=hf_config.low_res_image_start_token_id,
+        image_placeholder_id=tok.convert_tokens_to_ids("<|image|>"),
+        im_end_turn_id=tok.convert_tokens_to_ids("<|im_end|>"),
+    )
+
+
+def _scene_image() -> Image.Image:
+    """A 640x480 scene with a few coloured shapes and a word, so the crops differ."""
+    from PIL import ImageDraw
+
+    img = Image.new("RGB", (640, 480), "white")
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((40, 60, 240, 260), fill=(220, 30, 30))
+    draw.rectangle((330, 90, 590, 250), fill=(30, 60, 210))
+    draw.polygon([(120, 440), (260, 300), (400, 440)], fill=(30, 170, 60))
+    draw.text((450, 380), "OLMo", fill=(0, 0, 0))
+    return img
+
+
+def _greedy_with_types(model_fn, input_ids, token_type_ids, n_tokens: int):
+    """Greedy decode without a KV cache; generated tokens are text (type 0).
+
+    :returns: ``(tokens, top-2 margins of each step's logits)``.
+    """
+    ids, types = input_ids, token_type_ids
+    tokens, margins = [], []
+    with torch.inference_mode():
+        for _ in range(n_tokens):
+            logits = model_fn(ids, types)[0, -1].float()
+            top2 = logits.topk(2)
+            tokens.append(int(top2.indices[0]))
+            margins.append(float(top2.values[0] - top2.values[1]))
+            nxt = torch.tensor([[tokens[-1]]], device=ids.device)
+            ids = torch.cat([ids, nxt], dim=1)
+            types = torch.cat([types, torch.zeros_like(nxt)], dim=1)
+    return tokens, margins
+
+
+@requires_gpu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("model_id", _PARITY_VARIANTS)
+def test_molmo2_image_prompt_parity(model_id: str, dtype: torch.dtype):
+    """Real checkpoint, multi-crop image prompt with the checkpoint's own token IDs.
+
+    Checks, against HF ``Molmo2ForConditionalGeneration``:
+
+    1. the pooled, projected image features (vision encoder + connector),
+    2. the next-token logits after the prompt (bidirectional image attention), and
+    3. a :data:`_N_GREEDY`-token greedy generation.
+
+    fp32 must agree token for token. bf16 must agree up to the first step whose HF top-2
+    margin is a near-tie (< 0.25), and on at least the first 8 tokens.
+    """
+    if not _hf_cache_has(model_id):
+        pytest.skip(f"{model_id} not in HF cache")
+
+    from transformers import AutoTokenizer
+
+    from olmo_core.nn.vision.molmo2_image_processor import preprocess_image_molmo2
+    from olmo_core.nn.vision.molmo2_tokens import build_image_token_ids
+
+    device = torch.device("cuda")
+    hf = _load_hf(model_id)
+    tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True, local_files_only=True)
+    token_ids = _token_ids_from_hf(hf.config, tok)
+
+    cfg = molmo2_config_from_hf_config(hf.config)
+    ours = MultimodalLM(cfg, init_device="meta")
+    ours.to_empty(device=torch.device("cpu"))
+    ours.load_state_dict(molmo2_hf_state_dict_to_multimodal_lm(hf.state_dict(), cfg), strict=False)
+    retie_word_embeddings(ours)
+    hf = hf.to(device=device, dtype=dtype).eval()
+    ours = ours.to(device=device, dtype=dtype).eval()
+
+    images, pooling, grid = preprocess_image_molmo2(
+        _scene_image(), dtype, device, max_crops=8, is_training=False
+    )
+    n_crops, n_patches = images.shape[1], images.shape[2]
+    patch = cfg.vision.image_patch_size
+    # Ours is channel-first (c, kh, kw) per patch; HF is spatial-first (kh, kw, c).
+    pixel_values_hf = (
+        images[0].reshape(n_crops, n_patches, 3, patch, patch).permute(0, 1, 3, 4, 2)
+    ).reshape(n_crops, n_patches, -1)
+    resized_h, resized_w, high_h, high_w = (int(g) for g in grid)
+    image_tokens = build_image_token_ids(resized_h, resized_w, high_h, high_w, token_ids=token_ids)
+
+    text = tok.apply_chat_template(
+        [{"role": "user", "content": "<|image|>Describe this image."}],
+        tokenize=False,
+        add_generation_prompt=True,
+    )
+    ids = tok.encode(text, add_special_tokens=False)
+    at = ids.index(token_ids.image_placeholder_id)
+    input_ids = torch.tensor([ids[:at] + image_tokens + ids[at + 1 :]], device=device)
+    token_type_ids = torch.isin(
+        input_ids, torch.tensor(sorted(token_ids.image_token_ids), device=device)
+    ).long()
+    n_pooled = int((input_ids == hf.config.image_patch_id).sum())
+    assert n_pooled == pooling.shape[1]
+    print(
+        f"[parity] {model_id} {dtype}: {n_crops} crops, {n_pooled} image tokens, "
+        f"prompt length {input_ids.shape[1]}"
+    )
+
+    # 1. Image features.
+    with torch.inference_mode():
+        hf_feats = hf.model.vision_backbone(pixel_values_hf.unsqueeze(0), pooling).float()
+        our_feats = ours._encode_images(images, pooling)[0][(pooling[0] >= 0).any(-1)].float()
+    feat_diff = (hf_feats - our_feats).abs().max().item()
+    feat_rel = feat_diff / hf_feats.abs().max().item()
+    print(
+        f"[parity] {model_id} {dtype}: image features max|diff|={feat_diff:.3e} rel={feat_rel:.3e}"
+    )
+
+    hf_kwargs = dict(
+        pixel_values=pixel_values_hf,
+        image_token_pooling=pooling[0],
+        image_grids=torch.tensor([[int(g) for g in grid]], device=device),
+        image_num_crops=torch.tensor([n_crops], device=device),
+        use_cache=False,
+    )
+
+    def hf_fn(ids_, types_):
+        return hf(input_ids=ids_, token_type_ids=types_, **hf_kwargs).logits
+
+    def our_fn(ids_, types_):
+        return ours(
+            input_ids=ids_,
+            images=images,
+            pooled_patches_idx=pooling,
+            token_type_ids=types_,
+            logits_to_keep=1,
+        )
+
+    # 2. Next-token logits.
+    with torch.inference_mode():
+        hf_last = hf_fn(input_ids, token_type_ids)[0, -1].float()
+        our_last = our_fn(input_ids, token_type_ids)[0, -1].float()[: hf_last.shape[0]]
+    logit_diff = (hf_last - our_last).abs().max().item()
+    print(
+        f"[parity] {model_id} {dtype}: next-token logits max|diff|={logit_diff:.3e} "
+        f"argmax hf={int(hf_last.argmax())} ours={int(our_last.argmax())}"
+    )
+
+    # 3. Greedy generation.
+    hf_tokens, hf_margins = _greedy_with_types(hf_fn, input_ids, token_type_ids, _N_GREEDY)
+    our_tokens, _ = _greedy_with_types(our_fn, input_ids, token_type_ids, _N_GREEDY)
+    first_diff = next(
+        (i for i, (a, b) in enumerate(zip(hf_tokens, our_tokens)) if a != b), _N_GREEDY
+    )
+    print(f"[parity] {model_id} {dtype}: HF   {tok.decode(hf_tokens)!r}")
+    print(f"[parity] {model_id} {dtype}: ours {tok.decode(our_tokens)!r}")
+    print(
+        f"[parity] {model_id} {dtype}: greedy match {first_diff}/{_N_GREEDY}"
+        + (
+            f" (HF top-2 margin at first difference {hf_margins[first_diff]:.3f})"
+            if first_diff < _N_GREEDY
+            else ""
+        )
+    )
+
+    if dtype == torch.float32:
+        assert feat_rel < 1e-3, f"image features rel diff {feat_rel:.3e}"
+        assert logit_diff < 5e-2, f"next-token logits max|diff| {logit_diff:.3e}"
+        assert hf_tokens == our_tokens
+    else:
+        # The fp32 case pins the features (rel < 1e-3). In bf16 the error accumulated through
+        # the ViT is a larger share of O-7B's small pooled features (max |x| about 6.4): 5.5e-2
+        # on B300 (Beaker 01MA466047YHXYHFX58DDBDR13), with argmax and all 40 greedy tokens
+        # still equal to HF. So bf16 only bounds them loosely and checks the decode.
+        assert feat_rel < 1e-1, f"image features rel diff {feat_rel:.3e}"
+        assert int(hf_last.argmax()) == int(our_last.argmax())
+        assert first_diff >= 8, f"greedy tokens diverged at step {first_diff}"
+        if first_diff < _N_GREEDY:
+            assert hf_margins[first_diff] < 0.25, (
+                f"greedy tokens diverged at step {first_diff} without a near-tie "
+                f"(HF top-2 margin {hf_margins[first_diff]:.3f})"
+            )

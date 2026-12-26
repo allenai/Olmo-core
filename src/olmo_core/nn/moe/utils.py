@@ -1,5 +1,5 @@
 import os
-from typing import Callable, Optional, ParamSpec, TypeVar, cast
+from typing import Callable, Optional, ParamSpec, Tuple, TypeVar, cast
 
 import torch
 
@@ -121,13 +121,75 @@ def wait_event_no_compile(stream: torch.cuda.Stream, event: torch.cuda.Event):
     stream.wait_event(event)
 
 
+def _torch_moe_permute(
+    inp: torch.Tensor,
+    routing_map: torch.Tensor,
+    num_out_tokens: Optional[int] = None,
+    map_type: str = "index",
+    **kwargs,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Plain-PyTorch stand-in for TransformerEngine's ``moe_permute`` (``map_type="index"`` only),
+    used when TransformerEngine is not installed (e.g. inference-only environments).
+
+    Rows are grouped by expert in ascending expert order, keeping token order within an expert.
+    The returned row map is only meaningful to :func:`_torch_moe_unpermute`.
+    """
+    del kwargs
+    if map_type != "index":
+        raise NotImplementedError(
+            f"moe_permute(map_type={map_type!r}) needs TransformerEngine; only 'index' has a "
+            "PyTorch fallback"
+        )
+    top_k = routing_map.shape[-1]
+    order = routing_map.reshape(-1).argsort(stable=True)
+    if num_out_tokens is not None and num_out_tokens != order.numel():
+        raise NotImplementedError("the PyTorch moe_permute fallback does not drop tokens")
+    return inp.index_select(0, order // top_k), order
+
+
+def _torch_moe_unpermute(
+    inp: torch.Tensor,
+    row_id_map: torch.Tensor,
+    merging_probs: Optional[torch.Tensor] = None,
+    restore_shape: Optional[torch.Size] = None,
+    map_type: str = "index",
+    **kwargs,
+) -> torch.Tensor:
+    """Inverse of :func:`_torch_moe_permute`: each token's expert outputs, weighted by
+    ``merging_probs`` (``(tokens, top_k)``; plain sum without it) and summed."""
+    del kwargs
+    if map_type != "index":
+        raise NotImplementedError(
+            f"moe_unpermute(map_type={map_type!r}) needs TransformerEngine; only 'index' has a "
+            "PyTorch fallback"
+        )
+    n_tokens = restore_shape[0] if restore_shape is not None else None
+    if n_tokens is None:
+        if merging_probs is None:
+            raise ValueError("restore_shape or merging_probs is required")
+        n_tokens = merging_probs.shape[0]
+    top_k = row_id_map.numel() // n_tokens
+    rows = torch.empty_like(inp)
+    rows[row_id_map] = inp
+    rows = rows.view(n_tokens, top_k, -1)
+    if merging_probs is None:
+        return rows.sum(dim=1)
+    out = (rows.float() * merging_probs.view(n_tokens, top_k, 1).float()).sum(dim=1)
+    return out.to(inp.dtype)
+
+
 @torch.compiler.disable
 def moe_permute_no_compile(*args, **kwargs):
+    if moe_permute is None:
+        return _torch_moe_permute(*args, **kwargs)
     return moe_permute(*args, **kwargs)
 
 
 @torch.compiler.disable
 def moe_unpermute_no_compile(*args, **kwargs):
+    if moe_unpermute is None:
+        return _torch_moe_unpermute(*args, **kwargs)
     return moe_unpermute(*args, **kwargs)
 
 

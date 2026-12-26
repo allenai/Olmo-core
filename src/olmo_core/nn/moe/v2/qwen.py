@@ -79,7 +79,13 @@ def _num_experts(text_config: Mapping[str, Any]) -> int:
 def get_qwen3_moe_text_config_overrides(hf_config: Mapping[str, Any]) -> dict[str, Any]:
     text_config = _text_config(hf_config)
     head_dim = int(text_config["head_dim"])
-    partial_rotary_factor = float(text_config.get("partial_rotary_factor", 1.0))
+    # Top-level in transformers <5.24 configs, only in ``rope_parameters`` in later ones; Qwen3-MoE
+    # (no partial rotary) has neither.
+    partial_rotary_factor = float(
+        text_config.get("partial_rotary_factor")
+        or (text_config.get("rope_parameters") or {}).get("partial_rotary_factor")
+        or 1.0
+    )
     common = {
         "vocab_size": text_config["vocab_size"],
         "d_model": text_config["hidden_size"],
@@ -445,14 +451,9 @@ def build_qwen3_moe_config_from_hf_config(
     """
     Build an :class:`OLMoDDPModelConfig` from a HuggingFace Qwen3-MoE *config* (hyperparameters).
 
-    .. warning::
-        This maps config values only; it does **not** convert HuggingFace checkpoint weights. The
-        fused MoE experts/router layout has no converter in :mod:`olmo_core.nn.hf.convert`, so the
-        resulting config cannot load a HuggingFace Qwen-MoE checkpoint.
-
-    .. # TODO(qwen-moe-hf-checkpoint-convert): add a Qwen-MoE-aware HF state converter (router +
-        routed/shared experts + linear/full attention, reusing the +1 qwen_rms norm transform) and
-        a strict-load + logit-parity test, then drop this warning.
+    This maps config values only. Qwen3.5 / Qwen3.6 MoE checkpoints (``model_type: qwen3_5_moe``)
+    convert with :func:`~olmo_core.nn.hf.convert.convert_qwen3_5_moe_state_from_hf`; there is no
+    converter yet for the Qwen3-MoE (full-attention-only) checkpoints.
     """
     kwargs = get_qwen3_moe_text_config_overrides(hf_config)
     kwargs.update(overrides)

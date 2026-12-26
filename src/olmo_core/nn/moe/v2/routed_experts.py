@@ -230,8 +230,32 @@ class _SwiGLUQuantizeRowsFromMXFP8Autograd(torch.autograd.Function):
         return grad_up_gate, None, None
 
 
+def _gmm_loop(
+    a: torch.Tensor, b: torch.Tensor, batch_sizes: torch.Tensor, trans_b: bool = False
+) -> torch.Tensor:
+    """
+    Grouped matmul as one ``torch.mm`` per non-empty group: the fallback when neither
+    ``grouped_gemm`` nor ``torch.nn.functional.grouped_mm`` is used (e.g. inference-only
+    environments without ``grouped_gemm``, run with ``OLMO_USE_TORCH_GROUPED_MM=0``).
+    """
+    sizes = batch_sizes.tolist()
+    n_out = b.shape[1] if trans_b else b.shape[2]
+    out = a.new_empty(a.shape[0], n_out)
+    start = 0
+    for e, n in enumerate(sizes):
+        if n:
+            w = b[e].t() if trans_b else b[e]
+            out[start : start + n] = a[start : start + n] @ w
+        start += n
+    if start < a.shape[0]:
+        out[start:] = 0
+    return out
+
+
 @torch.compiler.disable
 def gmm_no_compile(a, b, batch_sizes, trans_b=False):
+    if grouped_gemm is None:
+        return _gmm_loop(a, b, batch_sizes, trans_b)
     return grouped_gemm.ops.gmm(a, b, batch_sizes, trans_b)
 
 

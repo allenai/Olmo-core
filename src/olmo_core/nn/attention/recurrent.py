@@ -1,6 +1,6 @@
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import torch
 from torch import nn
@@ -52,6 +52,8 @@ class GatedDeltaNet(SequenceMixer):
     :param conv_size: The kernel size of the short convolution. Default: 4.
     :param conv_bias: Whether to use bias in the short convolution. Default: ``False``.
     :param norm_eps: The epsilon value for the normalization layer. Default: 1e-5.
+    :param gate_activation: The activation applied to the output gate in the gated output norm,
+        ``"swish"`` (default) or ``"sigmoid"`` (Qwen4).
     :param dtype: The default data type to use for parameters.
     :param init_device: The device to initialize weights on.
     """
@@ -68,11 +70,16 @@ class GatedDeltaNet(SequenceMixer):
         conv_size: int = 4,
         conv_bias: bool = False,
         norm_eps: float = 1e-5,
+        gate_activation: str = "swish",
         dtype: torch.dtype = torch.float32,
         init_device: str = "cpu",
     ):
         super().__init__()
         assert has_fla()
+        if gate_activation not in ("swish", "sigmoid"):
+            raise ValueError(
+                f"gate_activation must be 'swish' or 'sigmoid', got {gate_activation!r}"
+            )
         from fla.modules import FusedRMSNormGated
 
         self.d_model = d_model
@@ -127,7 +134,9 @@ class GatedDeltaNet(SequenceMixer):
             init_device=init_device,
         )
         self.w_g = nn.Linear(d_model, self.value_dim, bias=False, dtype=dtype, device=init_device)
-        self.o_norm = FusedRMSNormGated(self.head_v_dim, eps=norm_eps, device=init_device)  # type: ignore
+        self.o_norm = FusedRMSNormGated(  # type: ignore
+            self.head_v_dim, eps=norm_eps, activation=gate_activation, device=init_device
+        )
         self.w_out = nn.Linear(self.value_dim, d_model, bias=False, dtype=dtype, device=init_device)
 
         self.cp_enabled = False
@@ -398,6 +407,11 @@ class GatedDeltaNetConfig(SequenceMixerConfig[GatedDeltaNet]):
     """
     The epsilon value for the normalization layer.
     """
+    gate_activation: str = "swish"
+    """
+    The activation applied to the output gate in the gated output norm (``"swish"`` or
+    ``"sigmoid"``).
+    """
     dtype: DType = DType.float32
     """
     The default data type to use for parameters.
@@ -475,6 +489,7 @@ class GatedDeltaNetConfig(SequenceMixerConfig[GatedDeltaNet]):
             conv_size=self.conv_size,
             conv_bias=self.conv_bias,
             norm_eps=self.norm_eps,
+            gate_activation=self.gate_activation,
             dtype=self.dtype.as_pt(),
             init_device=init_device,
         )
@@ -577,6 +592,14 @@ class NemotronMamba2Config(SequenceMixerConfig["NemotronMamba2Mixer"]):
     use_conv_bias: bool = True
     use_bias: bool = False
     layer_norm_epsilon: float = 1e-5
+    time_step_limit: Optional[Tuple[float, float]] = None
+    """
+    Clamp range for the discretized step ``softplus(dt + dt_bias)``. ``None`` (the default) clamps
+    from below at ``time_step_min``, as HF's pure-torch ``NemotronHMamba2Mixer.torch_forward``
+    does. HF's CUDA-kernel path (what the released checkpoints run with) instead passes the
+    config's ``time_step_limit`` (``(0.0, 1e30)`` for Nemotron-3 Nano, i.e. no clamp) as
+    ``dt_limit``; set this to that value to match it.
+    """
     dtype: DType = DType.bfloat16
 
     def num_params(self, d_model: int) -> int:
@@ -634,11 +657,13 @@ class NemotronMamba2Mixer(SequenceMixer):
         use_bias: bool,
         layer_norm_epsilon: float,
         dtype: torch.dtype,
+        time_step_limit: Optional[Tuple[float, float]] = None,
         init_device: str = "cpu",
     ):
         super().__init__()
         self.d_model = d_model
         self.layer_idx = layer_idx
+        self.time_step_limit = None if time_step_limit is None else tuple(time_step_limit)
         self.ssm_state_size = ssm_state_size
         self.conv_kernel_size = conv_kernel
         self.num_heads = mamba_num_heads
@@ -712,14 +737,103 @@ class NemotronMamba2Mixer(SequenceMixer):
             nn.init.ones_(self.D)
             self.norm.reset_parameters()
 
-    def forward(
+    def _discretize_dt(self, dt: torch.Tensor) -> torch.Tensor:
+        """``softplus(dt + dt_bias)`` in fp32, clamped as configured (see ``time_step_limit``)."""
+        dt = F.softplus(dt.float() + self.dt_bias.float())
+        if self.time_step_limit is None:
+            return torch.clamp(dt, min=self.time_step_min)
+        lo, hi = self.time_step_limit
+        if lo > 0.0 or hi != float("inf"):
+            dt = torch.clamp(dt, min=lo, max=hi)
+        return dt
+
+    def _expand_groups(self, t: torch.Tensor) -> torch.Tensor:
+        """``(..., n_groups * N)`` -> ``(..., num_heads, N)`` in fp32 (head ``h`` uses group
+        ``h // (num_heads // n_groups)``)."""
+        t = t.reshape(*t.shape[:-1], self.n_groups, self.ssm_state_size).float()
+        return t.repeat_interleave(self.num_heads // self.n_groups, dim=-2)
+
+    def _chunk_scan(
+        self,
+        x: torch.Tensor,
+        dt: torch.Tensor,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        C: torch.Tensor,
+        initial_state: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Chunked SSD scan (the Mamba2 "minimal" reference written with pairwise einsums, so no
+        intermediate is larger than ``(B, H, chunks, chunk, chunk)``). All inputs fp32.
+
+        :param x: ``(B, T, H, P)``.
+        :param dt: ``(B, T, H)``, already discretized.
+        :param A: ``(H,)``, negative.
+        :param B: ``(B, T, H, N)``.
+        :param C: ``(B, T, H, N)``.
+        :param initial_state: ``(B, H, P, N)`` or ``None`` for zeros.
+
+        :returns: ``y`` of shape ``(B, T, H, P)`` (without the ``D`` skip) and the final state
+            ``(B, H, P, N)``.
+        """
+        bsz, seq_len, n_heads, head_dim = x.shape
+        chunk = self.chunk_size
+        pad_size = (chunk - seq_len % chunk) % chunk
+        xdt = x * dt[..., None]
+        a = A[None, None, :] * dt  # (B, T, H)
+        # Zero padding at the end: padded steps add nothing and decay by exp(0) = 1, so the final
+        # state is the state after the last real token.
+        xdt, a, B, C = (_reshape_into_chunks(t, pad_size, chunk) for t in (xdt, a, B, C))
+        a = a.permute(0, 3, 1, 2)  # (B, H, c, l)
+        a_cumsum = torch.cumsum(a, dim=-1)
+
+        # Intra-chunk (diagonal blocks).
+        L = torch.exp(_segment_sum(a))  # (B, H, c, l, s)
+        scores = torch.einsum("bclhn,bcshn->bhcls", C, B) * L
+        y_diag = torch.einsum("bhcls,bcshp->bclhp", scores, xdt)
+        del L, scores
+
+        # Per-chunk final states.
+        decay_states = torch.exp(a_cumsum[..., -1:] - a_cumsum)  # (B, H, c, l)
+        b_decay = B * decay_states.permute(0, 2, 3, 1)[..., None]
+        states = torch.einsum("bclhn,bclhp->bchpn", b_decay, xdt)
+        if initial_state is None:
+            initial_state = states.new_zeros((bsz, n_heads, head_dim, self.ssm_state_size))
+        states = torch.cat([initial_state[:, None].float(), states], dim=1)
+
+        # Inter-chunk recurrence.
+        decay_chunk = torch.exp(_segment_sum(F.pad(a_cumsum[..., -1], (1, 0))))  # (B, H, c+1, c+1)
+        new_states = torch.einsum("bhzc,bchpn->bzhpn", decay_chunk, states)
+        states, final_state = new_states[:, :-1], new_states[:, -1]
+
+        # State -> output (off-diagonal blocks).
+        state_decay_out = torch.exp(a_cumsum).permute(0, 2, 3, 1)  # (B, c, l, H)
+        y_off = torch.einsum("bclhn,bchpn->bclhp", C, states) * state_decay_out[..., None]
+
+        y = (y_diag + y_off).reshape(bsz, -1, n_heads, head_dim)[:, :seq_len]
+        return y, final_state
+
+    def forward_with_state(
         self,
         input_states: torch.Tensor,
+        conv_state: Optional[torch.Tensor] = None,
+        ssm_state: Optional[torch.Tensor] = None,
         *,
         attention_mask: Optional[torch.Tensor] = None,
-        **kwargs: Any,
-    ) -> torch.Tensor:
-        del kwargs
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Run the mixer continuing from (and returning) its recurrent state, for cached decoding.
+
+        :param input_states: ``(B, T, d_model)``.
+        :param conv_state: The last ``conv_kernel - 1`` (pre-convolution) inputs of the short
+            convolution, ``(B, conv_kernel - 1, conv_dim)``, or ``None`` at the start of a sequence.
+        :param ssm_state: The SSM state ``(B, num_heads, head_dim, ssm_state_size)`` (fp32), or
+            ``None`` at the start of a sequence.
+        :param attention_mask: Optional ``(B, T)`` 0/1 mask; masked positions are zeroed before the
+            input projection and after the convolution, as in HF.
+
+        :returns: The output ``(B, T, d_model)``, the new ``conv_state`` and the new ``ssm_state``.
+        """
         batch_size, seq_len, _ = input_states.shape
         dtype = input_states.dtype
         if attention_mask is not None:
@@ -731,18 +845,29 @@ class NemotronMamba2Mixer(SequenceMixer):
             - 2 * self.n_groups * self.ssm_state_size
             - self.num_heads
         ) // 2
-        _, _, gate, hidden_states, dt = projected_states.split(
+        _, _, gate, xBC, dt = projected_states.split(
             [d_mlp, d_mlp, self.intermediate_size, self.conv_dim, self.num_heads], dim=-1
         )
 
-        hidden_states = F.silu(
-            self.conv1d(hidden_states.transpose(1, 2))[..., :seq_len].transpose(1, 2)
-        )
+        # Depthwise causal convolution (fp32 accumulation, as in the causal-conv1d kernel) over
+        # the cached tail followed by the new inputs.
+        tail = self.conv_kernel_size - 1
+        if conv_state is None:
+            conv_state = xBC.new_zeros((batch_size, tail, self.conv_dim))
+        window = torch.cat([conv_state.to(xBC.dtype), xBC], dim=1)
+        new_conv_state = window[:, -tail:] if tail > 0 else window[:, :0]
+        conv_out = F.conv1d(
+            window.transpose(1, 2).float(),
+            self.conv1d.weight.float(),
+            None if self.conv1d.bias is None else self.conv1d.bias.float(),
+            groups=self.conv_dim,
+        ).transpose(1, 2)
+        xBC = F.silu(conv_out).to(dtype)
         if attention_mask is not None:
-            hidden_states = (hidden_states * attention_mask[:, :, None]).to(hidden_states.dtype)
+            xBC = (xBC * attention_mask[:, :, None]).to(dtype)
 
-        hidden_states, B, C = torch.split(
-            hidden_states,
+        x, B, C = torch.split(
+            xBC,
             [
                 self.intermediate_size,
                 self.n_groups * self.ssm_state_size,
@@ -751,67 +876,35 @@ class NemotronMamba2Mixer(SequenceMixer):
             dim=-1,
         )
         A = -torch.exp(self.A_log.float())
-        dt = F.softplus(dt + self.dt_bias)
-        dt = torch.clamp(dt, self.time_step_min)
-        hidden_states = hidden_states.reshape(batch_size, seq_len, -1, self.head_dim).float()
-        B = B.reshape(batch_size, seq_len, -1, self.ssm_state_size).float()
-        C = C.reshape(batch_size, seq_len, -1, self.ssm_state_size).float()
-        B = B.repeat_interleave(self.num_heads // self.n_groups, dim=2, output_size=self.num_heads)
-        C = C.repeat_interleave(self.num_heads // self.n_groups, dim=2, output_size=self.num_heads)
-        pad_size = (self.chunk_size - seq_len % self.chunk_size) % self.chunk_size
+        dt = self._discretize_dt(dt)  # (B, T, H) fp32
+        x = x.reshape(batch_size, seq_len, self.num_heads, self.head_dim).float()
+        B = self._expand_groups(B)  # (B, T, H, N)
+        C = self._expand_groups(C)
 
-        D_residual = self.D[..., None] * _pad_tensor_by_size(hidden_states, pad_size)
-
-        hidden_states = hidden_states * dt[..., None]
-        A = A.to(hidden_states.dtype) * dt
-
-        hidden_states, A, B, C = [
-            _reshape_into_chunks(t, pad_size, self.chunk_size) for t in (hidden_states, A, B, C)
-        ]
-
-        A = A.permute(0, 3, 1, 2)
-        A_cumsum = torch.cumsum(A, dim=-1)
-        L = torch.exp(_segment_sum(A))
-
-        G_intermediate = C[:, :, :, None, :, :] * B[:, :, None, :, :, :]
-        G = G_intermediate.sum(dim=-1)
-        M_intermediate = G[..., None] * L.permute(0, 2, 3, 4, 1)[..., None]
-        M = M_intermediate.sum(dim=-1)
-        Y_diag = (M[..., None] * hidden_states[:, :, None]).sum(3)
-
-        decay_states = torch.exp(A_cumsum[:, :, :, -1:] - A_cumsum)
-        B_decay_contraction = B * decay_states.permute(0, 2, 3, 1)[..., None]
-        states = (
-            (
-                B_decay_contraction.permute(0, 1, 3, 2, 4)[..., None]
-                * hidden_states.permute(0, 1, 3, 2, 4)[..., None, :]
-            )
-            .sum(dim=3)
-            .permute(0, 1, 2, 4, 3)
-        )
-        previous_states = torch.zeros_like(states[:, :1])
-        states = torch.cat([previous_states, states], dim=1)
-        decay_chunk = torch.exp(_segment_sum(F.pad(A_cumsum[:, :, :, -1], (1, 0))))
-
-        states_permuted = states.permute(0, 2, 1, 3, 4)
-        result = (decay_chunk[..., None, None] * states_permuted[:, :, None, ...]).sum(dim=2)
-        new_states = result.permute(0, 2, 1, 3, 4)
-        states = new_states[:, :-1]
-
-        state_decay_out = torch.exp(A_cumsum)
-        C_times_states = C[..., None, :] * states[:, :, None, ...]
-        state_decay_out_permuted = state_decay_out.permute(0, 2, 3, 1)
-        Y_off = C_times_states.sum(-1) * state_decay_out_permuted[..., None]
-
-        y = Y_diag + Y_off
-        y = y.reshape(batch_size, -1, self.num_heads, self.head_dim)
-        y = y + D_residual
-        if pad_size > 0:
-            y = y[:, :seq_len, :, :]
+        if seq_len == 1 and ssm_state is not None:
+            # Single-step recurrence.
+            dA = torch.exp(dt[:, 0] * A[None, :])  # (B, H)
+            dBx = (dt[:, 0, :, None] * x[:, 0])[..., None] * B[:, 0, :, None, :]  # (B, H, P, N)
+            new_ssm_state = ssm_state.float() * dA[:, :, None, None] + dBx
+            y = torch.einsum("bhpn,bhn->bhp", new_ssm_state, C[:, 0])[:, None]
+        else:
+            y, new_ssm_state = self._chunk_scan(x, dt, A, B, C, ssm_state)
+        y = y + self.D.float()[:, None] * x
         y = y.reshape(batch_size, seq_len, -1)
 
-        scan_output = self.norm(y, gate)
-        return self.out_proj(scan_output.to(dtype))
+        # The scan output is in the input dtype before the gated norm, as with HF's kernels.
+        scan_output = self.norm(y.to(dtype), gate)
+        return self.out_proj(scan_output.to(dtype)), new_conv_state, new_ssm_state
+
+    def forward(
+        self,
+        input_states: torch.Tensor,
+        *,
+        attention_mask: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        del kwargs
+        return self.forward_with_state(input_states, attention_mask=attention_mask)[0]
 
     def apply_tp(
         self,

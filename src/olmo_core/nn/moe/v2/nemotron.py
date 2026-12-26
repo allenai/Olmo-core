@@ -5,12 +5,14 @@ Provides a Mamba2 SSM sequence mixer (:class:`NemotronMamba2Mixer`), a fused-MoE
 (:class:`NemotronMoE`), a hybrid block (:class:`NemotronBlock`) that the core transformer builds via
 ``block_pattern``, and config builders for the Nemotron-3 Nano architecture.
 
-.. warning::
-    The builders map architecture hyperparameters onto Olmo-core configs. There is no Nemotron
-    checkpoint conversion path in :mod:`olmo_core.nn.hf.convert` yet, so a config produced here
-    cannot load a HuggingFace Nemotron checkpoint;
-    :func:`build_nemotron3_nano_config_from_hf_config` maps HF *config* hyperparameters only.
+HuggingFace Nemotron-H checkpoints convert with
+:func:`olmo_core.nn.hf.convert.convert_nemotron_h_state_from_hf`;
+:func:`build_nemotron3_nano_config_from_hf_config` maps the HF config (including
+``hybrid_override_pattern`` and the Mamba2 ``time_step_limit`` used by HF's CUDA-kernel path).
+The multimodal Nemotron-3 Nano Omni checkpoints load through
+:func:`olmo_core.nn.vision.nemotron_omni_vl.load_nemotron_omni_vl_from_hf`.
 
+.. warning::
     These builders are accessed via this module path (``olmo_core.nn.moe.v2.nemotron``); they are
     not re-exported from the package namespace. Tensor and pipeline parallelism are not implemented
     for the Mamba2/MoE mixers.
@@ -19,7 +21,7 @@ Provides a Mamba2 SSM sequence mixer (:class:`NemotronMamba2Mixer`), a fused-MoE
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -471,16 +473,50 @@ class NemotronBlock(TransformerBlockBase):
 
 
 def _text_config(hf_config: Mapping[str, Any]) -> Mapping[str, Any]:
-    return hf_config.get("text_config", hf_config)
+    return hf_config.get("text_config", hf_config.get("llm_config", hf_config))
+
+
+def nemotron_h_layer_kinds(config: Mapping[str, Any]) -> List[str]:
+    """
+    The per-layer block kinds (``"mamba"``, ``"attention"`` or ``"moe"``) of a HF Nemotron-H config.
+
+    Read from ``hybrid_override_pattern`` (``M`` = Mamba2, ``*`` = attention, ``E`` = MoE) when
+    present, else from ``layers_block_type``.
+
+    :param config: The HF Nemotron-H (LM) config as a dict.
+
+    :raises NotImplementedError: For dense-MLP layers (``-`` / ``"mlp"``), which are not supported.
+    """
+    pattern = config.get("hybrid_override_pattern")
+    if pattern is not None:
+        table = {"M": "mamba", "*": "attention", "E": "moe", "-": "mlp"}
+        kinds = [table[c] for c in pattern]
+    else:
+        kinds = list(config["layers_block_type"])
+    if "mlp" in kinds:
+        raise NotImplementedError("Nemotron-H dense-MLP ('-') layers are not supported")
+    return kinds
 
 
 def get_nemotron3_nano_config_overrides(hf_config: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    Map a HF Nemotron-H config (a plain LM config, or a multimodal one with the LM under
+    ``text_config`` / ``llm_config``) onto :func:`build_nemotron3_nano_config` keyword arguments.
+    """
     cfg = _text_config(hf_config)
+    for key, expected in (("mamba_hidden_act", "silu"), ("mlp_hidden_act", "relu2")):
+        if cfg.get(key, expected) != expected:
+            raise NotImplementedError(f"{key}={cfg[key]!r} is not supported (only {expected!r})")
+    for key in ("attention_bias", "mlp_bias"):
+        if cfg.get(key, False):
+            raise NotImplementedError(f"{key}=True is not supported")
+    kinds = nemotron_h_layer_kinds(cfg)
+    limit = cfg.get("time_step_limit")
     return {
         "vocab_size": cfg["vocab_size"],
         "d_model": cfg["hidden_size"],
-        "n_layers": len(cfg["layers_block_type"]),
-        "layers_block_type": tuple(cfg["layers_block_type"]),
+        "n_layers": len(kinds),
+        "layers_block_type": tuple(kinds),
         "num_attention_heads": cfg["num_attention_heads"],
         "num_key_value_heads": cfg["num_key_value_heads"],
         "attention_head_dim": cfg["head_dim"],
@@ -493,6 +529,9 @@ def get_nemotron3_nano_config_overrides(hf_config: Mapping[str, Any]) -> dict[st
         "time_step_min": cfg["time_step_min"],
         "time_step_max": cfg["time_step_max"],
         "time_step_floor": cfg["time_step_floor"],
+        "time_step_limit": None if limit is None else (float(limit[0]), float(limit[1])),
+        "use_conv_bias": cfg.get("use_conv_bias", True),
+        "use_bias": cfg.get("use_bias", False),
         "num_experts": cfg["n_routed_experts"],
         "num_experts_per_tok": cfg["num_experts_per_tok"],
         "moe_intermediate_size": cfg["moe_intermediate_size"],
@@ -501,7 +540,9 @@ def get_nemotron3_nano_config_overrides(hf_config: Mapping[str, Any]) -> dict[st
         "topk_group": cfg["topk_group"],
         "routed_scaling_factor": cfg["routed_scaling_factor"],
         "norm_topk_prob": cfg["norm_topk_prob"],
-        "norm_eps": cfg["norm_eps"],
+        # HF's modeling code uses ``layer_norm_epsilon`` for every norm (block, final, gated).
+        "norm_eps": cfg.get("layer_norm_epsilon", cfg.get("norm_eps", 1e-5)),
+        "tie_word_embeddings": cfg.get("tie_word_embeddings", False),
     }
 
 
@@ -523,6 +564,9 @@ def build_nemotron3_nano_config(
     time_step_min: float = 0.001,
     time_step_max: float = 0.1,
     time_step_floor: float = 0.0001,
+    time_step_limit: Optional[Tuple[float, float]] = None,
+    use_conv_bias: bool = True,
+    use_bias: bool = False,
     num_experts: int = 128,
     num_experts_per_tok: int = 6,
     moe_intermediate_size: int = 1856,
@@ -532,6 +576,7 @@ def build_nemotron3_nano_config(
     routed_scaling_factor: float = 2.5,
     norm_topk_prob: bool = True,
     norm_eps: float = 1e-5,
+    tie_word_embeddings: bool = False,
     dtype: DType = DType.bfloat16,
     init_seed: int = 2026,
     init_std: float = 0.02,
@@ -556,6 +601,10 @@ def build_nemotron3_nano_config(
             time_step_min=time_step_min,
             time_step_max=time_step_max,
             time_step_floor=time_step_floor,
+            time_step_limit=time_step_limit,
+            use_conv_bias=use_conv_bias,
+            use_bias=use_bias,
+            layer_norm_epsilon=norm_eps,
             dtype=dtype,
         ),
     )
@@ -603,6 +652,7 @@ def build_nemotron3_nano_config(
         dtype=dtype,
         init_seed=init_seed,
         init_std=init_std,
+        tie_word_embeddings=tie_word_embeddings,
     )
     config.lm_head.loss_implementation = LMLossImplementation.default
     return config
