@@ -93,6 +93,7 @@ from olmo_core.train.train_module import (
 )
 
 NUM_NODES_ENV = "POWER_32B_NUM_NODES"
+GPUS_PER_NODE_ENV = "POWER_32B_GPUS_PER_NODE"
 MAX_STEPS_ENV = "POWER_32B_MAX_STEPS"
 SAVE_INTERVAL_ENV = "POWER_32B_SAVE_INTERVAL"
 SAVE_ASYNC_ENV = "POWER_32B_SAVE_ASYNC"
@@ -132,6 +133,7 @@ elif VARLEN_MODE in ("0", "false", ""):
     VARLEN_MODE = "none"
 
 NUM_NODES = int(os.environ.get(NUM_NODES_ENV, "4"))
+GPUS_PER_NODE = int(os.environ.get(GPUS_PER_NODE_ENV, "8"))
 MAX_STEPS = int(os.environ.get(MAX_STEPS_ENV, "20" if TUNE_MODE else "100"))
 SAVE_INTERVAL = int(os.environ.get(SAVE_INTERVAL_ENV, "40"))
 SAVE_ASYNC = os.environ.get(SAVE_ASYNC_ENV, "1") == "1"
@@ -146,7 +148,7 @@ SEQUENCE_LENGTH = int(os.environ.get(SEQ_LEN_ENV, "65536" if CP_DEGREE > 1 else 
 AC_BUDGET = float(os.environ.get(AC_BUDGET_ENV, "0.3" if (CP_DEGREE > 1 or SEQUENCE_LENGTH >= 65536) else "0.5"))
 AC_MODE = os.environ.get(AC_MODE_ENV, "budget").strip().lower()
 AC_INTERVAL = int(os.environ.get(AC_INTERVAL_ENV, "2"))
-DP_WORLD_SIZE = (NUM_NODES * 8) // (CP_DEGREE * TP_DEGREE)
+DP_WORLD_SIZE = (NUM_NODES * GPUS_PER_NODE) // (CP_DEGREE * TP_DEGREE)
 SHARD_DEGREE = int(os.environ.get(SHARD_DEGREE_ENV, str(min(32, DP_WORLD_SIZE))))
 ATTN_BACKEND = os.environ.get(ATTN_BACKEND_ENV, "flash_4").strip().lower()
 LOSS_IMPL = os.environ.get(LOSS_IMPL_ENV, "default").strip().lower()
@@ -414,7 +416,7 @@ def build_trainer_config(common: CommonComponents) -> TrainerConfig:
             load_trainer_state=load_trainer_state,
             load_optim_state=load_optim_state,
             no_checkpoints=False,
-            metrics_collect_interval=10,
+            metrics_collect_interval=1 if TUNE_MODE else 10,
             cancel_check_interval=cancel_check_interval,
             max_duration=Duration.steps(MAX_STEPS),
         )
@@ -532,6 +534,9 @@ def finalize_config(config: ExperimentConfig):
     config.launch.budget = "ai2/oe-other"
     config.launch.min_runtime = MIN_RUNTIME
     config.launch.launch_timeout = None
+    config.launch.allow_dirty = True
+    if GPUS_PER_NODE != 8:
+        config.launch.num_gpus = GPUS_PER_NODE
     user = get_beaker_username()
     if user is not None:
         upper, lower = f"{user.upper()}_", f"{user.lower()}_"
@@ -572,6 +577,7 @@ def finalize_config(config: ExperimentConfig):
     env = {e.name: e for e in config.launch.env_vars}
     for k, v in (
         (NUM_NODES_ENV, str(NUM_NODES)),
+        (GPUS_PER_NODE_ENV, str(GPUS_PER_NODE)),
         (MAX_STEPS_ENV, str(MAX_STEPS)),
         (SAVE_INTERVAL_ENV, str(SAVE_INTERVAL)),
         (SAVE_ASYNC_ENV, "1" if SAVE_ASYNC else "0"),
