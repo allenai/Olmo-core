@@ -187,6 +187,14 @@ class InstanceFilterConfig(Config):
     repetition_max_count: int = 32
 
 
+def _get_array_byte_size(path: PathOrStr) -> int:
+    from ._tokpack import get_tpk_uncompressed_byte_size, is_tpk_path
+
+    if is_tpk_path(path):
+        return get_tpk_uncompressed_byte_size(path)
+    return get_file_size(path)
+
+
 class NumpyDatasetBase(ABC):
     """
     An abstract base class for datasets backed by numpy arrays on disk of token IDs.
@@ -250,7 +258,7 @@ class NumpyDatasetBase(ABC):
         The size, in bytes, of each numpy array.
         """
         if self._array_file_sizes is None:
-            self._array_file_sizes = tuple(self.map(lambda path, _: get_file_size(path)))
+            self._array_file_sizes = tuple(self.map(lambda path, _: _get_array_byte_size(path)))
         return self._array_file_sizes
 
     @property
@@ -755,7 +763,7 @@ class NumpyFSLDataset(NumpyFSLDatasetBase):
         del idx
         dtype = dtype or self.dtype
         item_size = dtype(0).itemsize
-        file_size = get_file_size(path)
+        file_size = _get_array_byte_size(path)
         if (
             self.max_target_sequence_length is None
             or self.max_target_sequence_length == self.sequence_length
