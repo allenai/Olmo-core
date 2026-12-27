@@ -16,7 +16,7 @@ from typing import Callable, Optional, TypeVar
 
 from filelock import FileLock
 
-from olmo_core.fs_cache import _deterministic_hash
+from olmo_core.fs_cache import _make_cache_key
 
 __all__ = ["maybe_cache_env"]
 
@@ -30,7 +30,7 @@ def maybe_cache_env(
 ) -> Callable[[F], F]:
     """
     Like :func:`olmo_core.fs_cache.maybe_cache`, but the persistent cache directory is read from
-    ``cache_dir_env_var``. Caching is disabled when that variable is unset.
+    ``cache_dir_env_var``. Caching is disabled when that variable is unset or empty.
 
     Arguments must be JSON-serializable. The result must be pickle-able.
 
@@ -41,11 +41,11 @@ def maybe_cache_env(
     def decorator(user_function: F) -> F:
         @ft.wraps(user_function)
         def wrapper(*args, **kwargs):
-            cache_dir = os.environ.get(cache_dir_env_var)
-            if cache_dir is None or (condition is not None and not condition(*args, **kwargs)):
+            cache_dir = os.environ.get(cache_dir_env_var, "").strip()
+            if not cache_dir or (condition is not None and not condition(*args, **kwargs)):
                 return user_function(*args, **kwargs)
 
-            key = f"{user_function.__qualname__}-{_deterministic_hash((args, kwargs))}"
+            key = _make_cache_key(user_function, args, kwargs)
             cache_path = Path(cache_dir)
             cache_path.mkdir(parents=True, exist_ok=True)
             result_path = cache_path / f"{key}.pkl"
@@ -63,7 +63,7 @@ def maybe_cache_env(
                     pickle.dump(result, tmp_file)
                     tmp_file.flush()
                     if hasattr(os, "fdatasync"):  # only available on linux
-                        os.fdatasync(tmp_file)  # type: ignore
+                        os.fdatasync(tmp_file.fileno())
                     tmp_file.close()
                     tmp_path.replace(result_path)
                 finally:
