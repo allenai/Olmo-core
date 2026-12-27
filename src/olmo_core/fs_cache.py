@@ -4,10 +4,11 @@ import json
 import logging
 import os
 import pickle
+import re
 import tempfile
 import typing
 from pathlib import Path
-from typing import Callable, TypeVar
+from typing import Any, Callable, Dict, Tuple, TypeVar
 
 from dataclass_extensions import encode
 from filelock import FileLock
@@ -15,6 +16,8 @@ from filelock import FileLock
 log = logging.getLogger(__name__)
 
 CACHE_DIR_ENV_VAR = "OLMO_CORE_FS_CACHE_DIR"
+_SAFE_KEY_CHARS_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_MAX_KEY_PREFIX_LEN = 48
 
 
 F = TypeVar("F", bound=Callable[..., object])
@@ -33,12 +36,12 @@ def maybe_cache(*, condition: Callable[..., bool] | None = None) -> Callable[[F]
         def wrapper(*args, **kwargs):
             cache_dir: Path | None = None
             if (condition is None or condition(*args, **kwargs)) and (
-                _cache_dir := os.environ.get(CACHE_DIR_ENV_VAR)
-            ) is not None:
+                _cache_dir := os.environ.get(CACHE_DIR_ENV_VAR, "").strip()
+            ):
                 cache_dir = Path(_cache_dir)
 
-                # Hash the arguments to create a unique cache key.
-                key = f"{user_function.__qualname__}-{_deterministic_hash((args, kwargs))}"
+                # Hash the function identity and arguments to create a unique, portable cache key.
+                key = _make_cache_key(user_function, args, kwargs)
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 lock_path = cache_dir / f"{key}.lock"
                 cache_path = cache_dir / f"{key}.pkl"
@@ -68,7 +71,7 @@ def maybe_cache(*, condition: Callable[..., bool] | None = None) -> Callable[[F]
                             # Ensure all data is written to disk.
                             tmp_file.flush()
                             if hasattr(os, "fdatasync"):  # only available on linux
-                                os.fdatasync(tmp_file)  # type: ignore
+                                os.fdatasync(tmp_file.fileno())
                             tmp_file.close()
 
                             # Copy to final destination.
@@ -83,6 +86,21 @@ def maybe_cache(*, condition: Callable[..., bool] | None = None) -> Callable[[F]
         return typing.cast(F, wrapper)
 
     return decorator
+
+
+def _make_cache_key(
+    user_function: Callable[..., Any],
+    args: Tuple[Any, ...],
+    kwargs: Dict[str, Any],
+) -> str:
+    func_id = f"{user_function.__module__}.{user_function.__qualname__}"
+    safe_prefix = _SAFE_KEY_CHARS_RE.sub("_", func_id).strip("._")
+    if len(safe_prefix) > _MAX_KEY_PREFIX_LEN:
+        safe_prefix = safe_prefix[-_MAX_KEY_PREFIX_LEN:].strip("._")
+    digest = _deterministic_hash(
+        (user_function.__module__, user_function.__qualname__, args, kwargs)
+    )
+    return f"{safe_prefix}-{digest}" if safe_prefix else digest
 
 
 def _deterministic_hash(obj) -> str:
