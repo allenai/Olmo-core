@@ -309,6 +309,15 @@ def get_document_indices(
     return list(iter_document_indices(data_path, local_cache=local_cache))
 
 
+def get_array_byte_size(path: PathOrStr) -> int:
+    """Return the uncompressed byte size of a token shard (``.npy`` or optional ``.tpk``)."""
+    from ._tokpack import get_tpk_uncompressed_byte_size, is_tpk_path
+
+    if is_tpk_path(path):
+        return get_tpk_uncompressed_byte_size(path)
+    return get_file_size(path)
+
+
 def load_array_slice(
     path: PathOrStr,
     start_idx: int,
@@ -323,6 +332,10 @@ def load_array_slice(
     :param end_idx: The end index (0-based, exclusive) of the slice within the array.
     :param dtype: The numpy datatype of the array.
     """
+    from ._tokpack import is_tpk_path, load_tpk_slice
+
+    if is_tpk_path(path):
+        return load_tpk_slice(path, start_idx, end_idx, dtype)
     item_size = dtype(0).itemsize
     bytes_start = start_idx * item_size
     num_bytes = (end_idx - start_idx) * item_size
