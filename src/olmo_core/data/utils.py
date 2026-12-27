@@ -998,6 +998,5 @@ def attention_mask_to_cache_leftpad(
             "for conversion to flash attention cache leftpad."
         )
 
-    # Find the first True value in each row (where valid tokens start)
-    cache_leftpad = attention_mask.int().argmax(dim=-1).int()  # (B,)
-    return cache_leftpad
+    # Count the prefix so a fully padded row starts at seq_len, not zero.
+    return (~attention_mask).sum(dim=-1, dtype=torch.int32)

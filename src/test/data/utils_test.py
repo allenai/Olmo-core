@@ -287,6 +287,8 @@ AttentionMaskTestCase = namedtuple(
         AttentionMaskTestCase(shape=(1, 15), valid_starts=[5], expected_seq_lens=[10]),
         # All padding except last token
         AttentionMaskTestCase(shape=(2, 20), valid_starts=[19, 18], expected_seq_lens=[1, 2]),
+        # A fully padded row must not expose any prompt tokens to the cache.
+        AttentionMaskTestCase(shape=(3, 4), valid_starts=[4, 2, 0], expected_seq_lens=[0, 2, 4]),
     ],
 )
 def test_attention_mask_to_cache_leftpad_valid_cases(test_case):
@@ -298,6 +300,7 @@ def test_attention_mask_to_cache_leftpad_valid_cases(test_case):
 
     cache_leftpad = attention_mask_to_cache_leftpad(attention_mask)
 
+    assert cache_leftpad.dtype == torch.int32
     assert cache_leftpad.tolist() == valid_starts
 
 
