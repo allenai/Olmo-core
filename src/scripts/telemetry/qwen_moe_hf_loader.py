@@ -601,16 +601,23 @@ class HFInitializedOLMoDDPTrainModuleConfig(OLMoDDPTrainModuleConfig):
         self,
         model: nn.Module,
         device: Optional[torch.device] = None,
+        eval_only: bool = False,
     ) -> OLMoDDPTrainModule:
         if not isinstance(model, OLMoDDPModel):
             raise TypeError(f"Expected OLMoDDPModel, got {type(model)}")
-        kwargs = self.as_dict(exclude_none=True, recurse=False)
-        hf_path = kwargs.pop("hf_checkpoint_path", None)
-        if not hf_path:
-            return super().build(model, device=device)
-        return HFInitializedOLMoDDPTrainModule(
-            model=model,
-            device=device,
-            hf_checkpoint_path=hf_path,
-            **kwargs,
-        )
+        if not self.hf_checkpoint_path:
+            return super().build(model, device=device, eval_only=eval_only)
+        from dataclasses import replace
+        from functools import partial
+        from unittest.mock import patch
+        import olmo_core.train.train_module.transformer.ddp_train_module as ddp_mod
+
+        base_cfg = replace(self, hf_checkpoint_path=None)
+        with patch.object(
+            ddp_mod,
+            "OLMoDDPTrainModule",
+            partial(HFInitializedOLMoDDPTrainModule, hf_checkpoint_path=self.hf_checkpoint_path),
+        ):
+            return OLMoDDPTrainModuleConfig.build(
+                base_cfg, model, device=device, eval_only=eval_only
+            )
