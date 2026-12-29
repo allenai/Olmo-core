@@ -1,5 +1,6 @@
 from itertools import islice
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -7,7 +8,7 @@ from olmo_core.data.collator import DataCollator
 from olmo_core.data.composable.concat_and_chunk_instance_source import (
     ConcatAndChunkInstanceSource,
 )
-from olmo_core.data.composable.data_loader import ComposableDataLoader
+from olmo_core.data.composable.data_loader import ComposableDataLoader, ShuffleStrategy
 from olmo_core.data.composable.token_source import InMemoryTokenSource
 from olmo_core.data.tokenizer import TokenizerConfig
 
@@ -51,6 +52,46 @@ def test_data_loader(tmp_path: Path, num_workers: int):
     assert len(list(data_loader)) == 0
 
     data_loader.reset()
+
+
+@pytest.mark.parametrize(
+    "strategy,sizes,expected",
+    [
+        (ShuffleStrategy.interleaved_source, (4, 2), [1, 2, 1, 2]),
+        (ShuffleStrategy.intra_source, (1, 3), [1, 2, 2, 2]),
+    ],
+)
+def test_cached_shuffle_respects_source_boundaries(tmp_path: Path, strategy, sizes, expected):
+    def read(work_dir, lengths):
+        sources = [
+            ConcatAndChunkInstanceSource(
+                InMemoryTokenSource([i] * (2 * n), work_dir=work_dir),
+                sequence_length=2,
+                work_dir=work_dir,
+            )
+            for i, n in enumerate(lengths, start=1)
+        ]
+        loader = ComposableDataLoader(
+            *sources,
+            collator=DataCollator(pad_token_id=0),
+            tokenizer=TokenizerConfig(vocab_size=16, eos_token_id=15, pad_token_id=0),
+            work_dir=work_dir,
+            global_batch_size=4,
+            shuffle_strategy=strategy,
+            seed=2,
+            num_threads=0,
+            display_source_visualization=False,
+        )
+        loader.reshuffle(1)
+        return [token for batch in loader for token in batch["input_ids"][:, 0].tolist()]
+
+    # Swapping the lengths keeps the epoch size but changes where the second source starts.
+    read(tmp_path, sizes[::-1])
+    assert read(tmp_path, sizes) == read(tmp_path / "fresh", sizes) == expected
+
+    # Identical boundaries should hit the cache.
+    with patch.object(ComposableDataLoader, "_build_global_indices", side_effect=AssertionError):
+        assert read(tmp_path, sizes) == expected
 
 
 def test_data_loader_save_and_restore(tmp_path: Path):
