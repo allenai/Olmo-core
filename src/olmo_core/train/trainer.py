@@ -191,6 +191,10 @@ class Trainer:
 
     This can be set to a checkpoint path or the path to a folder of checkpoints such as the :data:`save_folder`
     from a different run.
+
+    To resume from an older checkpoint, set :data:`load_path` to that step's directory (e.g.
+    ``run-a/step1000``) and use a new, empty :data:`save_folder`. Subsequent restarts will then
+    pick up checkpoints from the new run once it has saved one.
     """
 
     load_strategy: LoadStrategy = LoadStrategy.if_available
