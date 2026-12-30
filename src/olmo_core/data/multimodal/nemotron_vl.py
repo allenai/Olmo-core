@@ -132,8 +132,10 @@ class NemotronVlDatasetConfig(Config):
     max_crops: int = 8
     max_images: int = 8
     p_high_res: float = 0.0
-    """Probability that a single-image example's image is cut into up to 24 crops (multi-image rows keep
-    ``max_crops``)."""
+    """Probability that a single-image example's image is cut into up to ``high_res_max_crops`` crops
+    (multi-image rows keep ``max_crops``)."""
+    high_res_max_crops: int = 24
+    """Maximum crops used when ``p_high_res`` triggers on a single-image example."""
     loss_token_weighting: str = "root_subsegments_root_tokens"
     message_weight: Optional[float] = None
     max_sequence_length: Optional[int] = None
@@ -147,7 +149,7 @@ class NemotronVlDatasetConfig(Config):
             raise OLMoConfigurationError(f"think must be 'strip' or 'keep', got {self.think!r}")
         if self.max_images < 1:
             raise OLMoConfigurationError("max_images must be at least 1")
-        validate_crop_config(self.max_crops, self.p_high_res)
+        validate_crop_config(self.max_crops, self.p_high_res, self.high_res_max_crops)
         validate_sft_message_format(self.message_format)
 
     def build(self, tokenizer) -> "NemotronVlDataset":
@@ -229,8 +231,17 @@ class NemotronVlDataset(EpochSeededExamples):
         paths, turns = parse_nemotron_row(self.row(index), cfg.think)
         if not paths:
             raise ValueError(f"{cfg.name} row {index} has no image")
+        def _open_rgb_white_bg(path: str) -> "Image.Image":
+            with Image.open(path) as im:
+                if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                    rgba = im.convert("RGBA")
+                    bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    bg.alpha_composite(rgba)
+                    return bg.convert("RGB")
+                return im.convert("RGB")
+
         images = [
-            Image.open(os.path.join(cfg.image_root, p)).convert("RGB")
+            _open_rgb_white_bg(os.path.join(cfg.image_root, p))
             for p in paths[: cfg.max_images]
         ]
         seq = encode_sft_example(
@@ -240,6 +251,7 @@ class NemotronVlDataset(EpochSeededExamples):
             max_crops=cfg.max_crops,
             max_images=cfg.max_images,
             p_high_res=cfg.p_high_res if len(images) == 1 else 0.0,
+            high_res_max_crops=cfg.high_res_max_crops,
             loss_token_weighting=cfg.loss_token_weighting,
             message_weight=cfg.message_weight,
             token_ids=cfg.token_ids,

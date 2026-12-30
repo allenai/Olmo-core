@@ -120,3 +120,55 @@ def test_multithreaded_pread_is_race_free(tmp_path):
 
     with ThreadPoolExecutor(max_workers=16) as pool:
         list(pool.map(worker, range(16)))
+
+
+def test_rgba_white_bg_and_high_res_max_crops(tmp_path):
+    import os
+    from PIL import Image
+
+    from olmo_core.data.multimodal.olmo35_layout import (
+        OLMO35_TOKEN_IDS,
+        load_olmo35_sft_tokenizer,
+    )
+
+    local = "/weka/oe-training-default/jasonr/mmsft-eval/tokenizers/dolma2-tokenizer-olmo35-8b97170"
+    if not os.path.isdir(local):
+        pytest.skip("olmo35 tokenizer not available")
+    tokenizer, _ = load_olmo35_sft_tokenizer(local)
+
+    # 1. Fully transparent black-RGB RGBA image must composite onto WHITE (not black!)
+    rgba = np.zeros((128, 128, 4), dtype=np.uint8)  # R=0,G=0,B=0,A=0 -> white after compositing
+    Image.fromarray(rgba, mode="RGBA").save(tmp_path / "alpha.png")
+    # 2. Large image to exercise high_res_max_crops
+    Image.fromarray(np.full((2400, 2400, 3), 120, dtype=np.uint8)).save(tmp_path / "big.jpg")
+    jsonl = tmp_path / "rows.jsonl"
+    jsonl.write_text(
+        json.dumps(_row(["alpha.png"], a="white")) + "\n" + json.dumps(_row(["big.jpg"], a="big")) + "\n"
+    )
+
+    ds_lo = NemotronVlDatasetConfig(
+        name="t",
+        jsonl_path=str(jsonl),
+        image_root=str(tmp_path),
+        p_high_res=1.0,
+        high_res_max_crops=12,
+        token_ids=OLMO35_TOKEN_IDS,
+    ).build(tokenizer)
+    ds_hi = NemotronVlDatasetConfig(
+        name="t",
+        jsonl_path=str(jsonl),
+        image_root=str(tmp_path),
+        p_high_res=1.0,
+        high_res_max_crops=24,
+        token_ids=OLMO35_TOKEN_IDS,
+    ).build(tokenizer)
+
+    ex_alpha = ds_lo.get(0, 0)
+    # Normalized white pixels in SigLIP/CLIP are positive (> +0.5), whereas black pixels are negative (< -0.5)
+    assert float(ex_alpha["images"].mean()) > 0.5, f"RGBA composited onto dark bg: mean={ex_alpha['images'].mean()}"
+
+    ex_lo = ds_lo.get(1, 0)
+    ex_hi = ds_hi.get(1, 0)
+    assert ex_lo["images"].shape[0] <= 13  # global + <=12 crops
+    assert ex_hi["images"].shape[0] > ex_lo["images"].shape[0]
+
