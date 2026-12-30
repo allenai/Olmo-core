@@ -1,5 +1,6 @@
 import dataclasses
 import functools as ft
+import hashlib
 import logging
 import math
 from dataclasses import dataclass
@@ -522,6 +523,15 @@ class ComposableDataLoader(TextDataLoaderBase):
             max_seq_len=self.max_sequence_length,
             v=1,  # tick if logic changes
         )
+        # Per-source shuffles use offsets that can change even when the epoch size is the same.
+        # Hash the whole key so long lists of source lengths fit in a filename.
+        if self.shuffle and self.shuffle_strategy in (
+            ShuffleStrategy.intra_source,
+            ShuffleStrategy.interleaved_source,
+        ):
+            lengths = ",".join(str(len(source)) for source in self.sources_for_this_epoch)
+            digest = hashlib.sha256(f"{global_indices_fname}:{lengths}".encode()).hexdigest()
+            global_indices_fname = f"global_indices_{self.shuffle_strategy}_{digest}"
         return self.work_dir / f"{global_indices_fname}.npy"
 
     def get_global_indices(self) -> np.ndarray:
