@@ -58,6 +58,7 @@ def test_data_loader(tmp_path: Path, num_workers: int):
     "strategy,sizes,expected",
     [
         (ShuffleStrategy.interleaved_source, (4, 2), [1, 2, 1, 2]),
+        (ShuffleStrategy.interleaved_source, (2, 4), [1, 2, 1, 2]),
         (ShuffleStrategy.intra_source, (1, 3), [1, 2, 2, 2]),
     ],
 )
@@ -65,7 +66,9 @@ def test_cached_shuffle_respects_source_boundaries(tmp_path: Path, strategy, siz
     def read(work_dir, lengths):
         sources = [
             ConcatAndChunkInstanceSource(
-                InMemoryTokenSource([i] * (2 * n), work_dir=work_dir),
+                InMemoryTokenSource(
+                    [token for row in range(n) for token in (i, row)], work_dir=work_dir
+                ),
                 sequence_length=2,
                 work_dir=work_dir,
             )
@@ -83,15 +86,18 @@ def test_cached_shuffle_respects_source_boundaries(tmp_path: Path, strategy, siz
             display_source_visualization=False,
         )
         loader.reshuffle(1)
-        return [token for batch in loader for token in batch["input_ids"][:, 0].tolist()]
+        return [pair for batch in loader for pair in batch["input_ids"].tolist()]
 
     # Swapping the lengths keeps the epoch size but changes where the second source starts.
     read(tmp_path, sizes[::-1])
-    assert read(tmp_path, sizes) == read(tmp_path / "fresh", sizes) == expected
+    # When the first source shrinks, the source order can still be right with wrong rows.
+    fresh = read(tmp_path / "fresh", sizes)
+    assert [source for source, _ in fresh] == expected
+    assert read(tmp_path, sizes) == fresh
 
     # Identical boundaries should hit the cache.
     with patch.object(ComposableDataLoader, "_build_global_indices", side_effect=AssertionError):
-        assert read(tmp_path, sizes) == expected
+        assert read(tmp_path, sizes) == fresh
 
 
 def test_data_loader_save_and_restore(tmp_path: Path):
