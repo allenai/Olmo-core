@@ -1343,17 +1343,20 @@ class TransformerConfig(ModelConfig):
         )
 
     @classmethod
-    def gemma3_1B(cls, vocab_size: int = 262208, **kwargs) -> "TransformerConfig":
+    def gemma3_1B(cls, vocab_size: int = 262144, **kwargs) -> "TransformerConfig":
         """
         Gemma 3 1B model config.
         """
         return cls.gemma3_like(
-            d_model=2304,
+            d_model=1152,
             vocab_size=vocab_size,
             n_layers=kwargs.pop("n_layers", 26),
-            n_heads=kwargs.pop("n_heads", 8),
-            n_kv_heads=kwargs.pop("n_kv_heads", 4),
-            hidden_size=kwargs.pop("hidden_size", 9216),
+            n_heads=kwargs.pop("n_heads", 4),
+            n_kv_heads=kwargs.pop("n_kv_heads", 1),
+            hidden_size=kwargs.pop("hidden_size", 6912),
+            head_dim=kwargs.pop("head_dim", 256),
+            local_window_size=kwargs.pop("local_window_size", 512),
+            tie_word_embeddings=kwargs.pop("tie_word_embeddings", True),
             **kwargs,
         )
 
@@ -1388,9 +1391,11 @@ class TransformerConfig(ModelConfig):
             d_model=2560,
             vocab_size=vocab_size,
             n_layers=kwargs.pop("n_layers", 34),
-            n_heads=kwargs.pop("n_heads", 16),
+            n_heads=kwargs.pop("n_heads", 8),
             n_kv_heads=kwargs.pop("n_kv_heads", 4),
             hidden_size=kwargs.pop("hidden_size", 10240),
+            head_dim=kwargs.pop("head_dim", 256),
+            tie_word_embeddings=kwargs.pop("tie_word_embeddings", True),
             **kwargs,
         )
 
@@ -1425,9 +1430,11 @@ class TransformerConfig(ModelConfig):
             d_model=3840,
             vocab_size=vocab_size,
             n_layers=kwargs.pop("n_layers", 48),
-            n_heads=kwargs.pop("n_heads", 24),
+            n_heads=kwargs.pop("n_heads", 16),
             n_kv_heads=kwargs.pop("n_kv_heads", 8),
             hidden_size=kwargs.pop("hidden_size", 15360),
+            head_dim=kwargs.pop("head_dim", 256),
+            tie_word_embeddings=kwargs.pop("tie_word_embeddings", True),
             **kwargs,
         )
 
@@ -1465,6 +1472,10 @@ class TransformerConfig(ModelConfig):
             n_heads=kwargs.pop("n_heads", 32),
             n_kv_heads=kwargs.pop("n_kv_heads", 16),
             hidden_size=kwargs.pop("hidden_size", 21504),
+            head_dim=kwargs.pop("head_dim", 128),
+            # `query_pre_attn_scalar` of the released checkpoint, which is not its head dimension
+            softmax_scale=kwargs.pop("softmax_scale", 168**-0.5),
+            tie_word_embeddings=kwargs.pop("tie_word_embeddings", True),
             **kwargs,
         )
 
@@ -1928,6 +1939,7 @@ class TransformerConfig(ModelConfig):
         n_kv_heads: int,
         hidden_size: int,
         head_dim: Optional[int] = None,
+        softmax_scale: Optional[float] = None,
         gate: Optional[GateConfig] = None,
         activation: ActivationFunction = ActivationFunction.gelu_tanh,
         local_window_size: int = 1024,
@@ -1950,6 +1962,9 @@ class TransformerConfig(ModelConfig):
         - QK-norm for attention score stabilization
         - GeGLU activation (GELU with tanh approximation)
 
+        :param softmax_scale: The attention logit scale, ``head_dim ** -0.5`` when not set. The
+            released Gemma 3 27B model uses ``query_pre_attn_scalar ** -0.5`` with 168, not its head
+            dimension of 128.
         :param local_window_size: Sliding window size for local attention layers.
         :param local_rope_theta: RoPE base frequency for local attention layers.
         :param global_rope_theta: RoPE base frequency for global attention layers.
@@ -1969,6 +1984,7 @@ class TransformerConfig(ModelConfig):
                 n_heads=n_heads,
                 n_kv_heads=n_kv_heads,
                 head_dim=head_dim,
+                softmax_scale=softmax_scale,
                 bias=False,
                 rope=RoPEConfig(name=RoPEType.default, theta=local_rope_theta),
                 gate=gate,

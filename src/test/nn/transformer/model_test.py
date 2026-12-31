@@ -755,7 +755,7 @@ def test_transformer_num_flops_per_token():
 @pytest.mark.parametrize(
     "config_builder,expected_d_model",
     [
-        pytest.param(TransformerConfig.gemma3_1B, 2304, id="gemma3_1B"),
+        pytest.param(TransformerConfig.gemma3_1B, 1152, id="gemma3_1B"),
         pytest.param(TransformerConfig.gemma3_4B, 2560, id="gemma3_4B"),
         pytest.param(TransformerConfig.gemma3_12B, 3840, id="gemma3_12B"),
         pytest.param(TransformerConfig.gemma3_27B, 5376, id="gemma3_27B"),
@@ -783,6 +783,91 @@ def test_gemma3_builder_configs(config_builder, expected_d_model):
     num_actual_params = sum(p.numel() for p in model.parameters())
     assert config.num_params == num_actual_params
     assert model.num_params == num_actual_params
+
+
+@pytest.mark.parametrize(
+    "config_builder,vocab_size,d_model,hidden_size,n_layers,n_heads,n_kv_heads,head_dim,window",
+    [
+        # Values from the `text_config` of the released Gemma 3 checkpoints.
+        pytest.param(
+            TransformerConfig.gemma3_1B, 262144, 1152, 6912, 26, 4, 1, 256, 512, id="gemma3_1B"
+        ),
+        pytest.param(
+            TransformerConfig.gemma3_4B, 262208, 2560, 10240, 34, 8, 4, 256, 1024, id="gemma3_4B"
+        ),
+        pytest.param(
+            TransformerConfig.gemma3_12B, 262208, 3840, 15360, 48, 16, 8, 256, 1024, id="gemma3_12B"
+        ),
+        pytest.param(
+            TransformerConfig.gemma3_27B,
+            262208,
+            5376,
+            21504,
+            62,
+            32,
+            16,
+            128,
+            1024,
+            id="gemma3_27B",
+        ),
+    ],
+)
+def test_gemma3_builder_configs_match_released_checkpoints(
+    config_builder,
+    vocab_size,
+    d_model,
+    hidden_size,
+    n_layers,
+    n_heads,
+    n_kv_heads,
+    head_dim,
+    window,
+):
+    config = config_builder()
+    assert config.vocab_size == vocab_size
+    assert config.d_model == d_model
+    assert config.n_layers == n_layers
+
+    local_block = config.resolved_block_configs[0]
+    assert local_block.feed_forward is not None
+    assert local_block.feed_forward.hidden_size == hidden_size
+    attention = local_block.sequence_mixer
+    assert isinstance(attention, AttentionConfig)
+    assert attention.n_heads == n_heads
+    assert attention.n_kv_heads == n_kv_heads
+    assert attention.head_dim == head_dim
+    assert attention.sliding_window is not None
+    assert attention.sliding_window.pattern == [window]
+    assert config.tie_word_embeddings
+
+
+def test_gemma3_1B_num_params_matches_released_checkpoint():
+    # Parameter count of google/gemma-3-1b-pt (tied embeddings), from the Hub API.
+    assert TransformerConfig.gemma3_1B().num_params == 999_885_952
+
+
+@pytest.mark.parametrize(
+    "config_builder,expected_scale",
+    [
+        # `query_pre_attn_scalar` of the released checkpoints: 256 for 1B, 4B and 12B (the head
+        # dimension, so the default scale), 168 for 27B (not its head dimension of 128).
+        pytest.param(TransformerConfig.gemma3_1B, 256**-0.5, id="gemma3_1B"),
+        pytest.param(TransformerConfig.gemma3_4B, 256**-0.5, id="gemma3_4B"),
+        pytest.param(TransformerConfig.gemma3_12B, 256**-0.5, id="gemma3_12B"),
+        pytest.param(TransformerConfig.gemma3_27B, 168**-0.5, id="gemma3_27B"),
+    ],
+)
+def test_gemma3_attention_scale_matches_released_checkpoints(config_builder, expected_scale):
+    config = config_builder()
+    for layer_idx in (0, config.n_layers - 1):  # a local and a global layer
+        block = config.resolved_block_configs[layer_idx % len(config.resolved_block_configs)]
+        attention = block.sequence_mixer.build(
+            config.d_model, layer_idx=layer_idx, n_layers=config.n_layers, init_device="meta"
+        )
+        scale = attention.backend.scale  # type: ignore[attr-defined]
+        assert (scale if scale is not None else attention.head_dim**-0.5) == pytest.approx(
+            expected_scale
+        )
 
 
 def test_gemma3_hybrid_local_global_attention():
