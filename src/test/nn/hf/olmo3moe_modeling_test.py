@@ -146,6 +146,31 @@ def test_olmo3moe_logprobs_match_after_conversion_roundtrip():
 
 
 @requires_olmo3moe
+@pytest.mark.parametrize("per_layer_type", [False, True])
+def test_olmo3moe_from_pretrained_restores_rope(tmp_path, per_layer_type):
+    from olmo_core.nn.moe.v2.hf.modeling_olmo3moe import Olmo3MoeForCausalLM
+
+    config = _small_config()
+    rope_parameters = {"rope_type": "linear", "rope_theta": 10000.0, "factor": 4.0}
+    if per_layer_type:
+        default = {"rope_type": "default", "rope_theta": 10000.0}
+        rope_parameters = {"full_attention": rope_parameters, "sliding_attention": default}
+    config = type(config)(**{**config.to_dict(), "rope_parameters": rope_parameters})
+    model = Olmo3MoeForCausalLM(config).eval()
+    model.save_pretrained(tmp_path)
+    reloaded = Olmo3MoeForCausalLM.from_pretrained(tmp_path).eval()
+
+    expected_buffers = dict(model.named_buffers())
+    assert any(name.endswith("inv_freq") for name in expected_buffers)
+    for name, buffer in reloaded.named_buffers():
+        torch.testing.assert_close(buffer, expected_buffers[name], rtol=0, atol=0)
+
+    input_ids = torch.arange(1, 17).unsqueeze(0)
+    with torch.no_grad():
+        torch.testing.assert_close(reloaded(input_ids).logits, model(input_ids).logits)
+
+
+@requires_olmo3moe
 @pytest.mark.parametrize("use_cache", [None, False, True])
 def test_scalable_softmax_rejects_supplied_cache(use_cache):
     from transformers.cache_utils import DynamicCache
