@@ -5,6 +5,7 @@ from typing import Optional, Union, cast
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers import initialization as init
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.generation.utils import GenerationMixin
@@ -1002,6 +1003,21 @@ class Olmo3MoePreTrainedModel(PreTrainedModel):
         "hidden_states": Olmo3MoeDecoderLayer,
         "attentions": Olmo3MoeAttention,
     }
+
+    @torch.no_grad()
+    def _init_weights(self, module):
+        super()._init_weights(module)
+        # `from_pretrained` leaves non-persistent buffers uninitialized. The base class only
+        # recomputes `inv_freq`, not the prefixed buffers of the per-layer-type RoPE modules.
+        if isinstance(module, Olmo3MoeRotaryEmbedding) and module.layer_type is not None:
+            layer_type = module.layer_type
+            rope_type = module.rope_type[layer_type]
+            rope_init_fn: Callable = module.compute_default_rope_parameters
+            if rope_type != "default":
+                rope_init_fn = ROPE_INIT_FUNCTIONS[rope_type]
+            inv_freq, _ = rope_init_fn(module.config, layer_type=layer_type)
+            init.copy_(getattr(module, f"{layer_type}_inv_freq"), inv_freq)
+            init.copy_(getattr(module, f"{layer_type}_original_inv_freq"), inv_freq)
 
 
 class Olmo3MoeRMSNorm(nn.Module):
