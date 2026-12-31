@@ -1119,7 +1119,8 @@ class Transformer(nn.Module):
                 log.info(f"Wrapped '{name}' for activation checkpointing")
                 wrapped_modules.add(name)
         else:
-            for block_idx, block in enumerate(self.blocks.values()):
+            for block_key, block in list(self.blocks.items()):
+                block_idx = int(block_key)
                 if mode == TransformerActivationCheckpointingMode.selected_blocks:
                     assert block_interval is not None
                     if block_idx % block_interval == 0:
@@ -1150,7 +1151,7 @@ class Transformer(nn.Module):
                         determinism_check=determinism_check,
                     )
 
-                self.blocks.register_module(str(block_idx), block)
+                self.blocks.register_module(block_key, block)
 
     def apply_compile(self):
         """
