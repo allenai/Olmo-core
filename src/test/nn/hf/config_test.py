@@ -22,8 +22,9 @@ def test_get_hf_config():
     assert hf_config.num_hidden_layers == model_config.n_layers
 
 
-def test_get_hf_config_rejects_custom_softmax_scale():
-    model_config = TransformerConfig.olmo2_190M(4096)
+@pytest.mark.parametrize("preset", ["olmo2_190M", "smallmoe"])
+def test_get_hf_config_rejects_custom_softmax_scale(preset):
+    model_config = getattr(TransformerConfig, preset)(4096)
     model_config.block.sequence_mixer.softmax_scale = 0.1
     model = model_config.build()
 

@@ -193,6 +193,20 @@ def test_get_hybrid_hf_config_model_type(hybrid_model: Transformer):
 
 
 @requires_fla
+def test_get_hybrid_hf_config_rejects_custom_softmax_scale(
+    hybrid_model_config: TransformerConfig,
+):
+    assert isinstance(hybrid_model_config.block, dict)
+    mixer = hybrid_model_config.block["attn"].sequence_mixer
+    assert isinstance(mixer, AttentionConfig)
+    mixer.softmax_scale = 0.1
+    model = hybrid_model_config.build()
+
+    with pytest.raises(NotImplementedError, match="softmax scale"):
+        get_hybrid_hf_config(model, get_hybrid_layer_types(model))
+
+
+@requires_fla
 def test_get_hybrid_hf_config_layer_types(hybrid_model: Transformer):
     layer_types = get_hybrid_layer_types(hybrid_model)
     hf_config = get_hybrid_hf_config(hybrid_model, layer_types, max_seq_len=256)

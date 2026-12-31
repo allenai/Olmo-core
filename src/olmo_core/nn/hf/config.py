@@ -82,6 +82,19 @@ def _validate_olmo3moe_router_selection(router: Any) -> None:
         )
 
 
+def _validate_default_softmax_scale(blocks) -> None:
+    for block in blocks:
+        attention = block.attention
+        if (
+            isinstance(attention, Attention)
+            and attention.backend is not None
+            and attention.backend.scale not in (None, attention.head_dim**-0.5)
+        ):
+            raise NotImplementedError(
+                "HF export does not support a custom attention softmax scale."
+            )
+
+
 def _get_flex_olmo_config(model: MoETransformer) -> PretrainedConfig:
     blocks = list(model.blocks.values())
     for block in blocks:
@@ -103,6 +116,8 @@ def _get_flex_olmo_config(model: MoETransformer) -> PretrainedConfig:
             raise NotImplementedError(
                 f"Attention does not use rope, unable to build HF config for {model.__class__.__name__}"
             )
+
+    _validate_default_softmax_scale(blocks)
 
     block = blocks[0]
     assert isinstance(block, MoEReorderedNormTransformerBlock)
@@ -772,12 +787,7 @@ def get_hf_config(model: Transformer) -> PretrainedConfig:
     if first_block.attention.backend is None:
         raise ValueError("Attention backend is not set.")
 
-    for block in blocks:
-        attention = block.attention
-        if attention.backend.scale not in (None, attention.head_dim**-0.5):
-            raise NotImplementedError(
-                "HF export does not support a custom attention softmax scale."
-            )
+    _validate_default_softmax_scale(blocks)
 
     has_rope = first_block.attention.rope is not None
 
@@ -1003,6 +1013,7 @@ def get_hybrid_hf_config(
     :param max_seq_len: Maximum sequence length for ``max_position_embeddings``.
     """
     blocks = list(model.blocks.values())
+    _validate_default_softmax_scale(blocks)
 
     attn_block: Optional[TransformerBlock] = None
     gdn_block: Optional[TransformerBlock] = None
