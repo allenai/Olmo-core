@@ -30,10 +30,12 @@ from .moe_numerics import core_combine, core_swiglu
 
 
 def _create_mask_compat(mask_fn: Callable, **kwargs):
-    """Call Transformers mask helpers across the `input_embeds` rename."""
+    """Call Transformers mask helpers across the `input_embeds` and `cache` renames."""
     params = set(signature(mask_fn).parameters)
     if "input_embeds" in params and "inputs_embeds" in kwargs:
         kwargs["input_embeds"] = kwargs.pop("inputs_embeds")
+    if "cache" in params and "past_key_values" in kwargs:
+        kwargs["cache"] = kwargs.pop("past_key_values")
     return mask_fn(**{k: v for k, v in kwargs.items() if k in params})
 
 
@@ -1091,15 +1093,22 @@ class Olmo3MoeModel(Olmo3MoePreTrainedModel):
         inputs_embeds: Optional[torch.FloatTensor] = None,
         cache_position: Optional[torch.Tensor] = None,
         use_cache: Optional[bool] = None,
+        cache: Optional[Cache] = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPast:
         r"""
+        cache (`Cache`, *optional*):
+            Same as `past_key_values`. Transformers 5.24 renamed the argument, and `generate`
+            passes the KV cache under this name since then.
         cache_position (`torch.Tensor`, *optional*):
             Indices describing the positions of input tokens in the sequence. This is used to
             update a static cache in the correct position and to infer `position_ids` when those
             are not provided. Scalable softmax instead infers visible-token positions from a
             supplied 2D padding mask. Prepared masks require explicit `position_ids`.
         """
+        if cache is not None:
+            past_key_values = cache
+
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 

@@ -163,6 +163,35 @@ def test_scalable_softmax_rejects_supplied_cache(use_cache):
 
 
 @requires_olmo3moe
+def test_olmo3moe_continues_from_cache_argument():
+    """Transformers 5.24 renamed ``past_key_values`` to ``cache``."""
+    from olmo_core.nn.moe.v2.hf.modeling_olmo3moe import Olmo3MoeForCausalLM
+
+    model = Olmo3MoeForCausalLM(_small_config()).eval()
+    input_ids = torch.arange(2, 12).unsqueeze(0)
+    with torch.no_grad():
+        expected = model(input_ids, use_cache=False).logits
+        prefill = model(input_ids[:, :6], use_cache=True)
+        torch.testing.assert_close(prefill.logits, expected[:, :6])
+        actual = model(input_ids[:, 6:], cache=prefill.past_key_values, use_cache=True).logits
+    torch.testing.assert_close(actual, expected[:, 6:])
+
+
+@requires_olmo3moe
+def test_olmo3moe_cached_generation_matches_uncached():
+    from olmo_core.nn.moe.v2.hf.modeling_olmo3moe import Olmo3MoeForCausalLM
+
+    model = Olmo3MoeForCausalLM(_small_config()).eval()
+    # The second row is left-padded.
+    input_ids = torch.tensor([[2, 3, 4, 5, 6, 7], [1, 1, 8, 9, 10, 11]])
+    inputs = dict(input_ids=input_ids, attention_mask=(input_ids != 1).long())
+    generation = dict(max_new_tokens=8, do_sample=False)
+    expected = model.generate(**inputs, use_cache=False, **generation)
+    actual = model.generate(**inputs, use_cache=True, **generation)
+    torch.testing.assert_close(actual, expected)
+
+
+@requires_olmo3moe
 def test_olmo3moe_kda_rejects_padding_mask_before_attention():
     from olmo_core.nn.moe.v2.hf.modeling_olmo3moe import _validate_linear_attention_mask
 
