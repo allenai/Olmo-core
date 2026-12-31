@@ -1,7 +1,7 @@
 import logging
 from dataclasses import replace
 from test.nn.attention.attention_test import BF16_ATOL, BF16_RTOL
-from typing import Optional, cast
+from typing import Optional, Set, cast
 
 import pytest
 import torch
@@ -43,6 +43,7 @@ from olmo_core.nn.transformer import (
     MoEHybridTransformerBlockBase,
     MoEReorderedNormTransformerBlock,
     MoETransformer,
+    TransformerActivationCheckpointingMode,
     TransformerBlockConfig,
     TransformerBlockType,
     TransformerConfig,
@@ -1046,3 +1047,70 @@ def test_fsdp_tied_word_embeddings():
         backend="nccl",
         start_method="spawn",
     )
+
+
+@pytest.mark.parametrize(
+    "mode, block_interval, expected_wrapped_keys",
+    [
+        pytest.param(TransformerActivationCheckpointingMode.full, None, {"3", "4"}, id="full"),
+        pytest.param(
+            TransformerActivationCheckpointingMode.selected_ops, None, {"3", "4"}, id="selected-ops"
+        ),
+        pytest.param(
+            TransformerActivationCheckpointingMode.selected_blocks, 2, {"4"}, id="selected-blocks"
+        ),
+    ],
+)
+def test_apply_activation_checkpointing_preserves_pipeline_stage_block_keys(
+    mode: TransformerActivationCheckpointingMode,
+    block_interval: Optional[int],
+    expected_wrapped_keys: Set[str],
+):
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
+
+    config = TransformerConfig.llama_like(
+        d_model=32,
+        vocab_size=64,
+        n_layers=5,
+        n_heads=2,
+        attn_backend=AttentionBackendName.torch,
+    )
+
+    ref_model = config.build(init_device="cpu")
+    seed_all(42)
+    ref_model.init_weights(device=torch.device("cpu"), max_seq_len=16)
+    # Simulate pipeline stage 1 holding only global blocks 3 and 4 (no embeddings).
+    ref_model.embeddings = None  # type: ignore[assignment]
+    for k in ("0", "1", "2"):
+        del ref_model.blocks[k]
+
+    ac_model = config.build(init_device="cpu")
+    seed_all(42)
+    ac_model.init_weights(device=torch.device("cpu"), max_seq_len=16)
+    ac_model.embeddings = None  # type: ignore[assignment]
+    for k in ("0", "1", "2"):
+        del ac_model.blocks[k]
+
+    ac_model.apply_activation_checkpointing(mode=mode, block_interval=block_interval)
+
+    assert list(ac_model.blocks.keys()) == ["3", "4"]
+    wrapped_keys = {k for k, blk in ac_model.blocks.items() if isinstance(blk, CheckpointWrapper)}
+    assert wrapped_keys == expected_wrapped_keys
+
+    seed_all(123)
+    x_data = torch.randn(2, 6, 32)
+    x_ref = x_data.clone().requires_grad_(True)
+    x_ac = x_data.clone().requires_grad_(True)
+
+    ref_out = ref_model(x_ref)
+    ac_out = ac_model(x_ac)
+    torch.testing.assert_close(ac_out, ref_out)
+
+    ref_out.sum().backward()
+    ac_out.sum().backward()
+    assert x_ref.grad is not None and x_ac.grad is not None
+    torch.testing.assert_close(x_ac.grad, x_ref.grad)
+    for k in ("3", "4"):
+        for p_ac, p_ref in zip(ac_model.blocks[k].parameters(), ref_model.blocks[k].parameters()):
+            assert p_ac.grad is not None and p_ref.grad is not None
+            torch.testing.assert_close(p_ac.grad, p_ref.grad)
