@@ -149,7 +149,15 @@ class EvaluatorCallback(Callback):
                 batch = move_to_device(batch, get_default_device())
                 with torch.no_grad():
                     # Run forward pass, get logits and un-reduced CE loss.
-                    labels = get_labels(batch)
+                    if isinstance(evaluator, LMEvaluator):
+                        ignore_index = getattr(
+                            self.trainer.train_module, "label_ignore_index", -100
+                        )
+                        labels = get_labels(batch, label_ignore_index=ignore_index)
+                        # Align the metric mask with next-token losses before CP/TP sharding.
+                        batch["label_mask"] = labels.ne(ignore_index)
+                    else:
+                        labels = get_labels(batch)
                     output = self.trainer.train_module.eval_batch(batch, labels=labels)
                     assert isinstance(output, LMOutputWithLoss)
                     logits, _, ce_loss, _ = output
