@@ -73,3 +73,63 @@ def test_concatenated_document_source(tmp_path: Path):
     source3 = source1 + source2
     assert isinstance(source3, ConcatenatedDocumentSource)
     assert len(source3.sources) == 4
+
+
+def test_concatenated_source_fingerprint_uses_child_fingerprints(tmp_path: Path):
+    import numpy as np
+
+    from olmo_core.data.composable.numpy_document_source import NumpyDocumentSource
+    from olmo_core.data.types import LongDocStrategy
+
+    dtype = np.uint16
+    path = tmp_path / "tokens.npy"
+    data = [1, 2, 3, 0, 4, 5, 6, 7, 8, 9, 0]
+    mmap = np.memmap(path, mode="w+", dtype=dtype, shape=(len(data),))
+    mmap[:] = data
+    mmap.flush()
+
+    base = NumpyDocumentSource(
+        source_paths=[path],
+        dtype=dtype,
+        tokenizer=TokenizerConfig(vocab_size=32_000, eos_token_id=0, pad_token_id=-1),
+        work_dir=tmp_path,
+    )
+    with_max_len = NumpyDocumentSource(
+        source_paths=[path],
+        dtype=dtype,
+        tokenizer=TokenizerConfig(vocab_size=32_000, eos_token_id=0, pad_token_id=-1),
+        max_document_length=4,
+        long_doc_strategy=LongDocStrategy.truncate,
+        work_dir=tmp_path,
+    )
+    with_fragment = NumpyDocumentSource(
+        source_paths=[path],
+        dtype=dtype,
+        tokenizer=TokenizerConfig(vocab_size=32_000, eos_token_id=0, pad_token_id=-1),
+        max_document_length=4,
+        long_doc_strategy=LongDocStrategy.fragment,
+        work_dir=tmp_path,
+    )
+    with_diff_eos = NumpyDocumentSource(
+        source_paths=[path],
+        dtype=dtype,
+        tokenizer=TokenizerConfig(vocab_size=32_000, eos_token_id=2, pad_token_id=-1),
+        work_dir=tmp_path,
+    )
+
+    assert base.fingerprint != with_max_len.fingerprint
+    assert with_max_len.fingerprint != with_fragment.fingerprint
+    assert base.fingerprint != with_diff_eos.fingerprint
+
+    # All of these share the same NumpyDocumentSource repr (same source_paths),
+    # so ConcatenatedDocumentSource must hash child fingerprints rather than repr().
+    for left, right in ((base, with_max_len), (with_max_len, with_fragment), (base, with_diff_eos)):
+        assert (
+            ConcatenatedDocumentSource(left, work_dir=tmp_path).fingerprint
+            != ConcatenatedDocumentSource(right, work_dir=tmp_path).fingerprint
+        )
+
+    assert (
+        ConcatenatedDocumentSource(base, work_dir=tmp_path).fingerprint
+        == ConcatenatedDocumentSource(base, work_dir=tmp_path).fingerprint
+    )

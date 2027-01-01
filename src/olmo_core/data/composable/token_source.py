@@ -518,7 +518,7 @@ class ConcatenatedTokenSource(TokenSource):
         sha256_hash = hashlib.sha256()
         sha256_hash.update((f"class={self.__class__.__name__},").encode())
         for source in self.sources:
-            sha256_hash.update(f"{source=},".encode())
+            sha256_hash.update(f"source={source.fingerprint},".encode())
         return sha256_hash.hexdigest()
 
     @property

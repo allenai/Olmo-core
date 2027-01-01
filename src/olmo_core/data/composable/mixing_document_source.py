@@ -209,7 +209,9 @@ class MixingDocumentSource(DocumentSource):
     @ft.cached_property
     def fingerprint(self) -> str:
         sha256_hash = hashlib.sha256()
-        sha256_hash.update((f"class={self.__class__.__name__},source={self._source}").encode())
+        sha256_hash.update(
+            (f"class={self.__class__.__name__},source={self._source.fingerprint}").encode()
+        )
         return sha256_hash.hexdigest()
 
     @property
