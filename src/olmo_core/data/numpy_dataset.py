@@ -2146,6 +2146,16 @@ class VSLGrowthCurriculum(VSLCurriculum):
             out.append(n)
         if total < num_batches:
             out[-1] += num_batches - total
+        elif total > num_batches:
+            # Keep existing schedules unchanged. Trim the largest upward rounding errors
+            # first, comparing the numerators since all quotas have the same denominator.
+            order = sorted(
+                range(len(out)),
+                key=lambda i: out[i] * divisor - odds[i] * num_batches,
+                reverse=True,
+            )
+            for i in order[: total - num_batches]:
+                out[i] -= 1
         return out
 
 
