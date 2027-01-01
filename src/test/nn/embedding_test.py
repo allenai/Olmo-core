@@ -89,3 +89,24 @@ def test_n_extra_vocab_rejected_for_other_transformer_types(name):
     cfg.name = TransformerType(name)
     with pytest.raises(OLMoConfigurationError, match="n_extra_vocab"):
         cfg.__post_init__()
+
+
+@pytest.mark.parametrize("tied", [True, False])
+def test_split_vocab_param_counts(tied: bool):
+    cfg = TransformerConfig.olmo3_1M(
+        vocab_size=BASE,
+        n_extra_vocab=EXTRA,
+        attn_backend=AttentionBackendName.torch,
+        tie_word_embeddings=tied,
+    )
+    model = cfg.build(init_device="cpu")
+    model.init_weights()
+
+    actual_total = sum(p.numel() for p in model.parameters())
+    actual_emb = sum(p.numel() for p in model.embeddings.parameters())
+    actual_non_emb = actual_total - actual_emb
+
+    assert cfg.num_params == actual_total == model.num_params
+    assert cfg.num_active_params == actual_total
+    assert cfg.num_non_embedding_params == actual_non_emb == model.num_non_embedding_params
+    assert cfg.num_active_non_embedding_params == actual_non_emb

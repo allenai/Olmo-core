@@ -521,7 +521,7 @@ class TransformerConfig(ModelConfig):
         num_params = 0
 
         # Embedding params.
-        num_params += self.d_model * self.vocab_size
+        num_params += self.d_model * (self.vocab_size + self.n_extra_vocab)
         if self.embedding_norm is not None:
             num_params += self.embedding_norm.num_params(self.d_model)
 
@@ -546,7 +546,7 @@ class TransformerConfig(ModelConfig):
         num_active_params = 0
 
         # Embedding params.
-        num_active_params += self.d_model * self.vocab_size
+        num_active_params += self.d_model * (self.vocab_size + self.n_extra_vocab)
         if self.embedding_norm is not None:
             num_active_params += self.embedding_norm.num_params(self.d_model)
 
@@ -568,14 +568,14 @@ class TransformerConfig(ModelConfig):
         """
         The number of parameters excluding embedding parameters.
         """
-        return self.num_params - self.d_model * self.vocab_size
+        return self.num_params - self.d_model * (self.vocab_size + self.n_extra_vocab)
 
     @property
     def num_active_non_embedding_params(self) -> int:
         """
         The number of active parameters excluding embedding parameters.
         """
-        return self.num_active_params - self.d_model * self.vocab_size
+        return self.num_active_params - self.d_model * (self.vocab_size + self.n_extra_vocab)
 
     @classmethod
     def olmo2_1M(cls, vocab_size: int, **kwargs) -> "TransformerConfig":

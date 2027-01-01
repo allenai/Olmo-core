@@ -1292,7 +1292,7 @@ class Transformer(nn.Module):
 
     @cached_property
     def num_non_embedding_params(self) -> int:
-        return self.num_params - self.embeddings.weight.numel()
+        return self.num_params - sum(p.numel() for p in self.embeddings.parameters())
 
     def num_flops_per_token(self, seq_len: int) -> int:
         """
