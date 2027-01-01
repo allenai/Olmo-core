@@ -83,6 +83,8 @@ __all__ = [
 
 log = logging.getLogger(__name__)
 
+CP_DOC_SHARD_LENGTH_MULTIPLE = 16
+
 
 class Transformer(nn.Module):
     """
@@ -629,7 +631,7 @@ class Transformer(nn.Module):
                     seq_dims=seq_dims,
                     cu_doc_lens=cu_doc_lens,
                     pad_values=pad_values,
-                    length_multiple=16,
+                    length_multiple=CP_DOC_SHARD_LENGTH_MULTIPLE,
                 )
                 for key, value in additional_inputs.items():
                     all_block_kwargs[key] = move_to_device(value, self.device)

@@ -16,7 +16,11 @@ from torch.distributed.tensor import DTensor
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.optim import Optimizer
 
-from olmo_core.data.utils import get_labels, split_batch
+from olmo_core.data.utils import (
+    get_cumulative_document_lengths,
+    get_labels,
+    split_batch,
+)
 from olmo_core.distributed.checkpoint import (
     merge_state_dicts,
     prune_state_dict,
@@ -38,6 +42,7 @@ from olmo_core.float8 import Float8Config
 from olmo_core.nn.lm_head import LMOutputWithLoss
 from olmo_core.nn.transformer import Transformer
 from olmo_core.nn.transformer.config import TransformerActivationCheckpointingMode
+from olmo_core.nn.transformer.model import CP_DOC_SHARD_LENGTH_MULTIPLE
 from olmo_core.optim import OptimConfig, SkipStepOptimizer
 from olmo_core.optim.scheduler import Scheduler
 from olmo_core.utils import (
@@ -562,12 +567,22 @@ class TransformerTrainModule(TrainModule):
         # sharded ce_loss output shape. CP shards first (S -> S/CP), then TP shards further
         # (S/CP -> S/(CP*TP)).
         if self.cp_enabled and "label_mask" in model_kwargs:
-            assert self.model._cp_load_balancer is not None
-            (label_mask,) = self.model._cp_load_balancer.batch_shard(
-                inputs=[model_kwargs["label_mask"]],
-                seq_dims=[1],
-                pad_values=[0],
-            )
+            balancer = self.model._cp_load_balancer
+            assert balancer is not None
+            doc_lens = model_kwargs.get("doc_lens")
+            if doc_lens is not None and model_kwargs.get("max_doc_lens") is not None:
+                # Match the per-document padding and token order used for labels in Transformer.
+                (label_mask,), _ = balancer.batch_shard_by_document(
+                    inputs=[model_kwargs["label_mask"]],
+                    seq_dims=[1],
+                    cu_doc_lens=get_cumulative_document_lengths(doc_lens),
+                    pad_values=[0],
+                    length_multiple=CP_DOC_SHARD_LENGTH_MULTIPLE,
+                )
+            else:
+                (label_mask,) = balancer.batch_shard(
+                    inputs=[model_kwargs["label_mask"]], seq_dims=[1], pad_values=[0]
+                )
             model_kwargs["label_mask"] = label_mask.to(torch.bool)
 
         if self.tp_enabled and "label_mask" in model_kwargs:
