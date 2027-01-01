@@ -593,5 +593,160 @@ def test_split_vocab_extra_rows_match_base_rows_init(init_method):
     assert extra_std == pytest.approx(base_std, rel=0.1)
 
 
+@pytest.mark.parametrize(
+    "init_method",
+    [InitMethod.normal, InitMethod.llama, InitMethod.llama_depth, InitMethod.fan_in],
+    ids=lambda m: m.value,
+)
+def test_moe_shared_mlp_initialized_with_init_method(init_method: InitMethod):
+    d_model = 256
+    n_layers = 2
+    expert_hidden_size = 512
+    shared_hidden_size = 1024
+
+    def _build_and_init(init_seed: int):
+        config = TransformerConfig(
+            name=TransformerType.moe,
+            d_model=d_model,
+            n_layers=n_layers,
+            vocab_size=1000,
+            init_method=init_method,
+            init_seed=init_seed,
+            block=TransformerBlockConfig(
+                name=TransformerBlockType.moe,
+                sequence_mixer=AttentionConfig(n_heads=4, backend=AttentionBackendName.torch),
+                feed_forward_moe=MoEConfig(
+                    num_experts=4,
+                    hidden_size=expert_hidden_size,
+                    shared_mlp=FeedForwardConfig(hidden_size=shared_hidden_size, bias=False),
+                ),
+                layer_norm=LayerNormConfig(name=LayerNormType.rms, bias=False),
+            ),
+            lm_head=LMHeadConfig(bias=False),
+        )
+        model = config.build(init_device="meta")
+        model.init_weights(device=torch.device("cpu"))
+        return model
+
+    model = _build_and_init(42)
+    model_same_seed = _build_and_init(42)
+
+    base_std = 0.02
+
+    for block_idx in ("0", "1"):
+        moe = model.blocks[block_idx].feed_forward_moe
+        shared_mlp = moe.shared_mlp
+        assert shared_mlp is not None
+
+        # Seeded initialization must be deterministic across runs (default nn.Linear init uses global RNG).
+        shared_same_seed = model_same_seed.blocks[block_idx].feed_forward_moe.shared_mlp
+        assert shared_same_seed is not None
+        assert torch.equal(shared_mlp.w1.weight, shared_same_seed.w1.weight)
+        assert torch.equal(shared_mlp.w2.weight, shared_same_seed.w2.weight)
+        assert torch.equal(shared_mlp.w3.weight, shared_same_seed.w3.weight)
+
+        if init_method == InitMethod.llama:
+            residual_std = base_std / math.sqrt(2 * n_layers)
+        elif init_method == InitMethod.llama_depth:
+            residual_std = base_std / math.sqrt(2 * (int(block_idx) + 1))
+        else:
+            residual_std = base_std
+
+        for name, proj in (("w1", shared_mlp.w1), ("w2", shared_mlp.w2), ("w3", shared_mlp.w3)):
+            if init_method == InitMethod.fan_in:
+                expected = proj.in_features**-0.5
+            elif name == "w1":
+                expected = base_std
+            else:
+                expected = residual_std
+            _assert_std(proj.weight, expected, f"blocks.{block_idx}.shared_mlp.{name}", rtol=0.2)
+
+
+@pytest.mark.parametrize("d_model", [256, 512])
+def test_fan_in_init_moe_v2_shared_experts_and_router(d_model: int):
+    from olmo_core.config import DType
+    from olmo_core.nn.ddp.block import OLMoDDPTransformerBlockConfig
+    from olmo_core.nn.moe import MoERouterGatingFunction
+    from olmo_core.nn.moe.v2.ep_config import ExpertParallelConfig, ExpertParallelPath
+    from olmo_core.nn.moe.v2.routed_experts import RoutedExpertsConfig
+    from olmo_core.nn.moe.v2.router import MoERouterConfigV2
+    from olmo_core.nn.moe.v2.shared_experts import SharedExpertsConfig
+    from olmo_core.nn.transformer import OLMoDDPModelConfig
+
+    routed_hidden_size = d_model * 2
+    shared_hidden_size = d_model * 4
+    layer_norm = LayerNormConfig(name=LayerNormType.rms, eps=1e-6, bias=False, dtype=DType.float32)
+    block_cfg = OLMoDDPTransformerBlockConfig(
+        name=TransformerBlockType.moe_fused_v2,
+        sequence_mixer=AttentionConfig(
+            n_heads=d_model // 64,
+            n_kv_heads=d_model // 64,
+            bias=False,
+            backend=AttentionBackendName.torch,
+            dtype=DType.float32,
+        ),
+        layer_norm=layer_norm,
+        routed_experts=RoutedExpertsConfig(
+            d_model=d_model,
+            hidden_size=routed_hidden_size,
+            num_experts=4,
+            bias=False,
+            dtype=DType.float32,
+        ),
+        routed_experts_router=MoERouterConfigV2(
+            d_model=d_model,
+            num_experts=4,
+            top_k=2,
+            gating_function=MoERouterGatingFunction.softmax,
+            uniform_expert_assignment=False,
+            lb_loss_weight=None,
+            z_loss_weight=None,
+            dtype=DType.float32,
+        ),
+        shared_experts=SharedExpertsConfig(
+            d_model=d_model,
+            hidden_size=shared_hidden_size,
+            num_experts=2,
+            bias=False,
+            dtype=DType.float32,
+        ),
+        shared_experts_router=MoERouterConfigV2(
+            d_model=d_model,
+            num_experts=2,
+            top_k=2,
+            gating_function=MoERouterGatingFunction.softmax,
+            uniform_expert_assignment=False,
+            lb_loss_weight=None,
+            z_loss_weight=None,
+            dtype=DType.float32,
+        ),
+        ep=ExpertParallelConfig(path=ExpertParallelPath.no_sync_1d),
+    )
+    config = OLMoDDPModelConfig(
+        name=TransformerType.moe_fused_v2,
+        d_model=d_model,
+        vocab_size=1000,
+        n_layers=1,
+        init_method=InitMethod.fan_in,
+        init_seed=42,
+        lm_head=LMHeadConfig(bias=False, dtype=DType.float32),
+        block=block_cfg,
+        recompute_each_block=False,
+        recompute_all_blocks_by_chunk=False,
+    )
+    model = config.build(init_device="meta")
+    model.init_weights(device=torch.device("cpu"))
+
+    block = model.blocks["0"]
+    assert block.shared_experts_router is not None
+    assert block.shared_experts is not None
+
+    expected_d = d_model**-0.5
+    expected_shared_h = shared_hidden_size**-0.5
+    _assert_std(block.shared_experts_router.weight, expected_d, "shared_experts_router", rtol=0.3)
+    _assert_std(block.shared_experts.w_up_gate, expected_d, "shared_experts.w_up_gate", rtol=0.3)
+    _assert_std(block.shared_experts.w_down, expected_shared_h, "shared_experts.w_down", rtol=0.3)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

@@ -338,6 +338,7 @@ class InitMethod(StrEnum):
                 )
             return
 
+        shared_mlp_std = std
         if self == InitMethod.llama:
             std = std / (2 * num_blocks) ** 0.5
         elif self == InitMethod.llama_depth:
@@ -406,6 +407,16 @@ class InitMethod(StrEnum):
             b=3 * std,
             generator=generator,
         )
+
+        if m.shared_mlp is not None:
+            self.init_feed_forward(
+                m.shared_mlp,
+                d_model=d_model,
+                block_idx=block_idx,
+                num_blocks=num_blocks,
+                std=shared_mlp_std,
+                generator=generator,
+            )
 
     def init_moe_v2(
         self,
@@ -488,13 +499,16 @@ class InitMethod(StrEnum):
             return
 
         if b.shared_experts_router:
+            shared_router_std = (
+                b.shared_experts_router.d_model**-0.5 if self == InitMethod.fan_in else std
+            )
             _apply_init(
                 nn.init.trunc_normal_,
                 b.shared_experts_router.weight,
                 mean=0.0,
-                std=std,
-                a=-3 * std,
-                b=3 * std,
+                std=shared_router_std,
+                a=-3 * shared_router_std,
+                b=3 * shared_router_std,
                 generator=generator,
             )
             if b.shared_experts_router.bias is not None:
@@ -555,21 +569,27 @@ class InitMethod(StrEnum):
                 _apply_init(nn.init.zeros_, b.routed_experts.b_down)
 
         if b.shared_experts:
+            shared_up_gate_std = (
+                b.shared_experts.d_model**-0.5 if self == InitMethod.fan_in else std
+            )
             _apply_init(
                 nn.init.trunc_normal_,
                 b.shared_experts.w_up_gate,
                 mean=0.0,
-                std=std,
-                a=-3 * std,
-                b=3 * std,
+                std=shared_up_gate_std,
+                a=-3 * shared_up_gate_std,
+                b=3 * shared_up_gate_std,
                 generator=generator,
+            )
+            shared_down_std = (
+                b.shared_experts.hidden_size**-0.5 if self == InitMethod.fan_in else std
             )
             _apply_init(
                 nn.init.trunc_normal_,
                 b.shared_experts.w_down,
                 mean=0.0,
-                std=std,
-                a=-3 * std,
-                b=3 * std,
+                std=shared_down_std,
+                a=-3 * shared_down_std,
+                b=3 * shared_down_std,
                 generator=generator,
             )
