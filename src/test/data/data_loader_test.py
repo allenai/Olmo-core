@@ -12,6 +12,7 @@ from olmo_core.data import (
     NumpyVSLDataLoader,
     NumpyVSLDataset,
     VSLCurriculum,
+    VSLGrowLinearCurriculum,
     VSLGrowP2Curriculum,
     VSLNaturalCurriculum,
 )
@@ -446,3 +447,16 @@ def test_vsl_data_loader(
     # Make sure batches were unique.
     all_tokens_less_eos = [t for t in all_tokens if t != 0]
     assert len(set(all_tokens_less_eos)) == len(all_tokens_less_eos)
+
+
+def test_vsl_grow_linear_curriculum_rounding():
+    curriculum = VSLGrowLinearCurriculum(num_cycles=1)
+    # Rounding 34 batches across eight subcycles independently allocates 36.
+    buckets = [(4 << i, 34) for i in range(8)]
+    indices = curriculum.get_batch_indices(buckets, seed=123)
+    assert sorted(indices.tolist()) == list(range(8 * 34))
+    assert indices[0] >= 7 * 34
+    assert curriculum._get_num_bucket_batches_for_cycle(0, 8, 34) == [7, 6, 6, 5, 4, 3, 2, 1]
+
+    # Preserve the original allocation when resuming a previously valid schedule.
+    assert curriculum._get_num_bucket_batches_for_cycle(0, 3, 1) == [0, 0, 1]
