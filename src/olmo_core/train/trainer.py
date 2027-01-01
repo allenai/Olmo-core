@@ -315,7 +315,6 @@ class Trainer:
     _cancel_reason: Optional[str] = None
     _canceling_rank: Optional[int] = None
     _error: Optional[BaseException] = None
-    _rank_batch_size: Optional[int] = None
     _multi_thread_pool: Optional[ThreadPoolExecutor] = None
     _single_thread_pool: Optional[ThreadPoolExecutor] = None
     # maps bookkeeping operation name to an ordereddict of operation ID to operation Future
@@ -430,10 +429,9 @@ class Trainer:
         """
         The number of tokens in each training batch per rank.
         """
-        if self._rank_batch_size is None:
-            assert self.global_batch_size % get_world_size(self.dp_process_group) == 0
-            self._rank_batch_size = self.global_batch_size // get_world_size(self.dp_process_group)
-        return self._rank_batch_size
+        dp_world_size = get_world_size(self.dp_process_group)
+        assert self.global_batch_size % dp_world_size == 0
+        return self.global_batch_size // dp_world_size
 
     @property
     def training_complete(self) -> bool:
