@@ -52,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve 16-byte parameter alignment in OLMoDDP flat model buffers so compiled kernels remain valid after small BF16 parameters are packed.
 - Keep no-EP and rowwise-NVSHMEM shared-expert CUDA stream switching outside compiled graphs to avoid Torch 2.13 backward failures after a separately compiled loss, while retaining compiled expert math and stream overlap.
 - Metadata-backed packed datasets now include sidecar content hashes in packing-cache keys and dataset fingerprints, invalidating stale boundaries even after same-size corrections. Document lengths preserve EOS/BOS padding segmentation. Local array-backed defaults are unchanged (https://github.com/allenai/Olmo-core/pull/843).
+- `Trainer.rank_batch_size` now derives dynamically from `self.global_batch_size` instead of caching the initial value, so it stays in sync when `BatchSizeSchedulerCallback` updates `data_loader.global_batch_size`.
 
 
 
