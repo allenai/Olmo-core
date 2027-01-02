@@ -1,4 +1,5 @@
 import copy
+import warnings
 from itertools import product
 from typing import Optional
 
@@ -11,7 +12,12 @@ from olmo_core.distributed.checkpoint import (
     load_model_and_optim_state,
     save_model_and_optim_state,
 )
-from olmo_core.optim import AdamWConfig, OptimGroupOverride, SkipStepAdamWConfig
+from olmo_core.optim import (
+    AdamWConfig,
+    LionConfig,
+    OptimGroupOverride,
+    SkipStepAdamWConfig,
+)
 from olmo_core.testing import DEVICES
 from olmo_core.utils import cuda_sync_debug_mode
 
@@ -189,3 +195,100 @@ def test_adamw_equivalence(
                 assert torch.allclose(v1, v3, atol=atol, rtol=rtol)
                 if key == "step":
                     assert v1 == step_idx + 1  # step should equal current iteration + 1
+
+
+def test_group_override_deduplicates_overlapping_patterns():
+    torch.manual_seed(0)
+    base_model = MyModel()
+    expected_override_names = ["wte.weight", "fc1.weight", "fc1.bias", "fc2.weight"]
+    expected_default_names = ["fc2.bias"]
+
+    configs = [
+        (
+            AdamWConfig,
+            {"lr": 1e-1, "weight_decay": 0.1},
+            ("exp_avg", "exp_avg_sq", "step"),
+        ),
+        (
+            SkipStepAdamWConfig,
+            {"lr": 1e-1, "weight_decay": 0.1, "foreach": True},
+            ("exp_avg", "exp_avg_sq", "step"),
+        ),
+        (
+            SkipStepAdamWConfig,
+            {"lr": 1e-1, "weight_decay": 0.1, "foreach": False},
+            ("exp_avg", "exp_avg_sq", "step"),
+        ),
+        (
+            LionConfig,
+            {"lr": 1e-1, "weight_decay": 0.1},
+            ("exp_avg",),
+        ),
+    ]
+
+    for config_cls, kwargs, state_keys in configs:
+        model_ref = copy.deepcopy(base_model)
+        model_overlap = copy.deepcopy(base_model)
+
+        optim_ref = config_cls(
+            group_overrides=[
+                OptimGroupOverride(
+                    params=list(expected_override_names),
+                    opts={"weight_decay": 0.0},
+                )
+            ],
+            **kwargs,
+        ).build(model_ref)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            optim_overlap = config_cls(
+                group_overrides=[
+                    OptimGroupOverride(
+                        params=["wte.*", "fc1.*", "*.weight"],
+                        opts={"weight_decay": 0.0},
+                    )
+                ],
+                **kwargs,
+            ).build(model_overlap)
+        assert not any("duplicate parameters" in str(w.message) for w in caught)
+
+        ref_names = {id(p): n for n, p in model_ref.named_parameters()}
+        ovl_names = {id(p): n for n, p in model_overlap.named_parameters()}
+        for optim, names_by_id in ((optim_ref, ref_names), (optim_overlap, ovl_names)):
+            assert len(optim.param_groups) == 2
+            override_group, default_group = optim.param_groups
+            assert [names_by_id[id(p)] for p in override_group["params"]] == expected_override_names
+            assert [names_by_id[id(p)] for p in default_group["params"]] == expected_default_names
+            assert override_group["weight_decay"] == 0.0
+            assert default_group["weight_decay"] == 0.1
+            assert override_group["lr"] == kwargs["lr"]
+            assert default_group["lr"] == kwargs["lr"]
+
+        ref_override_group, ref_default_group = optim_ref.param_groups
+        ovl_override_group, ovl_default_group = optim_overlap.param_groups
+        for key in ref_override_group:
+            if key != "params":
+                assert ovl_override_group[key] == ref_override_group[key]
+        for key in ref_default_group:
+            if key != "params":
+                assert ovl_default_group[key] == ref_default_group[key]
+
+        for step_idx in range(3):
+            for model, optim in ((model_ref, optim_ref), (model_overlap, optim_overlap)):
+                optim.zero_grad(set_to_none=True)
+                for p in model.parameters():
+                    p.grad = torch.full_like(p, 0.5)
+                optim.step()
+
+            for (n1, p1), (n2, p2) in zip(
+                model_ref.named_parameters(), model_overlap.named_parameters()
+            ):
+                assert n1 == n2
+                torch.testing.assert_close(p1, p2, atol=0.0, rtol=0.0)
+                for key in state_keys:
+                    torch.testing.assert_close(
+                        optim_ref.state[p1][key], optim_overlap.state[p2][key], atol=0.0, rtol=0.0
+                    )
+                if "step" in state_keys:
+                    assert optim_ref.state[p1]["step"].item() == step_idx + 1
+                    assert optim_overlap.state[p2]["step"].item() == step_idx + 1
