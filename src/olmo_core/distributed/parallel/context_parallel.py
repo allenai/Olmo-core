@@ -82,20 +82,23 @@ def all_to_all_cp2hp(
     if not inputs:
         return []
 
-    assert inputs[0].dim() in (
-        3,
-        4,
-    ), "all_to_all_cp2hp expects 3-d input shape [B, T/CP, H] or 4-d input shape [B, T/CP, H, D]."
-    inputs_were_3d = inputs[0].dim() == 3
-    if inputs_were_3d:
-        inputs = [input_.unsqueeze(-1) for input_ in inputs]  # [B, T/CP, H] -> [B, T/CP, H, 1]
-
     world_size = get_world_size(cp_group)
 
     # Validate and prepare all inputs: split each tensor into CP chunks
     prepared = []
     shapes = []
+    chunk_sizes = []
+    inputs_were_3d = []
     for input_ in inputs:
+        assert input_.dim() in (
+            3,
+            4,
+        ), "all_to_all_cp2hp expects 3-d input shape [B, T/CP, H] or 4-d input shape [B, T/CP, H, D]."
+        was_3d = input_.dim() == 3
+        inputs_were_3d.append(was_3d)
+        if was_3d:
+            input_ = input_.unsqueeze(-1)  # [B, T/CP, H] -> [B, T/CP, H, 1]
+
         B, t_local, h_in, d_in = input_.shape
         h_out = h_in // world_size
         shapes.append((B, t_local, h_out, d_in))
@@ -103,29 +106,24 @@ def all_to_all_cp2hp(
         # [B, T/CP, H, D] -> [B, T/CP, CP, H/CP, D] -> [CP, B, T/CP, H/CP, D]
         input_split = input_.view(B, t_local, world_size, h_out, d_in).permute(2, 0, 1, 3, 4)
         prepared.append(input_split)
+        chunk_sizes.append(B * t_local * h_out * d_in)
 
     # Build input list for all_to_all: concatenate chunks for each rank across all tensors
     # input_list[r] contains all chunks destined for rank r, concatenated
-    chunk_size = prepared[0][0].numel()
     input_list = [torch.cat([p[r].flatten() for p in prepared], dim=0) for r in range(world_size)]
 
     output_list = all_to_all(cp_group, input_list)
 
-    # Split received data back into individual tensors and reshape
+    # Split received data back into individual tensors using each tensor's chunk size
+    split_outputs = [torch.split(output, chunk_sizes, dim=0) for output in output_list]
     outputs = []
     for i, (B, t_local, h_out, d_in) in enumerate(shapes):
-        chunks = [
-            output_list[r][i * chunk_size : (i + 1) * chunk_size].view(B, t_local, h_out, d_in)
-            for r in range(world_size)
-        ]
+        chunks = [split_outputs[r][i].view(B, t_local, h_out, d_in) for r in range(world_size)]
         out = torch.stack(chunks, dim=0).permute(1, 0, 2, 3, 4)
         out = out.reshape(B, t_local * world_size, h_out, d_in)
         outputs.append(out)
 
-    if inputs_were_3d:
-        outputs = [out.squeeze(-1) for out in outputs]  # [B, T, H/CP, 1] -> [B, T, H/CP]
-
-    return outputs
+    return [out.squeeze(-1) if was_3d else out for out, was_3d in zip(outputs, inputs_were_3d)]
 
 
 def all_to_all_single_hp2cp(
@@ -193,20 +191,23 @@ def all_to_all_hp2cp(
     if not inputs:
         return []
 
-    assert inputs[0].dim() in (
-        3,
-        4,
-    ), "all_to_all_hp2cp expects 3-d input shape [B, T, H/CP] or 4-d input shape [B, T, H/CP, D]."
-    inputs_were_3d = inputs[0].dim() == 3
-    if inputs_were_3d:
-        inputs = [input_.unsqueeze(-1) for input_ in inputs]  # [B, T, H/CP] -> [B, T, H/CP, 1]
-
     world_size = get_world_size(cp_group)
 
     # Validate and prepare all inputs: split each tensor into CP chunks
     prepared = []
     shapes = []
+    chunk_sizes = []
+    inputs_were_3d = []
     for input_ in inputs:
+        assert input_.dim() in (
+            3,
+            4,
+        ), "all_to_all_hp2cp expects 3-d input shape [B, T, H/CP] or 4-d input shape [B, T, H/CP, D]."
+        was_3d = input_.dim() == 3
+        inputs_were_3d.append(was_3d)
+        if was_3d:
+            input_ = input_.unsqueeze(-1)  # [B, T, H/CP] -> [B, T, H/CP, 1]
+
         B, t_full, h_in, d_in = input_.shape
         t_out = t_full // world_size
         shapes.append((B, t_out, h_in, d_in))
@@ -214,29 +215,24 @@ def all_to_all_hp2cp(
         # [B, T, H/CP, D] -> [B, CP, T/CP, H/CP, D] -> [CP, B, T/CP, H/CP, D]
         input_split = input_.view(B, world_size, t_out, h_in, d_in).permute(1, 0, 2, 3, 4)
         prepared.append(input_split)
+        chunk_sizes.append(B * t_out * h_in * d_in)
 
     # Build input list for all_to_all: concatenate chunks for each rank across all tensors
     # input_list[r] contains all chunks destined for rank r, concatenated
-    chunk_size = prepared[0][0].numel()
     input_list = [torch.cat([p[r].flatten() for p in prepared], dim=0) for r in range(world_size)]
 
     output_list = all_to_all(cp_group, input_list)
 
-    # Split received data back into individual tensors and reshape
+    # Split received data back into individual tensors using each tensor's chunk size
+    split_outputs = [torch.split(output, chunk_sizes, dim=0) for output in output_list]
     outputs = []
     for i, (B, t_out, h_in, d_in) in enumerate(shapes):
-        chunks = [
-            output_list[r][i * chunk_size : (i + 1) * chunk_size].view(B, t_out, h_in, d_in)
-            for r in range(world_size)
-        ]
+        chunks = [split_outputs[r][i].view(B, t_out, h_in, d_in) for r in range(world_size)]
         out = torch.stack(chunks, dim=0).permute(1, 2, 0, 3, 4)
         out = out.reshape(B, t_out, h_in * world_size, d_in)
         outputs.append(out)
 
-    if inputs_were_3d:
-        outputs = [out.squeeze(-1) for out in outputs]  # [B, T/CP, H, 1] -> [B, T/CP, H]
-
-    return outputs
+    return [out.squeeze(-1) if was_3d else out for out, was_3d in zip(outputs, inputs_were_3d)]
 
 
 def all_to_all_single_cp2hp_qkvpacked(
