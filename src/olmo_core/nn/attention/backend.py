@@ -6,6 +6,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed import DeviceMesh
+from torch.distributed.tensor import DTensor
 
 from olmo_core.config import StrEnum
 from olmo_core.distributed.parallel.context_parallel import (
@@ -14,6 +15,7 @@ from olmo_core.distributed.parallel.context_parallel import (
     all_to_all_single_cp2hp_qkvpacked,
     all_to_all_single_hp2cp,
 )
+from olmo_core.distributed.utils import get_rank, get_world_size
 from olmo_core.nn.attention.kv_cache import KVCacheManager
 from olmo_core.nn.buffer_cache import BufferCache
 
@@ -351,6 +353,37 @@ class TorchAttentionBackend(AttentionBackend):
         if kv_cache_manager is not None:
             raise RuntimeError(f"'{self.__class__.__name__}' doesn't support KV caching")
 
+        if any(
+            opt is not None
+            for opt in (
+                cu_doc_lens,
+                cu_doc_lens_q,
+                cu_doc_lens_k,
+                max_doc_len,
+                max_doc_len_q,
+                max_doc_len_k,
+            )
+        ):
+            raise RuntimeError(
+                f"'{self.__class__.__name__}' doesn't support intra-document masking"
+            )
+
+        if self.cp_enabled and self.uly is not None:
+            assert self.cp_pg is not None
+            # Transform from context-parallel to head-parallel partitioning
+            # [B, T/CP, H, D] -> [B, T, H/CP, D]
+            q = all_to_all_single_cp2hp(q, self.cp_pg)
+            k, v = all_to_all_cp2hp([k, v], self.cp_pg)
+
+        if sinks is not None:
+            if isinstance(sinks, DTensor) and not isinstance(q, DTensor):
+                sinks = sinks.to_local()
+            if self.cp_enabled and self.uly is not None:
+                assert self.cp_pg is not None
+                cp_rank = get_rank(self.cp_pg)
+                cp_world_size = get_world_size(self.cp_pg)
+                sinks = sinks.chunk(cp_world_size, dim=0)[cp_rank]
+
         attn_mask: Optional[torch.Tensor] = None
         if self.window_size != (-1, -1):
             attn_mask = self._get_sliding_window_mask(
@@ -390,28 +423,6 @@ class TorchAttentionBackend(AttentionBackend):
             if base is None:
                 base = torch.ones(q.shape[1], k.shape[1], device=q.device, dtype=torch.bool).tril()
             attn_mask = base & and_mask.to(device=q.device, dtype=torch.bool)
-
-        if any(
-            opt is not None
-            for opt in (
-                cu_doc_lens,
-                cu_doc_lens_q,
-                cu_doc_lens_k,
-                max_doc_len,
-                max_doc_len_q,
-                max_doc_len_k,
-            )
-        ):
-            raise RuntimeError(
-                f"'{self.__class__.__name__}' doesn't support intra-document masking"
-            )
-
-        if self.cp_enabled and self.uly is not None:
-            assert self.cp_pg is not None
-            # Transform from context-parallel to head-parallel partitioning
-            # [B, T/CP, H, D] -> [B, T, H/CP, D]
-            q = all_to_all_single_cp2hp(q, self.cp_pg)
-            k, v = all_to_all_cp2hp([k, v], self.cp_pg)
 
         # NOTE: PyTorch's SDPA doesn't support GQA, so we have to do this.
         n_rep = self.n_heads // self.n_kv_heads

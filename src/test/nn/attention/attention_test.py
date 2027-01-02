@@ -1,10 +1,12 @@
-from typing import Any, Dict, Optional, Tuple
+import contextlib
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributed.tensor import Shard, init_device_mesh
+from torch.distributed.tensor import DTensor, Shard, init_device_mesh
 
 from olmo_core.data.utils import attention_mask_to_cache_leftpad
 from olmo_core.distributed.checkpoint import (
@@ -32,6 +34,7 @@ from olmo_core.nn.attention.ring import (
 )
 from olmo_core.nn.layer_norm import LayerNormConfig
 from olmo_core.nn.rope import RoPEConfig, RoPEType
+from olmo_core.nn.transformer import TransformerBlockConfig, TransformerConfig
 from olmo_core.nn.transformer.init import InitMethod
 from olmo_core.testing import (
     BACKENDS,
@@ -1312,30 +1315,67 @@ def test_attention_gating(
         y.sum().backward()
 
 
+@contextlib.contextmanager
+def _deterministic_with_uninit_fill() -> Iterator[None]:
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    prev_fill = torch.utils.deterministic.fill_uninitialized_memory
+    try:
+        torch.use_deterministic_algorithms(True)
+        torch.utils.deterministic.fill_uninitialized_memory = True
+        yield
+    finally:
+        torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
+        torch.utils.deterministic.fill_uninitialized_memory = prev_fill
+
+
 def _run_tensor_parallel_attention(
-    checkpoint_dir: str, inputs_path: str, outputs_path: str, attn_kwargs: Dict[str, Any]
+    checkpoint_dir: str,
+    inputs_path: str,
+    outputs_path: str,
+    attn_kwargs: Dict[str, Any],
+    sinks_grads_path: Optional[str] = None,
 ):
     device = get_default_device()
-    mesh = init_device_mesh(device.type, (get_world_size(),), mesh_dim_names=("tp",))
+    ctx = (
+        _deterministic_with_uninit_fill()
+        if sinks_grads_path is not None
+        else contextlib.nullcontext()
+    )
+    with ctx:
+        mesh = init_device_mesh(device.type, (get_world_size(),), mesh_dim_names=("tp",))
 
-    attn = Attention(init_device=device.type, **attn_kwargs)
+        attn = Attention(init_device=device.type, **attn_kwargs)
 
-    # Shard sequence dim in/out like the transformer block does.
-    attn.apply_tp(mesh["tp"], input_layout=Shard(1), output_layout=Shard(1), use_local_output=False)
-    load_model_and_optim_state(checkpoint_dir, attn)
+        # Shard sequence dim in/out like the transformer block does.
+        attn.apply_tp(
+            mesh["tp"], input_layout=Shard(1), output_layout=Shard(1), use_local_output=False
+        )
+        load_model_and_optim_state(checkpoint_dir, attn)
 
-    x = torch.load(inputs_path, map_location=device)
-    rank, world_size = get_rank(), get_world_size()
-    chunk = x.size(1) // world_size
-    x_local = x[:, rank * chunk : (rank + 1) * chunk, :]
-    y_local = attn(x_local)
+        x = torch.load(inputs_path, map_location=device)
+        rank, world_size = get_rank(), get_world_size()
+        chunk = x.size(1) // world_size
+        x_local = x[:, rank * chunk : (rank + 1) * chunk, :]
+        y_local = attn(x_local)
 
-    # Backward to exercise graph in TP mode.
-    y_local.sum().backward()
+        # Backward to exercise graph in TP mode.
+        y_local.sum().backward()
 
-    y_ref = torch.load(outputs_path, map_location=device)
-    y_ref_local = y_ref[:, rank * chunk : (rank + 1) * chunk, :]
-    torch.testing.assert_close(y_ref_local, y_local.to_local())
+        y_ref = torch.load(outputs_path, map_location=device)
+        y_ref_local = y_ref[:, rank * chunk : (rank + 1) * chunk, :]
+        torch.testing.assert_close(y_ref_local, y_local.to_local())
+
+        if sinks_grads_path is not None:
+            assert attn.sinks is not None and attn.sinks.grad is not None
+            sinks_grad_ref = torch.load(sinks_grads_path, map_location=device)
+            sink_chunk = sinks_grad_ref.size(0) // world_size
+            torch.testing.assert_close(
+                attn.sinks.grad.to_local(),
+                sinks_grad_ref[rank * sink_chunk : (rank + 1) * sink_chunk],
+                rtol=1e-4,
+                atol=1e-4,
+            )
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -1374,23 +1414,45 @@ def _run_tensor_parallel_attention(
             },
             id="scalable-softmax",
         ),
+        pytest.param(
+            {"attention_sinks": True},
+            id="attention-sinks",
+        ),
     ],
 )
 def test_tensor_parallel_attention(backend: str, attn_kwargs: Dict[str, Any], tmp_path):
     device = torch.device("cuda") if "nccl" in backend else torch.device("cpu")
 
     seed_all(0)
-    attn_kwargs.update({"d_model": 128, "n_heads": 8, "backend": AttentionBackendName.torch})
+    attn_kwargs = {
+        **attn_kwargs,
+        "d_model": 128,
+        "n_heads": 8,
+        "backend": AttentionBackendName.torch,
+    }
     attn = Attention(init_device=device.type, **attn_kwargs)
 
     bs, seq_len = 2, 64
     x = torch.randn(bs, seq_len, attn_kwargs["d_model"], device=device)
-    y = attn(x)
+    sinks_grads_path: Optional[str] = None
+    if attn.sinks is not None:
+        with torch.no_grad():
+            attn.sinks.copy_(
+                torch.linspace(-1.5, 1.5, attn.sinks.numel(), device=device, dtype=attn.sinks.dtype)
+            )
+        with _deterministic_with_uninit_fill():
+            y = attn(x)
+            y.sum().backward()
+        assert attn.sinks.grad is not None
+        sinks_grads_path = str(tmp_path / "attn_sinks_grad.pt")
+        torch.save(attn.sinks.grad.detach(), sinks_grads_path)
+    else:
+        y = attn(x)
 
     outputs_path = tmp_path / "attn_y.pt"
-    torch.save(y, outputs_path)
+    torch.save(y.detach(), outputs_path)
     inputs_path = tmp_path / "attn_x.pt"
-    torch.save(x, inputs_path)
+    torch.save(x.detach(), inputs_path)
     checkpoint_dir = tmp_path / "checkpoint"
     save_model_and_optim_state(checkpoint_dir, attn)
 
@@ -1398,7 +1460,7 @@ def test_tensor_parallel_attention(backend: str, attn_kwargs: Dict[str, Any], tm
         _run_tensor_parallel_attention,
         backend=backend,
         start_method="spawn",
-        func_args=(checkpoint_dir, inputs_path, outputs_path, attn_kwargs),
+        func_args=(checkpoint_dir, inputs_path, outputs_path, attn_kwargs, sinks_grads_path),
     )
 
 
@@ -1745,6 +1807,484 @@ def test_attention_sinks_softmax_matches_sdpa_when_inactive():
         sink_out = with_sinks(x)
         plain_out = without_sinks(x)
     torch.testing.assert_close(sink_out, plain_out, rtol=1e-4, atol=1e-4)
+
+
+def _run_attention_sinks_tp_local_output(
+    checkpoint_dir: str,
+    inputs_path: str,
+    outputs_path: str,
+    grads_path: str,
+    attn_kwargs: Dict[str, Any],
+):
+    with _deterministic_with_uninit_fill():
+        mesh = init_device_mesh("cpu", (get_world_size(),), mesh_dim_names=("tp",))
+        attn = Attention(init_device="cpu", **attn_kwargs)
+        attn.apply_tp(mesh["tp"], use_local_output=True)
+        load_model_and_optim_state(checkpoint_dir, attn)
+
+        x = torch.load(inputs_path, map_location="cpu")
+        y = attn(x)
+        y.sum().backward()
+
+        y_ref = torch.load(outputs_path, map_location="cpu")
+        torch.testing.assert_close(y, y_ref, rtol=1e-4, atol=1e-4)
+
+        assert attn.sinks is not None and attn.sinks.grad is not None
+        sinks_grad_ref = torch.load(grads_path, map_location="cpu")
+        rank, world_size = get_rank(), get_world_size()
+        chunk = sinks_grad_ref.size(0) // world_size
+        torch.testing.assert_close(
+            attn.sinks.grad.to_local(),
+            sinks_grad_ref[rank * chunk : (rank + 1) * chunk],
+            rtol=1e-4,
+            atol=1e-4,
+        )
+
+
+def _run_attention_ulysses_cp_cpu(
+    checkpoint_dir: str,
+    inputs_path: str,
+    outputs_path: str,
+    sinks_grads_path: Optional[str],
+    attn_kwargs: Dict[str, Any],
+):
+    with _deterministic_with_uninit_fill():
+        mesh = init_device_mesh("cpu", (get_world_size(),), mesh_dim_names=("cp",))
+        attn = Attention(init_device="cpu", **attn_kwargs)
+        attn.apply_cp(mesh["cp"], uly=UlyssesContextParallelStyle())
+        load_model_and_optim_state(checkpoint_dir, attn)
+
+        x = torch.load(inputs_path, map_location="cpu")
+        rank, world_size = get_rank(), get_world_size()
+        chunk = x.size(1) // world_size
+        x_local = x[:, rank * chunk : (rank + 1) * chunk, :].detach().clone().requires_grad_(True)
+        y_local = attn(x_local)
+        y_local.sum().backward()
+
+        y_ref = torch.load(outputs_path, map_location="cpu")
+        y_ref_local = y_ref[:, rank * chunk : (rank + 1) * chunk, :]
+        torch.testing.assert_close(y_local, y_ref_local, rtol=1e-4, atol=1e-4)
+
+        if sinks_grads_path is not None:
+            assert attn.sinks is not None and attn.sinks.grad is not None
+            sinks_grad_local = attn.sinks.grad.clone()
+            dist.all_reduce(sinks_grad_local, group=mesh["cp"].get_group())
+            sinks_grad_ref = torch.load(sinks_grads_path, map_location="cpu")
+            torch.testing.assert_close(sinks_grad_local, sinks_grad_ref, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "attn_kwargs",
+    [
+        pytest.param({"attention_sinks": True}, id="sinks"),
+        pytest.param({"attention_sinks": True, "window_size": 4}, id="sinks-swa"),
+        pytest.param({"window_size": 4}, id="swa"),
+    ],
+)
+def test_attention_torch_backend_ulysses_cp_cpu(attn_kwargs: Dict[str, Any], tmp_path):
+    with _deterministic_with_uninit_fill():
+        seed_all(0)
+        kwargs: Dict[str, Any] = {
+            "d_model": 64,
+            "n_heads": 4,
+            "n_kv_heads": 2,
+            "head_dim": 16,
+            "bias": False,
+            "backend": AttentionBackendName.torch,
+            **attn_kwargs,
+        }
+        attn = Attention(init_device="cpu", **kwargs)
+        attn.init_weights(init_method=InitMethod.normal, d_model=64, block_idx=0, num_blocks=1)
+        if attn.sinks is not None:
+            with torch.no_grad():
+                attn.sinks.copy_(
+                    torch.linspace(-1.5, 1.5, attn.sinks.numel(), dtype=attn.sinks.dtype)
+                )
+
+        x = torch.randn(2, 16, 64, requires_grad=True)
+        y = attn(x)
+        y.sum().backward()
+
+        inputs_path = tmp_path / "x.pt"
+        outputs_path = tmp_path / "y.pt"
+        sinks_grads_path: Optional[str] = None
+        torch.save(x.detach(), inputs_path)
+        torch.save(y.detach(), outputs_path)
+        if attn.sinks is not None:
+            assert attn.sinks.grad is not None
+            sinks_grads_path = str(tmp_path / "sinks_grad.pt")
+            torch.save(attn.sinks.grad.detach(), sinks_grads_path)
+
+        checkpoint_dir = tmp_path / "checkpoint"
+        save_model_and_optim_state(checkpoint_dir, attn)
+
+    run_distributed_test(
+        _run_attention_ulysses_cp_cpu,
+        backend="gloo",
+        start_method="spawn",
+        func_args=(checkpoint_dir, inputs_path, outputs_path, sinks_grads_path, kwargs),
+    )
+
+
+def test_attention_sinks_tensor_parallel_cpu_local_output(tmp_path):
+    with _deterministic_with_uninit_fill():
+        seed_all(0)
+        kwargs: Dict[str, Any] = {
+            "d_model": 64,
+            "n_heads": 4,
+            "n_kv_heads": 2,
+            "head_dim": 16,
+            "bias": False,
+            "backend": AttentionBackendName.torch,
+            "attention_sinks": True,
+        }
+        attn = Attention(init_device="cpu", **kwargs)
+        attn.init_weights(init_method=InitMethod.normal, d_model=64, block_idx=0, num_blocks=1)
+        assert attn.sinks is not None
+        with torch.no_grad():
+            attn.sinks.copy_(torch.linspace(-1.5, 1.5, attn.sinks.numel(), dtype=attn.sinks.dtype))
+
+        x = torch.randn(2, 16, 64, requires_grad=True)
+        y = attn(x)
+        y.sum().backward()
+
+        assert attn.sinks.grad is not None
+        inputs_path = tmp_path / "x.pt"
+        outputs_path = tmp_path / "y.pt"
+        grads_path = tmp_path / "sinks_grad.pt"
+        torch.save(x.detach(), inputs_path)
+        torch.save(y.detach(), outputs_path)
+        torch.save(attn.sinks.grad.detach(), grads_path)
+
+        checkpoint_dir = tmp_path / "checkpoint"
+        save_model_and_optim_state(checkpoint_dir, attn)
+
+    run_distributed_test(
+        _run_attention_sinks_tp_local_output,
+        backend="gloo",
+        start_method="spawn",
+        func_args=(checkpoint_dir, inputs_path, outputs_path, grads_path, kwargs),
+    )
+
+
+def _run_attention_sinks_tp_freeze_standalone(attn_kwargs: Dict[str, Any]):
+    with _deterministic_with_uninit_fill():
+        mesh = init_device_mesh("cpu", (get_world_size(),), mesh_dim_names=("tp",))
+        attn = Attention(init_device="cpu", **attn_kwargs)
+        with torch.no_grad():
+            attn.init_weights(
+                init_method=InitMethod.normal,
+                d_model=attn_kwargs["d_model"],
+                block_idx=0,
+                num_blocks=1,
+                generator=torch.Generator(device="cpu").manual_seed(0),
+            )
+        assert attn.sinks is not None
+        with torch.no_grad():
+            attn.sinks.copy_(torch.linspace(-1.5, 1.5, attn.sinks.numel(), dtype=attn.sinks.dtype))
+        attn.sinks.requires_grad_(False)
+        attn.apply_tp(mesh["tp"], use_local_output=True)
+
+        assert attn.sinks.requires_grad is False
+        sinks_before = attn.sinks.to_local().detach().clone()
+        wq_before = attn.w_q.weight.to_local().detach().clone()
+
+        gen = torch.Generator(device="cpu").manual_seed(1)
+        x = torch.randn(2, 8, attn_kwargs["d_model"], generator=gen)
+        attn(x).sum().backward()
+        assert attn.sinks.grad is None
+
+        opt = torch.optim.SGD(attn.parameters(), lr=0.1)
+        opt.step()
+
+        assert torch.equal(attn.sinks.to_local(), sinks_before)
+        wq_after = attn.w_q.weight.to_local().detach()
+        assert torch.isfinite(wq_after).all()
+        assert not torch.equal(wq_after, wq_before)
+
+
+def _run_attention_sinks_tp_freeze_olmo2_1m():
+    with _deterministic_with_uninit_fill():
+        mesh = init_device_mesh("cpu", (get_world_size(),), mesh_dim_names=("tp",))
+        cfg = TransformerConfig.olmo2_1M(
+            vocab_size=64,
+            n_layers=2,
+            n_heads=4,
+            attn_backend=AttentionBackendName.torch,
+            init_seed=17,
+            freeze_params=["*.sinks"],
+        )
+        assert isinstance(cfg.block, TransformerBlockConfig)
+        assert isinstance(cfg.block.sequence_mixer, AttentionConfig)
+        cfg.block.sequence_mixer.attention_sinks = True
+        model = cfg.build(init_device="cpu")
+        model.init_weights(max_seq_len=16, device=torch.device("cpu"))
+        model.apply_tp(mesh["tp"])
+
+        sinks_before: Dict[str, torch.Tensor] = {}
+        for name, param in model.named_parameters():
+            if name.endswith(".sinks"):
+                assert param.requires_grad is False, f"{name} unexpectedly unfroze after apply_tp"
+                sinks_before[name] = (
+                    param.to_local().detach().clone()
+                    if isinstance(param, DTensor)
+                    else param.detach().clone()
+                )
+        assert len(sinks_before) == 2
+
+        wq0 = dict(model.named_parameters())["blocks.0.attention.w_q.weight"]
+        wq0_before = (
+            wq0.to_local().detach().clone() if isinstance(wq0, DTensor) else wq0.detach().clone()
+        )
+
+        gen = torch.Generator(device="cpu").manual_seed(1)
+        input_ids = torch.randint(0, 64, (2, 8), generator=gen)
+        logits = model(input_ids)
+        logits.square().mean().backward()
+        for name, param in model.named_parameters():
+            if name in sinks_before:
+                assert param.grad is None, f"frozen param {name} received a gradient"
+
+        opt = torch.optim.SGD(model.parameters(), lr=0.1)
+        opt.step()
+
+        for name, param in model.named_parameters():
+            if name in sinks_before:
+                local_after = (
+                    param.to_local().detach() if isinstance(param, DTensor) else param.detach()
+                )
+                assert torch.equal(local_after, sinks_before[name]), f"frozen param {name} updated"
+        wq0_after = wq0.to_local().detach() if isinstance(wq0, DTensor) else wq0.detach()
+        assert torch.isfinite(wq0_after).all()
+        assert not torch.equal(wq0_after, wq0_before)
+
+
+def test_attention_sinks_tp_freeze_params():
+    """
+    ``Attention.apply_tp`` must preserve ``sinks.requires_grad`` so both
+    standalone frozen ``Attention.sinks`` and ``TransformerConfig.olmo2_1M``
+    with ``freeze_params=["*.sinks"]`` remain frozen across an SGD step.
+    """
+    run_distributed_test(
+        _run_attention_sinks_tp_freeze_standalone,
+        backend="gloo",
+        start_method="spawn",
+        func_args=(
+            {
+                "d_model": 64,
+                "n_heads": 4,
+                "n_kv_heads": 2,
+                "head_dim": 16,
+                "bias": False,
+                "backend": AttentionBackendName.torch,
+                "attention_sinks": True,
+            },
+        ),
+    )
+    run_distributed_test(
+        _run_attention_sinks_tp_freeze_olmo2_1m,
+        backend="gloo",
+        start_method="spawn",
+    )
+
+
+def _run_attention_sinks_tp_meta_init_weights(
+    init_method: InitMethod,
+    ref_state_path: str,
+    ref_post_reset_rng_state: torch.Tensor,
+    standalone_ref_sinks: torch.Tensor,
+    standalone_ref_next_weight: torch.Tensor,
+    standalone_ref_rng_state: torch.Tensor,
+    standalone_ref_gen_sinks: torch.Tensor,
+    standalone_ref_gen_state: torch.Tensor,
+):
+    with _deterministic_with_uninit_fill():
+        mesh = init_device_mesh("cpu", (get_world_size(),), mesh_dim_names=("tp",))
+        ref_state = torch.load(ref_state_path, map_location="cpu")
+
+        cfg = TransformerConfig.olmo2_1M(
+            vocab_size=64,
+            n_layers=2,
+            n_heads=4,
+            attn_backend=AttentionBackendName.torch,
+            init_seed=17,
+            init_method=init_method,
+        )
+        assert isinstance(cfg.block, TransformerBlockConfig)
+        assert isinstance(cfg.block.sequence_mixer, AttentionConfig)
+        cfg.block.sequence_mixer.attention_sinks = True
+
+        model = cfg.build(init_device="meta")
+        model.apply_tp(mesh["tp"])
+        seed_all(123)
+        post_reset_rng_states: list[torch.Tensor] = []
+        assert model.lm_head is not None
+
+        orig_head_reset = model.lm_head.w_out.reset_parameters
+
+        def _capture_head_reset():
+            orig_head_reset()
+            seed_all(456)
+            post_reset_rng_states.append(torch.get_rng_state())
+
+        model.lm_head.w_out.reset_parameters = _capture_head_reset  # type: ignore[method-assign]
+        model.init_weights(max_seq_len=16, device=torch.device("cpu"))
+
+        # No spurious global RNG draws occur during block / attention initialization.
+        assert len(post_reset_rng_states) == 1
+        assert torch.equal(torch.get_rng_state(), post_reset_rng_states[0])
+        assert torch.equal(post_reset_rng_states[0], ref_post_reset_rng_state)
+
+        for name, param in model.named_parameters():
+            full_param = param.full_tensor() if isinstance(param, DTensor) else param
+            assert name in ref_state, f"unexpected param {name}"
+            torch.testing.assert_close(full_param, ref_state[name], atol=0.0, rtol=0.0)
+
+        # Also verify standalone meta -> apply_tp -> to_empty -> init_weights (global RNG + explicit generator).
+        attn = Attention(
+            d_model=32,
+            n_heads=4,
+            n_kv_heads=2,
+            head_dim=8,
+            bias=False,
+            backend=AttentionBackendName.torch,
+            attention_sinks=True,
+            init_device="meta",
+        )
+        attn.apply_tp(mesh["tp"], use_local_output=True)
+        attn.to_empty(device="cpu")
+        seed_all(123)
+        with torch.no_grad():
+            attn.init_weights(
+                init_method=init_method,
+                d_model=32,
+                block_idx=0,
+                num_blocks=1,
+                generator=None,
+            )
+        next_layer = nn.Linear(32, 32, bias=False)
+        nn.init.normal_(next_layer.weight)
+        assert attn.sinks is not None
+        assert torch.equal(torch.get_rng_state(), standalone_ref_rng_state)
+        torch.testing.assert_close(
+            attn.sinks.full_tensor(), standalone_ref_sinks, atol=0.0, rtol=0.0
+        )
+        torch.testing.assert_close(
+            next_layer.weight, standalone_ref_next_weight, atol=0.0, rtol=0.0
+        )
+
+        # Explicit generator state must also match single-process exactly.
+        gen = torch.Generator(device="cpu").manual_seed(17)
+        with torch.no_grad():
+            attn.init_weights(
+                init_method=init_method,
+                d_model=32,
+                block_idx=0,
+                num_blocks=1,
+                generator=gen,
+            )
+        assert torch.equal(gen.get_state(), standalone_ref_gen_state)
+        torch.testing.assert_close(
+            attn.sinks.full_tensor(), standalone_ref_gen_sinks, atol=0.0, rtol=0.0
+        )
+
+
+@pytest.mark.parametrize(
+    "init_method",
+    [
+        pytest.param(InitMethod.normal, id="normal"),
+        pytest.param(InitMethod.nanochat, id="nanochat"),
+    ],
+)
+def test_attention_sinks_tp_meta_init_weights(init_method: InitMethod, tmp_path):
+    """
+    Building on ``meta`` -> ``apply_tp`` -> ``init_weights`` must initialize
+    sharded ``sinks`` via ``_apply_init`` so gathered ``sinks``, subsequent layer
+    weights, and RNG state match single-process initialization exactly.
+    """
+    with _deterministic_with_uninit_fill():
+        cfg = TransformerConfig.olmo2_1M(
+            vocab_size=64,
+            n_layers=2,
+            n_heads=4,
+            attn_backend=AttentionBackendName.torch,
+            init_seed=17,
+            init_method=init_method,
+        )
+        assert isinstance(cfg.block, TransformerBlockConfig)
+        assert isinstance(cfg.block.sequence_mixer, AttentionConfig)
+        cfg.block.sequence_mixer.attention_sinks = True
+
+        model_ref = cfg.build(init_device="cpu")
+        seed_all(123)
+        post_reset_rng_states: list[torch.Tensor] = []
+        assert model_ref.lm_head is not None
+        orig_head_reset = model_ref.lm_head.w_out.reset_parameters
+
+        def _capture_ref_head_reset():
+            orig_head_reset()
+            seed_all(456)
+            post_reset_rng_states.append(torch.get_rng_state())
+
+        model_ref.lm_head.w_out.reset_parameters = _capture_ref_head_reset  # type: ignore[method-assign]
+        model_ref.init_weights(max_seq_len=16, device=torch.device("cpu"))
+        assert len(post_reset_rng_states) == 1
+        ref_post_reset_rng_state = post_reset_rng_states[0]
+        ref_state = {k: v.detach().clone() for k, v in model_ref.state_dict().items()}
+        ref_state_path = str(tmp_path / f"ref_state_{init_method.value}.pt")
+        torch.save(ref_state, ref_state_path)
+
+        attn_ref = Attention(
+            d_model=32,
+            n_heads=4,
+            n_kv_heads=2,
+            head_dim=8,
+            bias=False,
+            backend=AttentionBackendName.torch,
+            attention_sinks=True,
+            init_device="cpu",
+        )
+        seed_all(123)
+        attn_ref.init_weights(
+            init_method=init_method,
+            d_model=32,
+            block_idx=0,
+            num_blocks=1,
+            generator=None,
+        )
+        next_layer_ref = nn.Linear(32, 32, bias=False)
+        nn.init.normal_(next_layer_ref.weight)
+        standalone_ref_rng_state = torch.get_rng_state()
+        assert attn_ref.sinks is not None
+        standalone_ref_sinks = attn_ref.sinks.detach().clone()
+
+        gen_ref = torch.Generator(device="cpu").manual_seed(17)
+        with torch.no_grad():
+            attn_ref.init_weights(
+                init_method=init_method,
+                d_model=32,
+                block_idx=0,
+                num_blocks=1,
+                generator=gen_ref,
+            )
+        standalone_ref_gen_state = gen_ref.get_state()
+        standalone_ref_gen_sinks = attn_ref.sinks.detach().clone()
+
+    run_distributed_test(
+        _run_attention_sinks_tp_meta_init_weights,
+        backend="gloo",
+        start_method="spawn",
+        func_args=(
+            init_method,
+            ref_state_path,
+            ref_post_reset_rng_state,
+            standalone_ref_sinks,
+            next_layer_ref.weight.detach().clone(),
+            standalone_ref_rng_state,
+            standalone_ref_gen_sinks,
+            standalone_ref_gen_state,
+        ),
+    )
 
 
 def test_fused_attention_v2_matches_standard_attention():
