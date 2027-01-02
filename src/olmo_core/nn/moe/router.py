@@ -383,8 +383,18 @@ class MoERouter(nn.Module):
 
         # Load imbalance.
         batch_size_per_expert = self.batch_size_per_expert
+        mean_batch_size = batch_size_per_expert.mean(dtype=torch.float)
+        safe_mean = torch.where(
+            mean_batch_size > 0,
+            mean_batch_size,
+            torch.ones_like(mean_batch_size),
+        )
         out["load imbalance"] = (
-            batch_size_per_expert.max() / batch_size_per_expert.mean(dtype=torch.float),
+            torch.where(
+                mean_batch_size > 0,
+                batch_size_per_expert.max() / safe_mean,
+                torch.zeros_like(mean_batch_size),
+            ),
             ReduceType.max,
         )
 
