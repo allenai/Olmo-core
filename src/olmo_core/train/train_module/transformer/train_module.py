@@ -426,26 +426,29 @@ class TransformerTrainModule(TrainModule):
             (batch["labels"] != self.label_ignore_index).sum(), self.device
         )
 
-        # Record percentage of masked labels.
-        self.record_metric(
-            "train/masked labels (%)",  # just a proportion, not a percentage
-            (batch_num_tokens - batch_num_tokens_for_loss) / batch_num_tokens,
-            ReduceType.mean,
-        )
-
-        # Record percentage of masked instances.
-        if (instance_mask := batch.get("instance_mask")) is not None:
+        instance_mask = batch.get("instance_mask")
+        if not dry_run:
+            # Record percentage of masked labels.
             self.record_metric(
-                "train/masked instances (%)",  # just a proportion, not a percentage
-                (~instance_mask).float().mean(),
+                "train/masked labels (%)",  # just a proportion, not a percentage
+                (batch_num_tokens - batch_num_tokens_for_loss) / batch_num_tokens,
                 ReduceType.mean,
             )
 
-            # WARN: When we mask out instances with the instance filter, we count those tokens
-            # for the loss anyways. They will count as tokens with a zero loss. This means we
-            # get an artificially *low* loss for these batches. But it is really hard (and slow)
-            # to do this properly in a distributed setup. We add back in the full number of tokens
-            # for the loss so that each rank contributes to the loss calculation fairly.
+            # Record percentage of masked instances.
+            if instance_mask is not None:
+                self.record_metric(
+                    "train/masked instances (%)",  # just a proportion, not a percentage
+                    (~instance_mask).float().mean(),
+                    ReduceType.mean,
+                )
+
+        # WARN: When we mask out instances with the instance filter, we count those tokens
+        # for the loss anyways. They will count as tokens with a zero loss. This means we
+        # get an artificially *low* loss for these batches. But it is really hard (and slow)
+        # to do this properly in a distributed setup. We add back in the full number of tokens
+        # for the loss so that each rank contributes to the loss calculation fairly.
+        if instance_mask is not None:
             batch_num_tokens_for_loss += (~instance_mask).sum() * batch_num_tokens_per_instance
 
         # Normalize by the global number of loss tokens rather than the local one, so that the
