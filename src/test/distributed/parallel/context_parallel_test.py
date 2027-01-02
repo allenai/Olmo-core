@@ -341,3 +341,90 @@ def test_batched_matches_single(backend: str, input_ndim: int):
         start_method="spawn",
         world_size=2,
     )
+
+
+def _test_batched_heterogeneous_shapes_and_mixed_ndim():
+    """Test batched cp2hp/hp2cp with heterogeneous head counts, mixed 3D/4D inputs, and autograd."""
+    device = get_default_device()
+    dtype = torch.float32
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+
+    torch.manual_seed(100 + rank)
+    B, T = 2, 8
+    t_local = T // world_size
+
+    # GQA-style heterogeneous head counts (largest first) + smaller-first + mixed 3D/4D.
+    cp_grad_outputs = [
+        torch.randn(B, T, 4, 8, device=device, dtype=dtype),  # Q: 8 heads, 4D
+        torch.randn(B, T, 1, 8, device=device, dtype=dtype),  # K: 2 heads, 4D
+        torch.randn(B, T, 1, 4, device=device, dtype=dtype),  # V: 2 heads, diff head_dim
+        torch.randn(B, T, 1, device=device, dtype=dtype),  # beta: 2 heads, 3D
+    ]
+    cp_inputs = [
+        torch.randn(B, t_local, 8, 8, device=device, dtype=dtype, requires_grad=True),
+        torch.randn(B, t_local, 2, 8, device=device, dtype=dtype, requires_grad=True),
+        torch.randn(B, t_local, 2, 4, device=device, dtype=dtype, requires_grad=True),
+        torch.randn(B, t_local, 2, device=device, dtype=dtype, requires_grad=True),
+    ]
+
+    cp_group = dist.new_group()
+    assert cp_group is not None
+    batched_cp = all_to_all_cp2hp(cp_inputs, cp_group)
+    for out, grad_out in zip(batched_cp, cp_grad_outputs):
+        out.backward(grad_out)
+
+    for idx, (inp, grad_out) in enumerate(zip(cp_inputs, cp_grad_outputs)):
+        ref_inp = inp.detach().clone().requires_grad_(True)
+        ref_out = all_to_all_single_cp2hp(ref_inp, dist.new_group())
+        ref_out.backward(grad_out)
+        torch.testing.assert_close(batched_cp[idx], ref_out)
+        assert inp.grad is not None and ref_inp.grad is not None
+        torch.testing.assert_close(inp.grad, ref_inp.grad)
+
+    # Smaller-first heterogeneous shapes (would silently mis-slice without per-tensor chunk sizes).
+    small_first_inputs = [
+        torch.randn(B, t_local, 2, 4, device=device, dtype=dtype),
+        torch.randn(B, t_local, 8, 4, device=device, dtype=dtype),
+    ]
+    cp_group3 = dist.new_group()
+    assert cp_group3 is not None
+    sf_outs = all_to_all_cp2hp(small_first_inputs, cp_group3)
+    for inp, out in zip(small_first_inputs, sf_outs):
+        ref_out = all_to_all_single_cp2hp(inp, dist.new_group())
+        torch.testing.assert_close(out, ref_out)
+
+    # hp2cp with heterogeneous shapes, smaller-first ordering, and mixed 3D/4D + autograd parity.
+    hp_inputs = [
+        torch.randn(B, T, 1, 4, device=device, dtype=dtype, requires_grad=True),
+        torch.randn(B, T, 4, 8, device=device, dtype=dtype, requires_grad=True),
+        torch.randn(B, T, 1, device=device, dtype=dtype, requires_grad=True),
+    ]
+    hp_grad_outputs = [
+        torch.randn(B, t_local, 2, 4, device=device, dtype=dtype),
+        torch.randn(B, t_local, 8, 8, device=device, dtype=dtype),
+        torch.randn(B, t_local, 2, device=device, dtype=dtype),
+    ]
+    hp_group = dist.new_group()
+    assert hp_group is not None
+    batched_hp = all_to_all_hp2cp(hp_inputs, hp_group)
+    for out, grad_out in zip(batched_hp, hp_grad_outputs):
+        out.backward(grad_out)
+
+    for inp, out, grad_out in zip(hp_inputs, batched_hp, hp_grad_outputs):
+        ref_inp = inp.detach().clone().requires_grad_(True)
+        ref_out = all_to_all_single_hp2cp(ref_inp, dist.new_group())
+        ref_out.backward(grad_out)
+        torch.testing.assert_close(out, ref_out)
+        assert inp.grad is not None and ref_inp.grad is not None
+        torch.testing.assert_close(inp.grad, ref_inp.grad)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_batched_heterogeneous_shapes_and_mixed_ndim(backend: str):
+    run_distributed_test(
+        _test_batched_heterogeneous_shapes_and_mixed_ndim,
+        backend=backend,
+        start_method="spawn",
+        world_size=2,
+    )
