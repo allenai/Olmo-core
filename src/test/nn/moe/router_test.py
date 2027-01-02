@@ -104,3 +104,68 @@ def test_router_with_bias_gamma(device: torch.device):
     assert router1.score_bias.nonzero().sum().item() > 0  # type: ignore
     assert router1.score_bias_batch_size_per_expert is not None
     assert router1.score_bias_batch_size_per_expert.nonzero().sum().item() == 0
+
+
+def test_router_compute_metrics_zero_routed_tokens():
+    router = MoELinearRouter(
+        d_model=16,
+        num_experts=4,
+        top_k=2,
+        lb_loss_weight=0.01,
+        z_loss_weight=0.01,
+    )
+
+    # Before any training forward pass.
+    metrics = router.compute_metrics(reset=False)
+    load_imbalance, reduce_type = metrics["load imbalance"]
+    assert load_imbalance.shape == torch.Size([])
+    assert load_imbalance.dtype == torch.float32
+    assert torch.isfinite(load_imbalance)
+    torch.testing.assert_close(load_imbalance, torch.tensor(0.0))
+    assert reduce_type == "max"
+
+    # Under torch.no_grad() (e.g. evaluation), routing does not accumulate training metrics.
+    with torch.no_grad():
+        router(torch.randn(2, 4, 16))
+    metrics = router.compute_metrics(reset=False)
+    load_imbalance, _ = metrics["load imbalance"]
+    assert torch.isfinite(load_imbalance)
+    torch.testing.assert_close(load_imbalance, torch.tensor(0.0))
+
+    # After a training forward pass and reset_metrics().
+    router(torch.randn(2, 4, 16, requires_grad=True))
+    router.reset_metrics()
+    metrics = router.compute_metrics(reset=False)
+    load_imbalance, _ = metrics["load imbalance"]
+    assert torch.isfinite(load_imbalance)
+    torch.testing.assert_close(load_imbalance, torch.tensor(0.0))
+
+
+def test_router_load_imbalance_positive_and_max_aggregation():
+    zero_router = MoELinearRouter(d_model=16, num_experts=4, top_k=2)
+    active_router = MoELinearRouter(d_model=16, num_experts=4, top_k=2)
+
+    with torch.no_grad():
+        active_router.batch_size_per_expert.copy_(torch.tensor([8.0, 0.0, 0.0, 0.0]))
+    active_imbalance, _ = active_router.compute_metrics(reset=False)["load imbalance"]
+    torch.testing.assert_close(active_imbalance, torch.tensor(4.0))
+
+    # Fractional positive means must not be clamped to 1.0.
+    with torch.no_grad():
+        active_router.batch_size_per_expert.copy_(torch.tensor([0.01, 0.0, 0.0, 0.0]))
+    fractional_imbalance, _ = active_router.compute_metrics(reset=False)["load imbalance"]
+    torch.testing.assert_close(fractional_imbalance, torch.tensor(4.0))
+
+    # Balanced routing yields 1.0.
+    with torch.no_grad():
+        active_router.batch_size_per_expert.copy_(torch.tensor([4.0, 4.0, 4.0, 4.0]))
+    balanced_imbalance, _ = active_router.compute_metrics(reset=False)["load imbalance"]
+    torch.testing.assert_close(balanced_imbalance, torch.tensor(1.0))
+
+    # Aggregating across blocks/ranks with ReduceType.max must not be poisoned by a zero-token router.
+    with torch.no_grad():
+        active_router.batch_size_per_expert.copy_(torch.tensor([8.0, 0.0, 0.0, 0.0]))
+    zero_imbalance, _ = zero_router.compute_metrics(reset=False)["load imbalance"]
+    active_imbalance, _ = active_router.compute_metrics(reset=False)["load imbalance"]
+    aggregated = torch.max(zero_imbalance, active_imbalance)
+    torch.testing.assert_close(aggregated, torch.tensor(4.0))
