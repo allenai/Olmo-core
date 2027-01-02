@@ -47,7 +47,7 @@ class Metric(metaclass=ABCMeta):
     def as_tensor(self, value: Union[float, torch.Tensor]) -> torch.Tensor:
         if not isinstance(value, torch.Tensor):
             value = torch.tensor(value, dtype=torch.float32)
-        return value.to(device=self.device, non_blocking=self.device.type != "cpu")
+        return value.detach().to(device=self.device, non_blocking=self.device.type != "cpu")
 
 
 class MeanMetric(Metric):
@@ -75,6 +75,8 @@ class MeanMetric(Metric):
         weight = torch.broadcast_to(self.as_tensor(weight), value.shape)
         if value.numel() == 0:
             return
+        if value.is_floating_point():
+            value = value.masked_fill(weight == 0, 0)
         self.weighted_sum += (value * weight).sum()
         self.weight += weight.sum()
 
