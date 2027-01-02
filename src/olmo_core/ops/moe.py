@@ -229,7 +229,7 @@ class AllToAllOp(torch.autograd.Function):
                 (sum(output_split_sizes),) + x.shape[1:], device=x.device, dtype=x.dtype
             )
         else:
-            out = torch.empty_like(x)
+            out = torch.empty_like(x, memory_format=torch.contiguous_format)
 
         ctx.input_shape = x.shape
         ctx.output_split_sizes = output_split_sizes
@@ -237,7 +237,7 @@ class AllToAllOp(torch.autograd.Function):
         ctx.group = group
         handle = dist.all_to_all_single(
             out,
-            x,
+            x.contiguous(),
             output_split_sizes=output_split_sizes,
             input_split_sizes=input_split_sizes,
             group=group,
@@ -255,7 +255,7 @@ class AllToAllOp(torch.autograd.Function):
             )
             dist.all_to_all_single(
                 out,
-                grad,
+                grad.contiguous(),
                 output_split_sizes=ctx.input_split_sizes,
                 input_split_sizes=ctx.output_split_sizes,
                 group=ctx.group,
@@ -322,7 +322,7 @@ class AllToAllAsyncOp(torch.autograd.Function):
                 (sum(output_split_sizes),) + x.shape[1:], device=x.device, dtype=x.dtype
             )
         else:
-            y = torch.empty_like(x)
+            y = torch.empty_like(x, memory_format=torch.contiguous_format)
 
         ctx.output_split_sizes = output_split_sizes
         ctx.input_split_sizes = input_split_sizes
@@ -359,7 +359,7 @@ class AllToAllAsyncOp(torch.autograd.Function):
             )
         handle.wait()
         del x_grad._a2a_handle
-        return x_grad, None, None, None, None
+        return x_grad, None, None, None
 
 
 class AllToAllWaitOp(torch.autograd.Function):
