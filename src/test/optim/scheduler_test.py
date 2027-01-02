@@ -8,6 +8,7 @@ import olmo_core.optim.scheduler as scheduler_module
 from olmo_core.exceptions import OLMoConfigurationError
 from olmo_core.optim import (
     WSDS,
+    ConstantScheduler,
     ConstantWithWarmup,
     CosWithWarmup,
     ExponentialScheduler,
@@ -330,6 +331,92 @@ def test_sequential_scheduler_override_decay_t_max_warning():
     with warnings.catch_warnings():
         warnings.simplefilter("error", UserWarning)
         scheduler.get_lr(10.0, 700, 10_000)
+
+
+def test_sequential_scheduler_override_decay_past_t_max():
+    initial_lr = 10.0
+    first_scheduler = ConstantWithWarmup(warmup=1_000)
+    second_scheduler = CosWithWarmup(warmup=0, alpha_f=0.1)
+    base = SequentialScheduler(
+        schedulers=[first_scheduler, second_scheduler],
+        schedulers_max=[5_000],
+    )
+
+    # Override starting at t_max and decaying non-trivially from 1.0 to 0.0 past t_max.
+    starting_at_t_max = SequentialScheduler(
+        schedulers=[first_scheduler, second_scheduler],
+        schedulers_max=[5_000],
+        override_decay=OverrideDecay(
+            start=10_000,
+            duration=2_000,
+            shape=ComposableSchedulerStageType.linear,
+            end_lr=0.0,
+        ),
+    )
+    assert starting_at_t_max.get_lr(initial_lr, 10_000, 10_000) == pytest.approx(1.0)
+    assert starting_at_t_max.get_lr(initial_lr, 11_000, 10_000) == pytest.approx(0.5)
+    assert starting_at_t_max.get_lr(initial_lr, 12_000, 10_000) == pytest.approx(0.0)
+    assert starting_at_t_max.get_lr(initial_lr, 15_000, 10_000) == pytest.approx(0.0)
+
+    # When t_max > override_decay.start, override_start_lr still uses the main schedule at t_max.
+    long_start_lr = base.get_lr(initial_lr, 10_000, 20_000)
+    assert starting_at_t_max.get_lr(initial_lr, 10_000, 20_000) == pytest.approx(long_start_lr)
+    assert starting_at_t_max.get_lr(initial_lr, 11_000, 20_000) == pytest.approx(long_start_lr / 2)
+
+    # Override starting past t_max (including when t_max <= sum(schedulers_max)).
+    starting_past_t_max = SequentialScheduler(
+        schedulers=[first_scheduler, second_scheduler],
+        schedulers_max=[5_000],
+        override_decay=OverrideDecay(
+            start=12_000,
+            duration=2_000,
+            shape=ComposableSchedulerStageType.linear,
+            end_lr=0.0,
+        ),
+    )
+    late_start_lr = base.get_lr(initial_lr, 12_000, 12_000)
+    assert starting_past_t_max.get_lr(initial_lr, 12_000, 1_000) == pytest.approx(late_start_lr)
+    assert starting_past_t_max.get_lr(initial_lr, 13_000, 1_000) == pytest.approx(late_start_lr / 2)
+    assert starting_past_t_max.get_lr(initial_lr, 14_000, 1_000) == pytest.approx(0.0)
+
+    # Without override_decay, current > t_max still raises AssertionError.
+    with pytest.raises(AssertionError):
+        base.get_lr(initial_lr, 10_001, 10_000)
+
+
+@pytest.mark.parametrize("t_max", [0, -1])
+def test_sequential_scheduler_override_decay_start_at_zero(t_max: int):
+    scheduler = SequentialScheduler(
+        schedulers=[ConstantScheduler()],
+        schedulers_max=[],
+        override_decay=OverrideDecay(
+            start=0,
+            duration=4,
+            shape=ComposableSchedulerStageType.linear,
+            end_lr=0.0,
+        ),
+    )
+    assert scheduler.get_lr(8.0, 0, t_max) == pytest.approx(8.0)
+    assert scheduler.get_lr(8.0, 2, t_max) == pytest.approx(4.0)
+    assert scheduler.get_lr(8.0, 4, t_max) == pytest.approx(0.0)
+    assert scheduler.get_lr(8.0, 6, t_max) == pytest.approx(0.0)
+
+
+def test_sequential_scheduler_does_not_mutate_schedulers_max():
+    shared_max = [1_000, 5_000]
+    first = SequentialScheduler(
+        schedulers=[ConstantWithWarmup(warmup=100), CosWithWarmup(warmup=0)],
+        schedulers_max=shared_max,
+    )
+    assert shared_max == [1_000, 5_000]
+    assert first.schedulers_max == [1_000]
+
+    second = SequentialScheduler(
+        schedulers=[ConstantWithWarmup(warmup=100), CosWithWarmup(warmup=0)],
+        schedulers_max=shared_max,
+    )
+    assert second.schedulers_max == [1_000]
+    assert shared_max == [1_000, 5_000]
 
 
 def test_composable_scheduler_t_max_warning_rank0_only(monkeypatch):

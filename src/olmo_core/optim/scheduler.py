@@ -903,7 +903,7 @@ class SequentialScheduler(Scheduler):
                 "Max steps are set for the last scheduler in sequential scheduling. "
                 "The last scheduler is assumed to run until the end of training, so this value is ignored."
             )
-            self.schedulers_max.pop()
+            self.schedulers_max = list(self.schedulers_max[:-1])
 
         if len(self.schedulers_max) + 1 != len(self.schedulers):
             raise OLMoConfigurationError(
@@ -933,9 +933,10 @@ class SequentialScheduler(Scheduler):
     def get_lr(
         self, initial_lr: Union[float, torch.Tensor], current: int, t_max: int
     ) -> Union[float, torch.Tensor]:
-        assert 0 <= current <= t_max
+        assert current >= 0
 
         if self.override_decay is None or current < self.override_decay.start:
+            assert current <= t_max
             return self._sequential_lr(initial_lr, current, t_max)
 
         if not self._warned_t_max_ignored:
@@ -949,20 +950,21 @@ class SequentialScheduler(Scheduler):
             self._warned_t_max_ignored = True
 
         override_decay = self.override_decay
-        override_start_lr = self._sequential_lr(initial_lr, override_decay.start, t_max)
         override_end_lr = _resolve_override_decay_end(override_decay, initial_lr)
         override_current = current - override_decay.start
 
-        if override_current < override_decay.duration:
-            return _interpolate_lr(
-                shape=override_decay.shape,
-                start_lr=override_start_lr,
-                end_lr=override_end_lr,
-                current=override_current,
-                duration=override_decay.duration,
-            )
+        if override_current >= override_decay.duration:
+            return override_end_lr
 
-        return override_end_lr
+        start_t_max = max(1, t_max, override_decay.start)
+        override_start_lr = self._sequential_lr(initial_lr, override_decay.start, start_t_max)
+        return _interpolate_lr(
+            shape=override_decay.shape,
+            start_lr=override_start_lr,
+            end_lr=override_end_lr,
+            current=override_current,
+            duration=override_decay.duration,
+        )
 
 
 @Scheduler.register("wsds")
