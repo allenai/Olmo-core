@@ -6,7 +6,7 @@ from typing import Literal, NamedTuple, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 from torch.distributed.tensor.parallel import (
     ColwiseParallel,
     PrepareModuleInput,
@@ -79,6 +79,27 @@ def _select_hidden_for_logits(
             labels = labels.view(-1)[flat_mask]
 
     return h, labels
+
+
+def _get_local_seq_parallel_param(
+    param: torch.Tensor,
+    tp_mesh: Optional[DeviceMesh],
+) -> torch.Tensor:
+    if tp_mesh is not None and isinstance(param, DTensor):
+        if param.device_mesh == tp_mesh and all(p.is_replicate() for p in param.placements):
+            return param.to_local(grad_placements=(Partial(),) * param.device_mesh.ndim)
+        if (
+            tp_mesh.mesh_dim_names is not None
+            and param.device_mesh.mesh_dim_names is not None
+            and set(tp_mesh.mesh_dim_names).issubset(param.device_mesh.mesh_dim_names)
+        ):
+            tp_dims = set(tp_mesh.mesh_dim_names)
+            grad_placements = tuple(
+                Partial() if dim_name in tp_dims and placement.is_replicate() else placement
+                for dim_name, placement in zip(param.device_mesh.mesh_dim_names, param.placements)
+            )
+            return param.to_local(grad_placements=grad_placements)
+    return get_local_tensor(param)
 
 
 class LMHeadType(StrEnum):
@@ -311,6 +332,10 @@ class LMHead(nn.Module):
         loss: torch.Tensor
         ce_loss: torch.Tensor
         z_loss: Optional[torch.Tensor]
+        tp_mean_reduction = self.tp_enabled and loss_reduction == "mean"
+        local_reduction: Literal["mean", "sum", "none"] = (
+            "sum" if tp_mean_reduction else loss_reduction
+        )
         if self.loss_implementation == LMLossImplementation.default:
             logits = self.w_out(h)
             assert logits is not None
@@ -318,7 +343,7 @@ class LMHead(nn.Module):
                 get_local_tensor(logits).view(-1, self.vocab_size),
                 get_local_tensor(labels).contiguous().view(-1),
                 ignore_index=ignore_index,
-                reduction=loss_reduction,
+                reduction=local_reduction,
                 compute_z_loss=z_loss_multiplier is not None,
                 z_loss_multiplier=z_loss_multiplier or 1e-4,
             )
@@ -330,11 +355,15 @@ class LMHead(nn.Module):
             logits = None
             loss, z_loss = fused_linear_cross_entropy_loss(
                 get_local_tensor(h).contiguous().view(-1, self.d_model),
-                weight=get_local_tensor(self.w_out.weight),
+                weight=_get_local_seq_parallel_param(self.w_out.weight, self._tp_mesh),
                 labels=get_local_tensor(labels).contiguous().view(-1),
-                bias=get_local_tensor(self.w_out.bias) if self.w_out.bias is not None else None,
+                bias=(
+                    _get_local_seq_parallel_param(self.w_out.bias, self._tp_mesh)
+                    if self.w_out.bias is not None
+                    else None
+                ),
                 ignore_index=ignore_index,
-                reduction=loss_reduction,
+                reduction=local_reduction,
                 compute_z_loss=z_loss_multiplier is not None,
                 z_loss_multiplier=z_loss_multiplier or 1e-4,
                 accum_dtype=torch.float32,  # https://github.com/linkedin/Liger-Kernel/issues/512
@@ -355,27 +384,40 @@ class LMHead(nn.Module):
                 f"'return_logits=True' is not compatible '{self.loss_implementation}' loss implementation"
             )
 
+        num_valid_tokens: Optional[torch.Tensor] = None
+        if tp_mean_reduction:
+            assert self._tp_mesh is not None
+            # Sum per-rank losses and divide by the global valid-token count so uneven
+            # ignore counts (including a fully ignored shard) preserve the reference
+            # loss and gradients.
+            num_valid_tokens = DTensor.from_local(
+                (get_local_tensor(labels) != ignore_index).sum(),
+                self._tp_mesh,
+                (Partial(),),
+            ).full_tensor()
+
+        def _finalize_log_loss(log_loss: torch.Tensor) -> torch.Tensor:
+            finalized = self._finalize_loss(
+                log_loss.detach(),
+                B,
+                loss_reduction=loss_reduction,
+                loss_div_factor=loss_div_factor,
+                reduce_across_tp_group=tp_mean_reduction,
+                num_valid_tokens=num_valid_tokens,
+            )
+            return get_local_tensor(finalized) if tp_mean_reduction else finalized
+
         return LMOutputWithLoss(
             logits=logits,
             loss=self._finalize_loss(
-                loss, B, loss_reduction=loss_reduction, loss_div_factor=loss_div_factor
-            ),
-            ce_loss=self._finalize_loss(
-                ce_loss.detach(),
+                loss,
                 B,
                 loss_reduction=loss_reduction,
                 loss_div_factor=loss_div_factor,
-                reduce_across_tp_group=False,
+                num_valid_tokens=num_valid_tokens,
             ),
-            z_loss=None
-            if z_loss is None
-            else self._finalize_loss(
-                z_loss.detach(),
-                B,
-                loss_reduction=loss_reduction,
-                loss_div_factor=loss_div_factor,
-                reduce_across_tp_group=False,
-            ),
+            ce_loss=_finalize_log_loss(ce_loss),
+            z_loss=None if z_loss is None else _finalize_log_loss(z_loss),
         )
 
     def _finalize_loss(
@@ -386,6 +428,7 @@ class LMHead(nn.Module):
         loss_reduction: str,
         loss_div_factor: Optional[Union[torch.Tensor, float]] = None,
         reduce_across_tp_group: Optional[bool] = None,
+        num_valid_tokens: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if reduce_across_tp_group is None:
             reduce_across_tp_group = self.tp_enabled
@@ -407,7 +450,20 @@ class LMHead(nn.Module):
             if loss_reduction == "sum":
                 loss = loss.sum()
             elif loss_reduction == "mean":
-                loss = loss.mean()
+                loss = loss.sum()
+                if num_valid_tokens is None:
+                    raise RuntimeError(
+                        "'num_valid_tokens' is required when reducing mean loss across TP"
+                    )
+                safe_num_valid_tokens = num_valid_tokens.clamp_min(1)
+                loss = (
+                    torch.where(
+                        num_valid_tokens > 0,
+                        loss,
+                        torch.zeros_like(loss),
+                    )
+                    / safe_num_valid_tokens
+                )
             else:
                 raise NotImplementedError(loss_reduction)
 
