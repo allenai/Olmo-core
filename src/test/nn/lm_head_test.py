@@ -478,9 +478,12 @@ class _FakeLigerFusedLinearCE(torch.autograd.Function):
 
 
 def _run_lm_head_tp_mean_cases():
+    import importlib
     from unittest.mock import patch
 
     from olmo_core.nn.functional import fused_linear_cross_entropy_loss
+
+    ce_loss_module = importlib.import_module("olmo_core.nn.functional.cross_entropy_loss")
 
     device = torch.device("cpu")
     tp_mesh = dist.init_device_mesh(device.type, (get_world_size(),), mesh_dim_names=("tp",))
@@ -488,8 +491,9 @@ def _run_lm_head_tp_mean_cases():
     rank = dist.get_rank()
 
     def _patch_liger_kernel():
-        return patch(
-            "olmo_core.nn.functional.cross_entropy_loss._fused_linear_cross_entropy_loss",
+        return patch.object(
+            ce_loss_module,
+            "_fused_linear_cross_entropy_loss",
             _FakeLigerFusedLinearCE.apply,
         )
 
