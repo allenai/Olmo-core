@@ -26,6 +26,7 @@ from ..distributed.utils import (
     barrier,
     broadcast_object,
     get_fs_local_rank,
+    get_global_rank,
     get_rank,
     is_distributed,
 )
@@ -255,7 +256,11 @@ class Checkpointer:
                 else:
                     raise
 
-        train_module_dir = broadcast_object(train_module_dir)
+        train_module_dir = broadcast_object(
+            train_module_dir,
+            src=get_global_rank(0, group=self.process_group),
+            group=self.process_group,
+        )
         if metadata is None:
             metadata = get_checkpoint_metadata(train_module_dir)
 
