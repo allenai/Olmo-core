@@ -64,6 +64,7 @@ class GAPMonitorCallback(Callback):
     _handles: Optional[list] = dataclasses.field(default=None, repr=False)
     _local_batch_size_instances: int = dataclasses.field(default=1, repr=False)
     _dry_run_complete: bool = dataclasses.field(default=False, repr=False)
+    _in_train_step: bool = dataclasses.field(default=False, repr=False)
 
     def __post_init__(self):
         # Validate: sub-flags must not be True when master switch is off.
@@ -132,8 +133,12 @@ class GAPMonitorCallback(Callback):
         if not self.enabled or not self.monitor:
             return
 
+        self._in_train_step = True
         self._dry_run_complete = True
         self._local_batch_size_instances = batch["input_ids"].shape[0]
+
+    def post_train_batch(self):
+        self._in_train_step = False
 
     def pre_optim_step(self):
         if not self.enabled:
@@ -152,7 +157,12 @@ class GAPMonitorCallback(Callback):
     @torch._dynamo.disable()
     def forward_hook(self, module: nn.Module, args, output, module_name: str):
         del module, args
-        if not self.enabled or not self.monitor:
+        if (
+            not self.enabled
+            or not self.monitor
+            or not self._in_train_step
+            or not torch.is_grad_enabled()
+        ):
             return
 
         if isinstance(output, tuple):
@@ -166,7 +176,7 @@ class GAPMonitorCallback(Callback):
     @torch._dynamo.disable()
     def backward_hook(self, module: nn.Module, grad_output, module_name: str):
         del module
-        if not self.enabled or not self.monitor:
+        if not self.enabled or not self.monitor or not self._in_train_step:
             return
 
         if isinstance(grad_output, tuple):
@@ -321,6 +331,7 @@ class GAPMonitorCallback(Callback):
         self._reset()
 
     def _reset(self):
+        self._in_train_step = False
         self._dry_run_complete = False
         if self._handles is not None:
             for h in self._handles:
