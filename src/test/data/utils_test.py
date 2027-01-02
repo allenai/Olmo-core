@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 import torch
 
+from olmo_core.data.collator import DataCollator, PaddingDirection
 from olmo_core.data.utils import (
     InstancePacker,
     SegmentTree,
@@ -12,6 +13,7 @@ from olmo_core.data.utils import (
     bucket_documents,
     get_cumulative_document_lengths,
     get_document_lengths,
+    get_labels,
     iter_batched,
     iter_document_indices,
     melt_batch,
@@ -19,6 +21,7 @@ from olmo_core.data.utils import (
     segment_documents_into_instances,
     write_document_indices,
 )
+from olmo_core.train.common import get_inputs_for_loss
 
 
 @pytest.mark.limit_memory("265 KB")
@@ -393,3 +396,157 @@ def test_segment_documents_into_instances_use_array_if_local(tmp_path):
 
     assert num_docs(True) == 1
     assert num_docs(False) == 2
+
+
+def test_get_labels_padding_directions():
+    items = [
+        {
+            "input_ids": torch.tensor([10, 20, 30, 40]),
+            "attention_mask": torch.tensor([1, 1, 1, 1]),
+            "label_mask": torch.tensor([True, True, True, True]),
+        },
+        {
+            "input_ids": torch.tensor([50, 60]),
+            "attention_mask": torch.tensor([1, 1]),
+            "label_mask": torch.tensor([True, True]),
+        },
+    ]
+
+    right_batch = DataCollator(pad_token_id=0, pad_direction=PaddingDirection.right)(items)  # type: ignore
+    assert get_labels(right_batch).tolist() == [
+        [20, 30, 40, -100],
+        [60, -100, -100, -100],
+    ]
+
+    left_batch = DataCollator(pad_token_id=0, pad_direction=PaddingDirection.left)(items)  # type: ignore
+    assert get_labels(left_batch).tolist() == [
+        [20, 30, 40, -100],
+        [-100, -100, 60, -100],
+    ]
+
+
+def test_get_labels_left_padding_with_prompt_and_instance_masks():
+    collator = DataCollator(pad_token_id=0, pad_direction=PaddingDirection.left)
+    # Row 0: full sequence (prompt [10, 11, 12] -> response [13, 14]).
+    # Row 1: left-padded sequence (prompt [20] -> response [21, 22]).
+    items = [
+        {
+            "input_ids": torch.tensor([10, 11, 12, 13, 14]),
+            "attention_mask": torch.tensor([1, 1, 1, 1, 1]),
+            "label_mask": torch.tensor([False, False, False, True, True]),
+        },
+        {
+            "input_ids": torch.tensor([20, 21, 22]),
+            "attention_mask": torch.tensor([1, 1, 1]),
+            "label_mask": torch.tensor([False, True, True]),
+        },
+    ]
+    batch = collator(items)  # type: ignore
+    assert get_labels(batch).tolist() == [
+        [-100, -100, 13, 14, -100],
+        [-100, -100, 21, 22, -100],
+    ]
+
+    # Without attention_mask, prompt-to-response transitions (12 -> 13, 20 -> 21) stay intact.
+    no_attn_batch = {k: v for k, v in batch.items() if k != "attention_mask"}
+    assert get_labels(no_attn_batch).tolist() == [
+        [-100, -100, 13, 14, -100],
+        [-100, -100, 21, 22, -100],
+    ]
+
+    # When the first real token is supervised (label_mask=True), left padding must still be ignored.
+    left_supervised_batch = collator(
+        [
+            {
+                "input_ids": torch.tensor([20, 21, 22]),
+                "attention_mask": torch.tensor([1, 1, 1]),
+                "label_mask": torch.tensor([True, True, True]),
+            },
+            {
+                "input_ids": torch.tensor([20, 21, 22, 23, 24]),
+                "attention_mask": torch.tensor([1, 1, 1, 1, 1]),
+                "label_mask": torch.tensor([True, True, True, True, True]),
+            },
+        ]
+    )  # type: ignore
+    assert get_labels(left_supervised_batch).tolist() == [
+        [-100, -100, 21, 22, -100],
+        [21, 22, 23, 24, -100],
+    ]
+
+    # Bool attention mask with both-side padding, custom ignore index, and instance_mask.
+    custom_batch = {
+        "input_ids": torch.tensor([[0, 10, 20, 0], [0, 30, 40, 0]]),
+        "attention_mask": torch.tensor([[False, True, True, False], [False, True, True, False]]),
+        "instance_mask": torch.tensor([True, False]),
+    }
+    assert get_labels(custom_batch, label_ignore_index=-1).tolist() == [
+        [-1, 20, -1, -1],
+        [-1, -1, -1, -1],
+    ]
+
+
+def test_get_labels_broadcastable_attention_mask():
+    input_ids = torch.tensor(
+        [
+            [10, 20, 30, 40],
+            [50, 60, 70, 80],
+        ]
+    )
+
+    # 1D right-padded attention_mask broadcast across batch rows.
+    right_1d = {
+        "input_ids": input_ids,
+        "attention_mask": torch.tensor([1, 1, 1, 0]),
+    }
+    assert get_labels(right_1d).tolist() == [
+        [20, 30, -100, -100],
+        [60, 70, -100, -100],
+    ]
+
+    # 1D left-padded attention_mask broadcast across batch rows.
+    left_1d = {
+        "input_ids": torch.tensor([[0, 20, 30, 40], [0, 60, 70, 80]]),
+        "attention_mask": torch.tensor([0, 1, 1, 1]),
+    }
+    assert get_labels(left_1d).tolist() == [
+        [-100, 30, 40, -100],
+        [-100, 70, 80, -100],
+    ]
+
+    # (B, 1) broadcastable attention_mask masking only the second row.
+    row_broadcast = {
+        "input_ids": input_ids,
+        "attention_mask": torch.tensor([[1], [0]]),
+    }
+    assert get_labels(row_broadcast).tolist() == [
+        [20, 30, 40, -100],
+        [-100, -100, -100, -100],
+    ]
+
+
+def test_get_labels_zero_width_and_get_inputs_for_loss():
+    # Two empty rows with attention_mask preserve baseline (2, 1) all-ignored output.
+    empty_2d = {
+        "input_ids": torch.empty((2, 0), dtype=torch.long),
+        "attention_mask": torch.empty((2, 0), dtype=torch.long),
+    }
+    assert get_labels(empty_2d).shape == (2, 1)
+    assert get_labels(empty_2d).tolist() == [[-100], [-100]]
+
+    empty_1d = {
+        "input_ids": torch.empty((2, 0), dtype=torch.long),
+        "attention_mask": torch.empty((0,), dtype=torch.long),
+    }
+    assert get_labels(empty_1d).shape == (2, 1)
+    assert get_labels(empty_1d).tolist() == [[-100], [-100]]
+
+    # get_inputs_for_loss on (0, 64) with attention_mask keeps baseline empty shapes.
+    zero_batch = {
+        "input_ids": torch.empty((0, 64), dtype=torch.long),
+        "attention_mask": torch.ones((0, 64), dtype=torch.long),
+    }
+    logits = torch.empty((0, 64, 128), dtype=torch.float32)
+    logits_for_loss, labels_for_loss = get_inputs_for_loss(zero_batch, logits)
+    assert logits_for_loss.shape == (0, 128)
+    assert labels_for_loss.shape == (0,)
