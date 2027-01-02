@@ -1208,6 +1208,14 @@ class Attention(SequenceMixer):
                 "ssmax_scale",
                 nn.Parameter(distribute_tensor(self.ssmax_scale, tp_mesh, [Shard(0)])),
             )
+        if self.sinks is not None:
+            self.register_parameter(
+                "sinks",
+                nn.Parameter(
+                    distribute_tensor(self.sinks, tp_mesh, [Shard(0)]),
+                    requires_grad=self.sinks.requires_grad,
+                ),
+            )
         if self.k_norm is not None:
             plan["k_norm"] = SequenceParallel(use_local_output=True, output_layouts=Shard(2))
 
@@ -1251,6 +1259,7 @@ class Attention(SequenceMixer):
     ) -> None:
         from olmo_core.nn.transformer.init import (
             InitMethod,
+            _apply_init,
             init_linear,
             init_linear_nanochat,
             nanochat_std,
@@ -1264,7 +1273,8 @@ class Attention(SequenceMixer):
                 if w is not None:
                     init_linear_nanochat(w, generator=generator)
             if self.sinks is not None:
-                nn.init.normal_(
+                _apply_init(
+                    nn.init.normal_,
                     self.sinks,
                     mean=0.0,
                     std=nanochat_std(self.w_out.in_features, self.w_out.out_features),
@@ -1307,7 +1317,13 @@ class Attention(SequenceMixer):
         init_linear(self.w_out, std=std, generator=generator)
 
         if self.sinks is not None:
-            nn.init.normal_(self.sinks, mean=0.0, std=std, generator=generator)
+            _apply_init(
+                nn.init.normal_,
+                self.sinks,
+                mean=0.0,
+                std=std,
+                generator=generator,
+            )
 
     def init_kv_cache_manager(self, batch_size: int, max_seq_len: int):
         """

@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Shard `Attention.sinks` across tensor parallel ranks in `Attention.apply_tp` (preserving `requires_grad`), initialize sharded `sinks` through `_apply_init` in `Attention.init_weights`, and in `TorchAttentionBackend.forward` unwrap `DTensor` sinks and build masks / slice sink logits after Ulysses all-to-all sequence gathering so `attention_sinks=True` works under TP and `TorchAttentionBackend` masks/sinks work under Ulysses context parallelism (verified on CPU `gloo`; CUDA and combined TP+CP untested).
 - Let OLMoDDP release its process groups when its wrapper goes out of scope, preventing CPU Gloo shutdown aborts caused by retained gradient hooks (https://github.com/allenai/Olmo-core/pull/973).
 - Keep Kimi Delta Attention decay parameters in FP32 through OLMoDDP initialization, training, and eval-only scoring, and synchronize mixed-dtype model weights without rounding FP32 parameters to BF16.
 - Preserve FP32 Kimi Delta Attention decay parameters when exporting Olmo 3.5 checkpoints to Hugging Face with a requested dtype such as BF16.
