@@ -144,12 +144,15 @@ class OptimConfig(Config, Registrable, Generic[Opt], metaclass=ABCMeta):
         strict: bool = True,
     ) -> OptimGroupOverride:
         param_names: List[str] = []
+        seen: Set[str] = set()
         for pattern in go.params:
             matches = 0
-            for name in list(all_params.keys()):
+            for name in all_params:
                 if fnmatch(name, pattern):
-                    param_names.append(name)
                     matches += 1
+                    if name not in seen:
+                        seen.add(name)
+                        param_names.append(name)
 
             if matches == 0:
                 for name in frozen_param_names:
