@@ -620,10 +620,11 @@ def get_labels(batch: Dict[str, Any], label_ignore_index: int = -100) -> torch.T
     )
     if label_mask is not None:
         labels.masked_fill_(~label_mask, label_ignore_index)
-    if attention_mask is not None:
-        labels.masked_fill_(attention_mask == 0.0, label_ignore_index)
     if instance_mask is not None:
         labels.masked_fill_(~instance_mask.unsqueeze(-1), value=label_ignore_index)
+    if attention_mask is not None:
+        pad_mask = (attention_mask == 0.0).expand_as(labels)
+        labels[..., 1:].masked_fill_(pad_mask[..., :-1] | pad_mask[..., 1:], label_ignore_index)
     # Shift and pad.
     return F.pad(labels[..., 1:], (0, 1, 0, 0), value=label_ignore_index)
 
